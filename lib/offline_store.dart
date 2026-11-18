@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Lightweight device helpers (session UI cache + connectivity ping only).
-/// Accounts, farm ledger, and live board are stored in Firebase — never locally.
+/// Device helpers: session cache, connectivity ping, and a local farm ledger
+/// so sales/inventory survive refresh while Firebase/API sync catches up.
 class OfflineStore {
   OfflineStore._();
 
@@ -22,7 +22,20 @@ class OfflineStore {
       SharedPreferences.getInstance();
 
   static Future<Map<String, dynamic>?> loadFarm() async {
-    // Firebase is the only farm ledger — never hydrate from device storage.
+    final SharedPreferences prefs = await _prefs;
+    final String? raw = prefs.getString(farmKey);
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    try {
+      final Object? parsed = jsonDecode(raw);
+      if (parsed is Map<String, dynamic>) {
+        return parsed;
+      }
+      if (parsed is Map) {
+        return Map<String, dynamic>.from(parsed);
+      }
+    } catch (_) {}
     return null;
   }
 
@@ -30,7 +43,13 @@ class OfflineStore {
     Map<String, dynamic> snapshot, {
     bool allowEmptyLiveBoard = false,
   }) async {
-    // No-op: farm snapshot is saved via /farm/snapshot → Firestore.
+    final SharedPreferences prefs = await _prefs;
+    await prefs.setString(farmKey, jsonEncode(snapshot));
+  }
+
+  static Future<void> markDirty() async {
+    final SharedPreferences prefs = await _prefs;
+    await prefs.setBool(pendingSyncKey, true);
   }
 
   static Future<void> clearFarmCache() async {

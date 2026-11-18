@@ -60,7 +60,7 @@ After https://egg-farm.eggsorting.site/health works, run in PowerShell:
 6) TEST
 ============================================================
   https://egg-farm.eggsorting.site/health
-  https://egg-system.paghasianjustine.workers.dev
+  https://smartsort.paghasianjustine.workers.dev
 
 Bookmark only workers.dev. Never :8000 or localhost in the browser.
 ESP32 stays: http://192.168.11.212:8000

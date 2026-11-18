@@ -1,4 +1,4 @@
-# Build Flutter web (local CanvasKit), strip service worker, deploy Worker.
+# Web-only deploy. For Android APK + OTA version bump, use publish-release.ps1.
 # Uses Program Files Node so Firebase's PATH shim does not hijack wrangler.
 
 $ErrorActionPreference = "Stop"
@@ -22,7 +22,18 @@ if ($LASTEXITCODE -ne 0) { throw "flutter build failed" }
 # Keep SW/cache purge in shipped index.html (flutter rebuild overwrites build/web/index.html).
 $indexSrc = Join-Path $root "web\index.html"
 $indexDst = Join-Path $root "build\web\index.html"
-Copy-Item -Force $indexSrc $indexDst
+$indexHtml = Get-Content -Raw -Path $indexSrc
+$indexHtml = $indexHtml -replace '\$FLUTTER_BASE_HREF', '/'
+Set-Content -Path $indexDst -Value $indexHtml -NoNewline
+
+# Keep download landing page in sync when a release already exists.
+$releasesVersion = Join-Path $root 'releases\version.json'
+$webDownloads = Join-Path $root 'build\web\downloads'
+if (Test-Path $releasesVersion) {
+  New-Item -ItemType Directory -Force -Path $webDownloads | Out-Null
+  Copy-Item $releasesVersion (Join-Path $webDownloads 'version.json') -Force
+}
 
 Set-Location $PSScriptRoot
 & $node $wrangler deploy
+Write-Host 'Tip: run deploy\publish-release.ps1 to bump version + publish Android APK OTA.'

@@ -161,6 +161,7 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
         jpg,
         fit: BoxFit.contain,
         gaplessPlayback: true,
+        filterQuality: FilterQuality.none, // exact pixels — no soft upscale “filter”
       ),
     );
   }

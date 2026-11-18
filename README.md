@@ -1,45 +1,32 @@
-﻿# Egg System Flutter Scaffold
+# Egg System
 
-This folder contains a Flutter Material scaffold that mirrors the current Egg System web app routing and module layout using only local sample data.
+Flutter farm UI + farm-PC detection origin, published through **Cloudflare only**.
 
-## Included Files
+## Public URLs
 
-- `lib/main.dart`
-- `lib/app_state.dart`
-- `lib/app_router.dart`
-- `lib/flutter_conversion.dart`
+- UI: https://egg-system.paghasianjustine.workers.dev
+- Farm API / camera: https://egg-farm.eggsorting.site
 
-## Route Map
+Clients never use `localhost:8000` or FastAPI `/docs`. Detection (OpenCV / TF / GATE)
+stays on the farm PC behind the Cloudflare Tunnel.
 
-Primary routes:
+## Daily start
 
-- `/auth`
-- `/dashboard`
-- `/production`
-- `/grading`
-- `/inventory`
-- `/reports`
-- `/profile`
-- `*` -> local not found page
+Named tunnel runs as Windows service `cloudflared` (boot-time) — install once:
 
-Legacy redirects:
+```bat
+powershell -NoProfile -ExecutionPolicy Bypass -File deploy\cloudflare\install-tunnel-service.ps1
+```
 
-- `/` -> `/dashboard`
-- `/quality-control` -> `/grading`
-- `/collection` -> `/production`
-- `/sales` -> `/inventory`
-- `/losses` -> `/grading`
-- `/notifications` -> `/dashboard`
-- `/audit` -> `/reports`
-- `/security` -> `/profile`
+Backend origin (camera / classify) when needed:
 
-## Behavior
+```bat
+start-egg-farm.bat
+```
 
-- Uses Flutter `material.dart` only.
-- Keeps all data in memory with demo admin and worker sign-in flows.
-- Restricts `inventory` and `reports` to admin users.
-- Redirects unauthenticated users to `/auth`.
+See `deploy/cloudflare/README.md` and `backend/README.md`.
 
-## Next Step
+## Flutter routes
 
-If you want to run this scaffold as a full Flutter app, create or connect it to a Flutter project root and keep these files under `lib/`.
+Primary: `/auth`, `/dashboard`, `/production`, `/inventory`, `/reports`, `/profile`.
+`/grading` redirects to `/production` (QC is embedded there).

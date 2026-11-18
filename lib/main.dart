@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'app_router.dart';
 import 'app_state.dart';
+import 'app_update.dart';
 import 'firebase_options.dart';
 import 'flutter_conversion.dart';
 import 'egg_sqlite_stub.dart'
@@ -80,6 +81,50 @@ class _EggSystemBootstrapState extends State<EggSystemBootstrap> {
     }
     try {
       await widget.appState.startBackgroundServices();
+    } catch (_) {}
+    unawaited(_checkForAppUpdate());
+  }
+
+  Future<void> _checkForAppUpdate() async {
+    try {
+      final bool available = await AppUpdateService.isUpdateAvailable();
+      if (!available || !mounted) {
+        return;
+      }
+      final AppReleaseInfo? latest = await AppUpdateService.fetchLatest();
+      if (latest == null || !mounted) {
+        return;
+      }
+      final BuildContext? ctx = AppRouter.navigatorKey.currentContext;
+      if (ctx == null) {
+        return;
+      }
+      final bool? update = await showDialog<bool>(
+        context: ctx,
+        barrierDismissible: false,
+        builder: (BuildContext context) {
+          return AlertDialog(
+            title: const Text('Update available'),
+            content: Text(
+              'SMARTSORT ${latest.versionName} is ready.\n'
+              '${latest.changelog.isEmpty ? 'Install the latest farm app build.' : latest.changelog}',
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Later'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('Update now'),
+              ),
+            ],
+          );
+        },
+      );
+      if (update == true) {
+        await AppUpdateService.downloadAndInstall(latest);
+      }
     } catch (_) {}
   }
 

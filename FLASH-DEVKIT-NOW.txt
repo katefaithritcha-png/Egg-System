@@ -1,0 +1,23 @@
+DEVKIT FLASHED — FW 2026-11-02a GRAMS on COM5
+=================================================
+
+Your log showed boot tare FAIL (span 418 / 2517). That unstable zero
+is why grams were never accurate. Fixed:
+
+  - stop GATE servo PWM during tare/weigh (EMI was wrecking HX711)
+  - quiet tare BEFORE park, then re-tare after settle
+  - IQR tare (not spike min-max)
+  - tighter ADC median
+  - true grams = d / factor
+
+MUST do once for accurate grams (Serial Monitor):
+  1. Wood EMPTY, hands off → type: t
+     Expect: TARE OK idle=… iqr=… (iqr should be under ~70)
+  2. Put known 50g STILL on center → type: c50
+  3. Remove 50g, put egg STILL → type: egg
+     Expect: lock d=… / factor = ~50 / ~55 / ~60 g
+
+If tare still fails with iqr>120: check HX711 DT=P32 SCK=P33 3V3 GND,
+and keep wood empty with no vibration while taring.
+
+Do NOT flash EGG_DEVKIT=1 onto the camera board.

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:html' as html;
 import 'dart:ui_web' as ui_web;
 
@@ -16,7 +15,7 @@ class LiveCamMjpeg extends StatefulWidget {
 
   final String streamUrl;
 
-  /// Prefer true on hosted web — multipart /stream dies on Cloudflare tunnels.
+  /// When true, skip MJPEG and poll /live.jpg.
   final bool pollSnapshots;
 
   @override
@@ -26,229 +25,246 @@ class LiveCamMjpeg extends StatefulWidget {
 class _LiveCamMjpegState extends State<LiveCamMjpeg> {
   late final String _viewType;
   html.ImageElement? _image;
-  html.ImageElement? _pollImgA;
-  html.ImageElement? _pollImgB;
   html.DivElement? _root;
-  bool _useA = true;
-  bool _hasPaint = false;
   bool _run = true;
-  int _urlIndex = 0;
-  bool _fetching = false;
-  int _frameGen = 0;
+  Timer? _watchdog;
+  Timer? _jpgPoll;
+  bool _useJpgPoll = false;
+  int _mjpegMisses = 0;
+  DateTime _lastPaint = DateTime.now();
+  bool _jpgInFlight = false;
 
-  List<String> get _snapshotBases {
-    final String primary = widget.streamUrl
-        .replaceFirst(RegExp(r'/stream/?$'), '/live.jpg')
+  String get _baseCam {
+    final String u = widget.streamUrl
+        .replaceFirst(RegExp(r'/live\.mjpeg.*$'), '')
+        .replaceFirst(RegExp(r'/live\.jpg.*$'), '')
+        .replaceFirst(RegExp(r'/stream/?$'), '')
         .replaceFirst(RegExp(r'\?.*$'), '');
-    final LinkedHashSet<String> bases = LinkedHashSet<String>();
-    // Hosted: farm tunnel only — workers.dev rate-limits live polls.
+    if (u.startsWith('http')) {
+      return u;
+    }
+    // Live media prefers named tunnel (avoids Worker free-tier 429 blackouts).
     if (ApiConfig.isHostedHttpsWeb) {
-      bases.add('${ApiConfig.farmTunnelUrl}/live.jpg');
-      if (primary.contains('eggsorting.site')) {
-        bases.add(primary);
-      }
-    } else {
-      bases.add(primary);
+      return ApiConfig.liveCamBaseUrl;
     }
-    return bases.toList();
+    return u;
   }
 
-  String _bust(String base) =>
-      '$base?t=${DateTime.now().millisecondsSinceEpoch}&smooth=1';
+  String get _mjpegUrl =>
+      '$_baseCam/live.mjpeg?t=${DateTime.now().millisecondsSinceEpoch}';
 
-  html.ImageElement _makeLayer() {
-    return html.ImageElement()
-      ..style.border = 'none'
-      ..style.position = 'absolute'
-      ..style.left = '0'
-      ..style.top = '0'
-      ..style.width = '100%'
-      ..style.height = '100%'
-      ..style.objectFit = 'contain'
-      ..style.setProperty('image-rendering', 'high-quality')
-      ..style.overflow = 'hidden'
-      ..style.display = 'block'
-      ..style.backgroundColor = 'transparent'
-      ..style.opacity = '0'
-      // Longer fade hides ~1–2 fps tunnel stutter without looking blurry.
-      ..style.transition = 'opacity 120ms linear'
-      ..draggable = false;
+  String get _jpgUrl =>
+      '$_baseCam/live.jpg?t=${DateTime.now().millisecondsSinceEpoch}';
+
+  void _plainCamStyle(html.ImageElement img) {
+    img.style
+      ..border = 'none'
+      ..width = '100%'
+      ..height = '100%'
+      ..minWidth = '100%'
+      ..minHeight = '100%'
+      ..maxWidth = '100%'
+      ..maxHeight = '100%'
+      ..objectFit = 'contain'
+      ..objectPosition = 'center'
+      ..overflow = 'hidden'
+      ..display = 'block'
+      ..backgroundColor = '#211A16'
+      ..pointerEvents = 'none'
+      ..opacity = '1'
+      ..transition = 'none'
+      ..position = 'absolute'
+      ..top = '0'
+      ..left = '0';
+    // Smooth downscale of higher-res Live frames.
+    img.style.setProperty('image-rendering', 'auto');
+    img.style.setProperty('filter', 'none');
+    img.style.setProperty('-webkit-filter', 'none');
+    img.draggable = false;
   }
 
-  void _showLayer(html.ImageElement next, html.ImageElement prev) {
-    next.style.opacity = '1';
-    prev.style.opacity = '0';
-    _hasPaint = true;
-    _frameGen++;
-  }
-
-  Future<void> _pollSnapshots() async {
-    // Browser loads JPEG directly (no Dart http→blob hop) for lower lag.
-    Duration gap = ApiConfig.isHostedHttpsWeb
-        ? const Duration(milliseconds: 20)
-        : const Duration(milliseconds: 15);
-    int missStreak = 0;
-    while (_run && mounted && widget.pollSnapshots) {
-      if (_fetching) {
-        await Future<void>.delayed(const Duration(milliseconds: 8));
-        continue;
-      }
-      final List<String> bases = _snapshotBases;
-      if (bases.isEmpty) {
-        await Future<void>.delayed(gap);
-        continue;
-      }
-      final String base = bases[_urlIndex % bases.length];
-      final String url = _bust(base);
-      final html.ImageElement? a = _pollImgA;
-      final html.ImageElement? b = _pollImgB;
-      if (a == null || b == null) {
-        await Future<void>.delayed(gap);
-        continue;
-      }
-      final html.ImageElement target = _useA ? a : b;
-      final html.ImageElement other = _useA ? b : a;
-      _fetching = true;
-      final Stopwatch sw = Stopwatch()..start();
-      final Completer<bool> done = Completer<bool>();
-      late final StreamSubscription<html.Event> okSub;
-      late final StreamSubscription<html.Event> errSub;
-      okSub = target.onLoad.listen((_) {
-        if (!done.isCompleted) {
-          done.complete(true);
-        }
-      });
-      errSub = target.onError.listen((_) {
-        if (!done.isCompleted) {
-          done.complete(false);
-        }
-      });
-      target.src = url;
-      bool ok = false;
-      try {
-        ok = await done.future.timeout(const Duration(seconds: 3), onTimeout: () => false);
-      } finally {
-        await okSub.cancel();
-        await errSub.cancel();
-        _fetching = false;
-      }
-      final int rttMs = sw.elapsedMilliseconds;
-      if (ok) {
-        _showLayer(target, other);
-        _useA = !_useA;
-        missStreak = 0;
-        if (mounted && (_frameGen == 1 || _frameGen % 10 == 0)) {
-          setState(() {});
-        }
-        if (ApiConfig.isHostedHttpsWeb) {
-          if (rttMs > 2000 || missStreak >= 5) {
-            gap = const Duration(milliseconds: 280);
-          } else if (rttMs > 900) {
-            gap = const Duration(milliseconds: 80);
-          } else {
-            // Aim ~100–150 ms UI cadence when origin is fresh.
-            gap = Duration(milliseconds: rttMs < 200 ? 0 : (rttMs < 350 ? 8 : 20));
-          }
-        } else {
-          gap = const Duration(milliseconds: 8);
-        }
-      } else {
-        missStreak++;
-        _urlIndex = (_urlIndex + 1) % bases.length;
-        gap = Duration(milliseconds: ApiConfig.isHostedHttpsWeb ? 400 : 120);
-      }
-      await Future<void>.delayed(gap);
-    }
-  }
-
-  void _paintStream() {
-    final html.ImageElement? image = _image;
-    if (image == null) {
+  void _applyBoxSize(double w, double h) {
+    final html.DivElement? root = _root;
+    final html.ImageElement? img = _image;
+    if (root == null || !w.isFinite || !h.isFinite || w < 8 || h < 8) {
       return;
     }
-    image.src = widget.streamUrl;
+    final String ws = '${w.toStringAsFixed(0)}px';
+    final String hs = '${h.toStringAsFixed(0)}px';
+    root.style
+      ..width = ws
+      ..height = hs
+      ..minWidth = ws
+      ..minHeight = hs
+      ..position = 'relative'
+      ..overflow = 'hidden';
+    if (img != null) {
+      img.style
+        ..width = ws
+        ..height = hs
+        ..minWidth = ws
+        ..minHeight = hs;
+    }
   }
 
-  html.ImageElement _makeImg(String src) {
-    return html.ImageElement()
-      ..style.border = 'none'
-      ..style.width = '100%'
-      ..style.height = '100%'
-      ..style.maxWidth = '100%'
-      ..style.maxHeight = '100%'
-      ..style.objectFit = 'contain'
-      ..style.setProperty('image-rendering', 'high-quality')
-      ..style.overflow = 'hidden'
-      ..style.display = 'block'
-      ..style.backgroundColor = '#211A16'
-      ..src = src;
+  void _notePaint([_]) {
+    _lastPaint = DateTime.now();
+    _mjpegMisses = 0;
+    _jpgInFlight = false;
+  }
+
+  void _attachMjpeg() {
+    final html.ImageElement? image = _image;
+    if (image == null || _useJpgPoll) return;
+    image.src = _mjpegUrl;
+  }
+
+  void _attachJpg() {
+    final html.ImageElement? image = _image;
+    if (image == null) return;
+    // Don't stack requests — that made motion stutter/lag.
+    if (_jpgInFlight) return;
+    _jpgInFlight = true;
+    image.src = _jpgUrl;
+  }
+
+  void _startJpgPoll() {
+    _useJpgPoll = true;
+    _jpgPoll?.cancel();
+    _attachJpg();
+    // Named tunnel can take ~25–30fps; Worker free tier needs slower polls.
+    final bool tunnelLive =
+        ApiConfig.liveCamBaseUrl.contains('eggsorting.site');
+    final int periodMs = tunnelLive
+        ? 33
+        : (ApiConfig.isHostedHttpsWeb ? 100 : 40);
+    _jpgPoll = Timer.periodic(Duration(milliseconds: periodMs), (_) {
+      if (!_run || !mounted) return;
+      _attachJpg();
+    });
+  }
+
+  void _armWatchdog() {
+    _watchdog?.cancel();
+    _watchdog = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!_run || !mounted) return;
+      final html.ImageElement? image = _image;
+      if (image == null) return;
+      final int stallMs =
+          DateTime.now().difference(_lastPaint).inMilliseconds;
+      if (_useJpgPoll || widget.pollSnapshots) {
+        if (stallMs > 400) {
+          _jpgInFlight = false;
+          _attachJpg();
+        }
+        return;
+      }
+      // Prefer MJPEG on named tunnel — smoother conveyor motion than JPG poll.
+      final bool tunnelLive =
+          ApiConfig.liveCamBaseUrl.contains('eggsorting.site');
+      final int stallLimit = tunnelLive ? 1800 : 900;
+      if (stallMs > stallLimit) {
+        _mjpegMisses += 1;
+        if (_mjpegMisses >= (tunnelLive ? 2 : 1)) {
+          _startJpgPoll();
+          return;
+        }
+        image.src = _mjpegUrl;
+      }
+    });
   }
 
   @override
   void initState() {
     super.initState();
-    _viewType = 'live-cam-${identityHashCode(this)}';
-    if (widget.pollSnapshots) {
-      ui_web.platformViewRegistry.registerViewFactory(_viewType, (int viewId) {
-        final html.DivElement root = html.DivElement()
-          ..style.position = 'relative'
-          ..style.width = '100%'
-          ..style.height = '100%'
-          ..style.overflow = 'hidden'
-          ..style.backgroundColor = '#211A16';
-        final html.ImageElement a = _makeLayer();
-        final html.ImageElement b = _makeLayer();
-        root.append(a);
-        root.append(b);
-        _root = root;
-        _pollImgA = a;
-        _pollImgB = b;
-        return root;
+    // Prefer continuous MJPEG even on hosted HTTPS (smoother motion).
+    // Fall back to fast /live.jpg poll only if MJPEG stalls.
+    _useJpgPoll = widget.pollSnapshots;
+    _viewType =
+        'live-cam-${identityHashCode(this)}-${DateTime.now().microsecondsSinceEpoch}';
+    // ignore: undefined_prefixed_name
+    ui_web.platformViewRegistry.registerViewFactory(_viewType, (int _) {
+      final html.DivElement root = html.DivElement()
+        ..style.width = '100%'
+        ..style.height = '100%'
+        ..style.overflow = 'hidden'
+        ..style.position = 'relative'
+        ..style.backgroundColor = '#211A16';
+      _root = root;
+      final html.ImageElement img = html.ImageElement();
+      _plainCamStyle(img);
+      img.onLoad.listen(_notePaint);
+      img.onError.listen((_) {
+        _jpgInFlight = false;
+        if (!_useJpgPoll) {
+          _startJpgPoll();
+        } else {
+          _attachJpg();
+        }
       });
-      unawaited(_pollSnapshots());
-      return;
-    }
-    ui_web.platformViewRegistry.registerViewFactory(_viewType, (int viewId) {
-      final html.ImageElement image = _makeImg(widget.streamUrl);
-      _image = image;
-      return image;
+      _image = img;
+      root.append(img);
+      return root;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_run) return;
+      if (_useJpgPoll) {
+        _startJpgPoll();
+      } else {
+        _attachMjpeg();
+      }
+      _armWatchdog();
     });
   }
 
   @override
-  void didUpdateWidget(LiveCamMjpeg oldWidget) {
+  void didUpdateWidget(covariant LiveCamMjpeg oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.streamUrl != widget.streamUrl && !widget.pollSnapshots) {
-      _paintStream();
+    if (oldWidget.streamUrl != widget.streamUrl ||
+        oldWidget.pollSnapshots != widget.pollSnapshots) {
+      _lastPaint = DateTime.now();
+      _jpgInFlight = false;
+      if (_useJpgPoll || widget.pollSnapshots) {
+        _attachJpg();
+      } else {
+        _attachMjpeg();
+      }
     }
   }
 
   @override
   void dispose() {
     _run = false;
+    _watchdog?.cancel();
+    _jpgPoll?.cancel();
+    _image = null;
     _root = null;
-    _pollImgA = null;
-    _pollImgB = null;
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    if (widget.pollSnapshots) {
-      return Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          HtmlElementView(viewType: _viewType),
-          if (!_hasPaint)
-            const Center(
-              child: Text(
-                'Waiting for internet camera…',
-                style: TextStyle(color: Color(0xFF9A8F88), fontSize: 12),
-              ),
-            ),
-        ],
-      );
-    }
-    return HtmlElementView(viewType: _viewType);
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double w = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 640;
+        final double h = constraints.maxHeight.isFinite
+            ? constraints.maxHeight
+            : 360;
+        // Pin pixel size onto the platform view — otherwise web HtmlElementView
+        // collapses to a thin strip / empty box.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_run) {
+            _applyBoxSize(w, h);
+          }
+        });
+        return SizedBox(
+          width: w,
+          height: h,
+          child: HtmlElementView(viewType: _viewType),
+        );
+      },
+    );
   }
 }

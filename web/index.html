@@ -34,18 +34,21 @@
 </head>
 <body>
   <script>
-    // Clear stale Flutter service workers that can white-screen after deploys.
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.getRegistrations().then(function (regs) {
-        regs.forEach(function (r) { r.unregister(); });
-      });
+    // Kill stale Flutter service workers / Cache Storage that pin old UI.
+    (function () {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          regs.forEach(function (r) { r.unregister(); });
+        });
+      }
       if (window.caches && caches.keys) {
         caches.keys().then(function (keys) {
           keys.forEach(function (k) { caches.delete(k); });
         });
       }
-    }
+    })();
   </script>
-  <script src="flutter_bootstrap.js" async></script>
+  <!-- Cache-bust bootstrap so browsers cannot keep the hamburger-era UI. -->
+  <script src="flutter_bootstrap.js?v=20261116link" async></script>
 </body>
 </html>

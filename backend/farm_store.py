@@ -4,6 +4,7 @@ Collections:
   farm_users/{email}
   farm_sessions/{tokenHash}
   farm_email_tokens/{tokenHash}
+  farm_device_trusts/{tokenHash}
   farm_shared/ledger
   farm_live/board
 
@@ -29,6 +30,7 @@ _MEMORY: dict[str, Any] = {
     'users': {},  # email -> dict
     'sessions': {},  # token_hash -> dict
     'tokens': {},  # token_hash -> dict
+    'device_trusts': {},  # token_hash -> dict
     'farm_shared': None,
     'farm_live': None,
 }
@@ -275,6 +277,25 @@ def _patch_doc(collection: str, doc_id: str, data: dict[str, Any]) -> bool:
     except urllib.error.URLError as exc:
         print(f'[farm-store] PATCH {collection}/{doc_id} skipped: {exc}', flush=True)
         return False
+    except (TimeoutError, ConnectionError, OSError) as exc:
+        # RemoteDisconnected / reset mid-PATCH must not 500 /auth/me.
+        print(f'[farm-store] PATCH {collection}/{doc_id} dropped: {exc}', flush=True)
+        try:
+            retry = urllib.request.Request(
+                _doc_url(collection, doc_id),
+                data=json.dumps({'fields': _encode_fields(data)}).encode('utf-8'),
+                headers=firestore_http_headers(content_type=True),
+                method='PATCH',
+            )
+            with urllib.request.urlopen(retry, timeout=10) as response:
+                response.read()
+            return True
+        except Exception as retry_exc:  # noqa: BLE001
+            print(
+                f'[farm-store] PATCH {collection}/{doc_id} retry failed: {retry_exc}',
+                flush=True,
+            )
+            return False
 
 
 def _get_doc(collection: str, doc_id: str) -> dict[str, Any] | None:
@@ -359,7 +380,9 @@ def reset_memory_for_tests() -> None:
         _MEMORY['users'] = {}
         _MEMORY['sessions'] = {}
         _MEMORY['tokens'] = {}
+        _MEMORY['device_trusts'] = {}
         _MEMORY['farm_shared'] = None
+        _MEMORY['farm_live'] = None
 
 
 # ---- Users ----
@@ -415,8 +438,15 @@ def list_users() -> list[dict[str, Any]]:
 def save_session(session: dict[str, Any]) -> None:
     token_hash = str(session['token_hash'])
     if firestore_enabled():
+        # Soft-fail: session touch is best-effort. Raising here 500'd /auth/me
+        # whenever Google closed the socket (RemoteDisconnected).
         if not _patch_doc('farm_sessions', token_hash, session):
-            raise RuntimeError('Firestore save failed for farm_sessions')
+            print(
+                f'[farm-store] save_session soft-fail token={token_hash[:8]}…',
+                flush=True,
+            )
+            with _LOCK:
+                _MEMORY.setdefault('sessions', {})[token_hash] = deepcopy(session)
         return
     with _LOCK:
         _MEMORY['sessions'][token_hash] = deepcopy(session)
@@ -504,6 +534,57 @@ def delete_email_tokens_for_user(user_id: int, purpose: str | None = None) -> No
             drop.append(key)
         for key in drop:
             _MEMORY['tokens'].pop(key, None)
+
+
+# ---- Device trusts (15-day MFA skip) ----
+
+def save_device_trust(trust: dict[str, Any]) -> None:
+    token_hash = str(trust['token_hash'])
+    if firestore_enabled():
+        # Soft-fail: MFA login must not 500 if trust collection write blips.
+        if not _patch_doc('farm_device_trusts', token_hash, trust):
+            print(
+                f'[farm-store] save_device_trust soft-fail token={token_hash[:8]}…',
+                flush=True,
+            )
+            with _LOCK:
+                _MEMORY.setdefault('device_trusts', {})[token_hash] = deepcopy(trust)
+        return
+    with _LOCK:
+        _MEMORY.setdefault('device_trusts', {})[token_hash] = deepcopy(trust)
+
+
+def get_device_trust(token_hash: str) -> dict[str, Any] | None:
+    if firestore_enabled():
+        return _get_doc('farm_device_trusts', token_hash)
+    with _LOCK:
+        found = _MEMORY.get('device_trusts', {}).get(token_hash)
+        return deepcopy(found) if found else None
+
+
+def delete_device_trust(token_hash: str) -> None:
+    if firestore_enabled():
+        _delete_doc('farm_device_trusts', token_hash)
+        return
+    with _LOCK:
+        _MEMORY.setdefault('device_trusts', {}).pop(token_hash, None)
+
+
+def delete_device_trusts_for_user(user_id: int) -> None:
+    if firestore_enabled():
+        for row in _list_docs('farm_device_trusts'):
+            if int(row.get('user_id') or 0) == int(user_id):
+                doc_id = str(row.get('token_hash') or row.get('_docId') or '')
+                if doc_id:
+                    _delete_doc('farm_device_trusts', doc_id)
+        return
+    with _LOCK:
+        drop = [
+            key for key, row in _MEMORY.get('device_trusts', {}).items()
+            if int(row.get('user_id') or 0) == int(user_id)
+        ]
+        for key in drop:
+            _MEMORY['device_trusts'].pop(key, None)
 
 
 # ---- Farm shared ledger ----

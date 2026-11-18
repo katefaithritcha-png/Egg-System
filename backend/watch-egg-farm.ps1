@@ -1,6 +1,7 @@
 # LIVE Cloudflare farm watchdog.
-# Keeps origin :8000 + cloudflared up so CF never sees "connection refused".
-# ESP32-CAM + users → https://egg-farm.eggsorting.site (never localhost).
+# Keeps private tunnel origin :8000 + cloudflared up.
+# Public backend = Cloudflare only (Worker + egg-farm.eggsorting.site).
+# ESP32-CAM + users never use localhost FastAPI.
 
 $ErrorActionPreference = 'Continue'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -34,9 +35,30 @@ function Ensure-Listen([int]$Port) {
 }
 
 function Stop-App {
+  # Also drop leftover bat/cmd launchers that would stack on a re-run.
+  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+    Where-Object {
+      $_.Name -match '^(cmd\.exe|powershell\.exe)$' -and
+      $_.CommandLine -and
+      $_.CommandLine -match 'start-egg-farm|start-egg-tunnel|start-egg-named-tunnel'
+    } |
+    ForEach-Object {
+      if ($_.ProcessId -ne $PID) {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+      }
+    }
   Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match 'live_inspection|farm_gateway' } |
+    Where-Object {
+      $_.CommandLine -and (
+        $_.CommandLine -match 'live_inspection|farm_gateway' -or
+        $_.CommandLine -match 'multiprocessing\.spawn|spawn_main'
+      )
+    } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  foreach ($port in 8000, 8001) {
+    Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+      ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
+  }
   Start-Sleep -Seconds 2
 }
 
@@ -48,24 +70,58 @@ function Set-AppEnv {
   $env:TF_ENABLE_ONEDNN_OPTS = '0'
   $env:CLASSIFY_ENABLED = '1'
   $env:CLASSIFY_TF = '1'
-  $env:CLASSIFY_SLEEP_SEC = '0.05'
-  $env:CLASSIFY_HEAVY_SLEEP_SEC = '0.35'
-  $env:AWAIT_WEIGHT_TIMEOUT_SEC = '8'
+  $env:CLASSIFY_SLEEP_SEC = '0.01'
+  $env:CLASSIFY_HEAVY_SLEEP_SEC = '0.04'
+  $env:TFLITE_THREADS = '4'
+  $env:AWAIT_WEIGHT_TIMEOUT_SEC = '25'
   $env:SCAN_SEC = '5.0'
   $env:SCAN_EARLY_SEC = '5.0'
+  # Same shared bar as safe-restart-farm — never bias Dirty easier than Crack.
+  $env:DEFECT_SCORE_MIN = '68'
+  $env:DEFECT_MARGIN = '12'
+  $env:DEFECT_AVG_MIN = '58'
+  $env:CRACK_SCORE_MIN = '68'
+  $env:DIRTY_SCORE_MIN = '68'
+  $env:CRACK_OVER_DIRTY = '12'
+  $env:DIRTY_OVER_CRACK = '12'
+  $env:CRACK_AVG_MIN = '58'
+  $env:DIRTY_AVG_MIN = '58'
+  $env:SHELL_CONFIRM_MIN = '42'
+  $env:YOLO_CONF_MIN = '0.40'
+  $env:EGG_CONFIRM_FRAMES = '2'
+  $env:TRACK_MISS_MAX = '12'
+  $env:TRACK_MISS_AFTER_RESULT = '8'
+  $env:EGG_LOST_GRACE = '6'
+  $env:FOV_CLEAR_SEC = '0.55'
+  $env:COUNT_COOLDOWN_SEC = '2.0'
+  $env:SCAN_SEC = '5.0'
+  $env:SCAN_EARLY_SEC = '5.0'
+  $env:GATE_HOLD_SEC = '15.0'
   $env:PYTHONUNBUFFERED = '1'
+  $env:PYTHONIOENCODING = 'utf-8'
+}
+
+function Stop-ListenPorts {
+  foreach ($port in 8000, 8001) {
+    Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+      ForEach-Object {
+        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
+      }
+  }
+  Start-Sleep -Seconds 2
 }
 
 function Start-App {
   Write-Log 'starting detection engine (origin :8000)'
   Set-AppEnv
-  Start-Process -FilePath $Py -ArgumentList @('-u', 'live_inspection_backend.py') `
-    -WorkingDirectory $Root -WindowStyle Minimized `
-    -RedirectStandardOutput (Join-Path $Root '_boot_out.txt') `
-    -RedirectStandardError (Join-Path $Root '_boot_err.txt')
+  Stop-ListenPorts
+  Start-Process -FilePath 'cmd.exe' -ArgumentList @(
+    '/k',
+    ('title Egg Farm Backend & "{0}" -u live_inspection_backend.py' -f $Py)
+  ) -WorkingDirectory $Root -WindowStyle Normal
 }
 
-function Wait-LocalUp([int]$MaxSec = 60) {
+function Wait-LocalUp([int]$MaxSec = 120) {
   $deadline = (Get-Date).AddSeconds($MaxSec)
   while ((Get-Date) -lt $deadline) {
     if (Test-LocalHealth) { return $true }
@@ -74,19 +130,107 @@ function Wait-LocalUp([int]$MaxSec = 60) {
   return $false
 }
 
+function Test-QuickTunnelHealth {
+  $urlFile = Join-Path $env:USERPROFILE 'cloudflared\CURRENT-URL.txt'
+  if (-not (Test-Path $urlFile)) { return $false }
+  $raw = (Get-Content $urlFile -Raw -ErrorAction SilentlyContinue)
+  if (-not $raw) { return $false }
+  $u = ($raw -split "`r?`n")[0].Trim()
+  if ($u -notmatch '^https://[a-z0-9-]+\.trycloudflare\.com$') { return $false }
+  return (Test-HttpOk ($u + '/health') 8)
+}
+
+function Test-CloudflaredService {
+  $svc = Get-Service -Name 'cloudflared' -ErrorAction SilentlyContinue
+  if (-not $svc) { return $false }
+  if ($svc.Status -ne 'Running') {
+    try { Start-Service -Name 'cloudflared' -ErrorAction SilentlyContinue } catch {}
+    Start-Sleep -Seconds 2
+    $svc = Get-Service -Name 'cloudflared' -ErrorAction SilentlyContinue
+  }
+  return ($svc -and $svc.Status -eq 'Running')
+}
+
+function Get-TunnelKinds {
+  $named = $false
+  $quick = $false
+  $service = Test-CloudflaredService
+  if ($service) { $named = $true }
+  Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+    ForEach-Object {
+      $cmd = $_.CommandLine
+      if (-not $cmd) {
+        # Service process often has empty CommandLine — treat as named if service is up.
+        if ($service) { $named = $true }
+        return
+      }
+      if ($cmd -match 'run --token|tunnel run|--token-file') { $named = $true }
+      elseif ($cmd -match '--url') { $quick = $true }
+    }
+  return @{ Named = $named; Quick = $quick; Service = $service }
+}
+
 function Start-Tunnel {
-  if (-not (Test-Path $Cf) -or -not (Test-Path $TokenFile)) {
-    Write-Log 'cloudflared/token missing — cannot start tunnel'
+  if (-not (Test-Path $Cf)) {
+    Write-Log 'cloudflared missing — cannot start tunnel'
     return
   }
-  Write-Log 'starting cloudflared'
-  Get-Process cloudflared -ErrorAction SilentlyContinue |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 1
-  $token = (Get-Content $TokenFile -Raw).Trim()
-  Start-Process -FilePath $Cf `
-    -ArgumentList @('tunnel', '--no-autoupdate', 'run', '--token', $token) `
-    -WorkingDirectory (Split-Path $Cf) -WindowStyle Minimized
+  $kinds = Get-TunnelKinds
+  $stableOk = Test-HttpOk $PublicUrl 8
+
+  # Prefer Windows service (boot-time). Do not spawn a competing console named tunnel.
+  if ($kinds.Service) {
+    Write-Log 'named tunnel via Windows service cloudflared'
+  } elseif (-not $kinds.Named -and (Test-Path $TokenFile)) {
+    Write-Log 'starting named cloudflared console (http2/IPv4) — service not installed'
+    $token = ((Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue) -as [string])
+    if ($null -eq $token) { $token = '' }
+    $token = $token.Trim()
+    if ($token.Length -ge 40) {
+      $namedLog = Join-Path $env:USERPROFILE 'cloudflared\named-tunnel.log'
+      Start-Process -FilePath 'cmd.exe' -ArgumentList @(
+        '/k',
+        ('title Egg Farm Tunnel & "{0}" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --logfile "{1}" --loglevel info run --token {2}' -f $Cf, $namedLog, $token)
+      ) -WorkingDirectory (Split-Path $Cf) -WindowStyle Normal
+      Start-Sleep -Seconds 3
+      $kinds = Get-TunnelKinds
+    } else {
+      Write-Log 'named token missing/short — cannot start egg-farm host'
+    }
+  }
+
+  if ($stableOk) {
+    # Stable DNS works — drop quick tunnel if any (never touch service PID).
+    $svcPid = 0
+    try {
+      $svcPid = [int]((Get-CimInstance Win32_Service -Filter "Name='cloudflared'" -ErrorAction SilentlyContinue).ProcessId)
+    } catch { $svcPid = 0 }
+    Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+      Where-Object {
+        $_.CommandLine -match '--url' -and
+        -not ($svcPid -gt 0 -and $_.ProcessId -eq $svcPid)
+      } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Write-Log 'stable egg-farm host healthy — named only'
+    return
+  }
+
+  # DNS parked: keep named + ensure quick for Worker.
+  if (-not $kinds.Quick) {
+    Write-Log 'starting quick cloudflared (stable DNS down; keep named)'
+    $log = Join-Path $env:USERPROFILE 'cloudflared\tunnel-latest.log'
+    Remove-Item $log -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath 'cmd.exe' -ArgumentList @(
+      '/k',
+      ('title Egg Farm Tunnel Quick & "{0}" tunnel --url http://127.0.0.1:8000 --protocol http2 --edge-ip-version 4 --logfile "{1}" --loglevel info' -f $Cf, $log)
+    ) -WorkingDirectory (Split-Path $Cf) -WindowStyle Normal
+    $upd = Join-Path $env:USERPROFILE 'cloudflared\update-farm-origin.ps1'
+    if (Test-Path $upd) {
+      Start-Process powershell -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $upd
+      ) -WindowStyle Hidden
+    }
+  }
 }
 
 Write-Log 'LIVE farm watchdog started (origin + tunnel)'
@@ -111,7 +255,7 @@ while ($true) {
     }
   }
 
-  $cfUp = [bool](Get-Process cloudflared -ErrorAction SilentlyContinue)
+  $cfUp = [bool](Get-Process cloudflared -ErrorAction SilentlyContinue) -or (Test-CloudflaredService)
   if (-not $cfUp) {
     # Only attach tunnel after origin answers — avoids CF "connection refused".
     if (Test-LocalHealth) {
@@ -120,28 +264,33 @@ while ($true) {
     } else {
       Write-Log 'skip tunnel start — origin not ready'
     }
+  } elseif (Test-CloudflaredService) {
+    # Service owns the named bridge — ensure it stays Running.
+    $null = Test-CloudflaredService
   }
 
   if (Test-LocalHealth) {
-    if (-not (Test-HttpOk $PublicUrl 12)) {
+    $stableOk = Test-HttpOk $PublicUrl 12
+    $quickOk = Test-QuickTunnelHealth
+    if ($stableOk -or $quickOk) {
+      $failStreak = 0
+    } else {
       $failStreak++
-      Write-Log ("public Cloudflare health fail streak={0}" -f $failStreak)
+      Write-Log ("public path fail streak={0} (stable={1} quick={2})" -f $failStreak, $stableOk, $quickOk)
       if ($failStreak -ge 2) {
         Write-Log 'bouncing tunnel (origin is up locally)'
         Start-Tunnel
-        Start-Sleep -Seconds 8
-        if (-not (Test-HttpOk $PublicUrl 12)) {
+        Start-Sleep -Seconds 10
+        if (-not (Test-HttpOk $PublicUrl 12) -and -not (Test-QuickTunnelHealth)) {
           Write-Log 'public still down — bounce origin + tunnel'
           Stop-App
           Start-App
           [void](Wait-LocalUp 70)
           Start-Tunnel
-          Start-Sleep -Seconds 8
+          Start-Sleep -Seconds 10
         }
         $failStreak = 0
       }
-    } else {
-      $failStreak = 0
     }
   }
 

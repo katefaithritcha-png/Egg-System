@@ -29,8 +29,9 @@ class FlutterConversion {
 
   static const Map<String, String> legacyRedirects = <String, String>{
     AppPaths.root: AppPaths.auth,
-    // QC lives at /grading — do not redirect it away to Production.
-    '/quality-control': AppPaths.grading,
+    // QC merged into Production.
+    AppPaths.grading: AppPaths.production,
+    '/quality-control': AppPaths.production,
     '/collection': AppPaths.production,
     '/losses': AppPaths.production,
     '/notifications': AppPaths.dashboard,

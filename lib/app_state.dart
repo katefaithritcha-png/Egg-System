@@ -328,13 +328,6 @@ class InventoryDevice {
       };
 }
 
-class InsightNote {
-  const InsightNote({required this.title, required this.description});
-
-  final String title;
-  final String description;
-}
-
 class ReportTrendPoint {
   const ReportTrendPoint({
     required this.label,
@@ -343,54 +336,42 @@ class ReportTrendPoint {
     required this.losses,
     required this.graded,
     required this.collected,
+    this.title = '',
+    this.clean = 0,
+    this.cracked = 0,
+    this.dirty = 0,
   });
 
   final String label;
+  final String title;
   final int production;
   final int sales;
   final int losses;
   final int graded;
   final int collected;
-}
+  final int clean;
+  final int cracked;
+  final int dirty;
 
-class ReportMetric {
-  const ReportMetric({
-    required this.label,
-    required this.value,
-    required this.change,
-  });
-
-  final String label;
-  final String value;
-  final double change;
-}
-
-class ReportModuleSummary {
-  const ReportModuleSummary({
-    required this.module,
-    required this.icon,
-    required this.color,
-    required this.metrics,
-  });
-
-  final String module;
-  final IconData icon;
-  final Color color;
-  final List<ReportMetric> metrics;
+  int get totalClassified => clean + cracked + dirty;
 }
 
 class ReportBreakdownRow {
   const ReportBreakdownRow({
     required this.label,
-    required this.production,
-    required this.sales,
-    required this.losses,
+    required this.title,
+    required this.good,
+    required this.dirty,
+    required this.cracked,
   });
 
   final String label;
-  final int production;
-  final int sales;
-  final int losses;
+  final String title;
+  final int good;
+  final int dirty;
+  final int cracked;
+
+  int get total => good + dirty + cracked;
 }
 
 enum AppRole { admin, worker, sales }
@@ -438,6 +419,8 @@ class DemoUser {
     required this.email,
     required this.role,
     required this.assignedZone,
+    this.phone,
+    this.phoneMasked,
     this.emailVerified = false,
     this.disabled = false,
     this.passwordChangedAt,
@@ -450,6 +433,8 @@ class DemoUser {
       email: email,
       role: roleForEmail(email, json['role'] as String?),
       assignedZone: json['assignedZone'] as String? ?? 'Unassigned',
+      phone: json['phone'] as String?,
+      phoneMasked: json['phoneMasked'] as String?,
       emailVerified: json['emailVerified'] as bool? ?? false,
       disabled: json['disabled'] as bool? ?? false,
       passwordChangedAt: json['passwordChangedAt'] as String?,
@@ -461,6 +446,8 @@ class DemoUser {
         'email': email,
         'role': appRoleName(role),
         'assignedZone': assignedZone,
+        'phone': phone,
+        'phoneMasked': phoneMasked,
         'emailVerified': emailVerified,
         'disabled': disabled,
         'passwordChangedAt': passwordChangedAt,
@@ -470,6 +457,8 @@ class DemoUser {
   final String email;
   final AppRole role;
   final String assignedZone;
+  final String? phone;
+  final String? phoneMasked;
   final bool emailVerified;
   final bool disabled;
   final String? passwordChangedAt;
@@ -479,6 +468,8 @@ class DemoUser {
     String? email,
     AppRole? role,
     String? assignedZone,
+    String? phone,
+    String? phoneMasked,
     bool? emailVerified,
     bool? disabled,
     String? passwordChangedAt,
@@ -488,6 +479,8 @@ class DemoUser {
       email: email ?? this.email,
       role: role ?? this.role,
       assignedZone: assignedZone ?? this.assignedZone,
+      phone: phone ?? this.phone,
+      phoneMasked: phoneMasked ?? this.phoneMasked,
       emailVerified: emailVerified ?? this.emailVerified,
       disabled: disabled ?? this.disabled,
       passwordChangedAt: passwordChangedAt ?? this.passwordChangedAt,
@@ -505,12 +498,14 @@ class WorkerNotification {
     required this.message,
     required this.type,
     required this.read,
-  });
+    DateTime? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now();
 
   final String id;
   final String message;
   final WorkerNotificationType type;
   bool read;
+  final DateTime createdAt;
 }
 
 /// A single confirmed detection record returned from the backend /records endpoint.
@@ -525,33 +520,79 @@ class DetectionRecord {
     this.id = '',
     this.awaitingWeight = false,
     this.sizeClassRaw = '',
+    this.evidenceFile = '',
+    this.evidenceUrl = '',
+    this.trackId = 0,
   });
 
   factory DetectionRecord.fromJson(Map<String, dynamic> json) {
     final double? rawW = (json['weightGrams'] as num?)?.toDouble();
     final double w = rawW ?? 0.0;
-    final bool awaiting = json['awaitingWeight'] == true ||
-        (json['sizeClass'] as String?)?.toLowerCase() == 'pending';
-    final String sizeRaw =
-        (json['sizeClass'] as String? ?? (awaiting ? 'pending' : '')).trim();
-    final String ts = json['timestamp'] as String? ?? '';
+    final String sizeRawIn = (json['sizeClass'] as String? ?? '').trim();
+    final String sizeLow = sizeRawIn.toLowerCase();
     final String lab = json['label'] as String? ?? '';
+    final String cat = json['category'] as String? ?? '';
+    final bool reject = _isRejectQuality(lab, cat);
+    // Real grams always win — never stay "pending" after a successful /weight.
+    final bool awaiting = !reject &&
+        w < 5.0 &&
+        (json['awaitingWeight'] == true ||
+            sizeLow == 'pending' ||
+            sizeLow == 'unsized');
+    final String sizeRaw = w >= 5.0
+        ? (sizeRawIn.isNotEmpty &&
+                sizeLow != 'pending' &&
+                sizeLow != 'unsized' &&
+                sizeLow != 'n/a'
+            ? sizeRawIn
+            : '')
+        : (sizeRawIn.isNotEmpty
+            ? sizeRawIn
+            : (awaiting ? 'pending' : (reject ? 'N/A' : 'N/A')));
+    final String ts = json['timestamp'] as String? ?? '';
     final String rid = (json['id'] as String? ?? '').trim().isNotEmpty
         ? (json['id'] as String).trim()
         : 'cache-${ts}_$lab'.replaceAll(' ', '_');
+    final String evidenceFile = (json['evidenceFile'] as String? ?? '').trim();
+    String evidenceUrl = (json['evidenceUrl'] as String? ?? '').trim();
+    if (evidenceUrl.isEmpty && evidenceFile.isNotEmpty) {
+      evidenceUrl = '/evidence/$evidenceFile';
+    }
+    // Prefer farm sizeClass when present; else DevKit/backend gram lanes.
+    // Never invent Medium for unweighed eggs.
+    final EggSizeClass sized = w >= 5.0
+        ? (sizeRaw.isNotEmpty
+            ? AppState._sizeClassFromString(
+                sizeRaw.toLowerCase(),
+                fallback: EggSizeClass.fromGrams(w),
+              )
+            : EggSizeClass.fromGrams(w))
+        : EggSizeClass.small;
     return DetectionRecord(
       id: rid,
       timestamp: ts,
       label: lab,
       confidence: (json['confidence'] as num?)?.toDouble() ?? 0.0,
-      category: json['category'] as String? ?? '',
+      category: cat,
       weightGrams: w,
-      sizeClass: (!awaiting && w >= 5.0)
-          ? EggSizeClass.fromGrams(w)
-          : EggSizeClass.medium,
+      sizeClass: sized,
       awaitingWeight: awaiting,
-      sizeClassRaw: sizeRaw,
+      sizeClassRaw: sizeRaw.isEmpty && w >= 5.0 ? sized.name : sizeRaw,
+      evidenceFile: evidenceFile,
+      evidenceUrl: evidenceUrl,
+      trackId: (json['trackId'] as num?)?.toInt() ?? 0,
     );
+  }
+
+  static bool _isRejectQuality(String label, String category) {
+    final String lab = label.toLowerCase();
+    final String cat = category.toLowerCase();
+    return cat.contains('cracked') ||
+        cat.contains('dirty') ||
+        (lab.contains('crack') && !lab.contains('no crack')) ||
+        lab.contains('dirty') ||
+        lab.contains('soil') ||
+        lab.contains('stain');
   }
 
   final String id;
@@ -563,9 +604,44 @@ class DetectionRecord {
   final EggSizeClass sizeClass;
   final bool awaitingWeight;
   final String sizeClassRaw;
+  /// Local annotated still proving this egg's detection (tracker + class).
+  final String evidenceFile;
+  final String evidenceUrl;
+  final int trackId;
 
-  bool get isPendingWeight =>
-      awaitingWeight || sizeClassRaw.toLowerCase() == 'pending';
+  bool get hasEvidence =>
+      evidenceFile.isNotEmpty || evidenceUrl.isNotEmpty;
+
+  bool get isRejectQuality => _isRejectQuality(label, category);
+
+  /// Clean egg still waiting for HX711. Rejects are never pending weight.
+  /// Grams ≥ 5 always clear pending even if sizeClassRaw lagged as "pending".
+  bool get isPendingWeight {
+    if (isRejectQuality || weightGrams >= 5.0) {
+      return false;
+    }
+    final String sizeLow = sizeClassRaw.toLowerCase();
+    // Finalized Clean (N/A) is incomplete — not "waiting for scale".
+    if (sizeLow == 'n/a' || sizeLow == 'na') {
+      return false;
+    }
+    return awaitingWeight ||
+        sizeLow == 'pending' ||
+        sizeLow == 'unsized' ||
+        weightGrams < 5.0;
+  }
+
+  /// Clean timed out / next-egg closed without grams — not full, not reject.
+  bool get isIncompleteClean =>
+      !isRejectQuality && !isPendingWeight && weightGrams < 5.0;
+
+  /// True when this row has a real load-cell size (sellable by size).
+  bool get hasSellableSize =>
+      !isPendingWeight &&
+      weightGrams >= 5.0 &&
+      sizeClassRaw.toLowerCase() != 'n/a' &&
+      sizeClassRaw.toLowerCase() != 'pending' &&
+      sizeClassRaw.isNotEmpty;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'id': id,
@@ -574,53 +650,47 @@ class DetectionRecord {
         'confidence': confidence,
         'category': category,
         'weightGrams': weightGrams,
-        'sizeClass': sizeClassRaw.isNotEmpty
-            ? sizeClassRaw
-            : (awaitingWeight ? 'pending' : sizeClass.name),
-        'awaitingWeight': awaitingWeight,
+        // Never invent Medium/Small without grams. Rejects / incomplete stay N/A.
+        'sizeClass': weightGrams >= 5.0
+            ? (sizeClassRaw.isNotEmpty &&
+                    sizeClassRaw.toLowerCase() != 'pending' &&
+                    sizeClassRaw.toLowerCase() != 'unsized'
+                ? sizeClassRaw
+                : sizeClass.name)
+            : (isRejectQuality || isIncompleteClean
+                ? (sizeClassRaw.isNotEmpty ? sizeClassRaw : 'N/A')
+                : (sizeClassRaw.isNotEmpty ? sizeClassRaw : 'pending')),
+        'awaitingWeight':
+            isRejectQuality ? false : (awaitingWeight && weightGrams < 5.0),
+        if (evidenceFile.isNotEmpty) 'evidenceFile': evidenceFile,
+        if (evidenceUrl.isNotEmpty) 'evidenceUrl': evidenceUrl,
+        if (trackId > 0) 'trackId': trackId,
       };
 }
 
-// ── Egg size classification ────────────────────────────────────────────────
+// ── Egg size classification (only four system sizes) ───────────────────────
 
 enum EggSizeClass {
-  peewee,
   small,
   medium,
   large,
-  extraLarge,
   jumbo;
 
-  /// Classify a raw weight in grams into a size class:
-  ///   Small    ≤ 47.0 g
-  ///   Medium   ≤ 54.0 g
-  ///   Large    ≤ 61.3 g
-  ///   Jumbo    > 61.3 g
+  /// Same lanes as DevKit / farm classify_size:
+  ///   Small [47, 53) | Medium [53, 60) | Large [60, 70) | Jumbo ≥ 70
   static EggSizeClass fromGrams(double g) {
-    if (g <= 47.0) return EggSizeClass.small;
-    if (g <= 54.0) return EggSizeClass.medium;
-    if (g <= 61.3) return EggSizeClass.large;
+    if (g < 53.0) return EggSizeClass.small;
+    if (g < 60.0) return EggSizeClass.medium;
+    if (g < 70.0) return EggSizeClass.large;
     return EggSizeClass.jumbo;
   }
 
-  /// Collapse legacy Peewee / Extra Large into the four live sizes.
-  EggSizeClass get canonical {
-    switch (this) {
-      case EggSizeClass.peewee:
-        return EggSizeClass.small;
-      case EggSizeClass.extraLarge:
-        return EggSizeClass.jumbo;
-      case EggSizeClass.small:
-      case EggSizeClass.medium:
-      case EggSizeClass.large:
-      case EggSizeClass.jumbo:
-        return this;
-    }
-  }
+  /// Identity — system has only Small / Medium / Large / Jumbo.
+  EggSizeClass get canonical => this;
 
   /// Short display label shown in badges and chips.
   String get label {
-    switch (canonical) {
+    switch (this) {
       case EggSizeClass.small:
         return 'Small';
       case EggSizeClass.medium:
@@ -629,15 +699,12 @@ enum EggSizeClass {
         return 'Large';
       case EggSizeClass.jumbo:
         return 'Jumbo';
-      case EggSizeClass.peewee:
-      case EggSizeClass.extraLarge:
-        return 'Jumbo';
     }
   }
 
   /// Abbreviated code used in compact display (e.g. badge inside a card).
   String get code {
-    switch (canonical) {
+    switch (this) {
       case EggSizeClass.small:
         return 'SM';
       case EggSizeClass.medium:
@@ -646,26 +713,20 @@ enum EggSizeClass {
         return 'LG';
       case EggSizeClass.jumbo:
         return 'JMB';
-      case EggSizeClass.peewee:
-      case EggSizeClass.extraLarge:
-        return 'JMB';
     }
   }
 
   /// Gram range description for tooltips/detail views.
   String get rangeLabel {
-    switch (canonical) {
+    switch (this) {
       case EggSizeClass.small:
-        return '≤ 47 g';
+        return '47–52.9 g';
       case EggSizeClass.medium:
-        return '≤ 54 g';
+        return '53–59.9 g';
       case EggSizeClass.large:
-        return '≤ 61.3 g';
+        return '60–69.9 g';
       case EggSizeClass.jumbo:
-        return '> 61.3 g';
-      case EggSizeClass.peewee:
-      case EggSizeClass.extraLarge:
-        return '> 61.3 g';
+        return '70–89.9 g';
     }
   }
 }
@@ -703,19 +764,26 @@ class AppState extends ChangeNotifier {
   String backendBaseUrl = ApiConfig.initialUrl;
   late AuthApi _authApi = AuthApi(baseUrl: backendBaseUrl);
 
-  /// Hosted web uses the farm tunnel API (not workers.dev — that 429s).
-  /// Never LAN http from an HTTPS page (mixed content).
+  /// Hosted web uses Cloudflare (Worker same-origin or tunnel). Never LAN http.
   String get liveInspectionBackendUrl {
     if (ApiConfig.isHostedHttpsWeb) {
       return ApiConfig.apiBaseUrl;
     }
-    return backendBaseUrl;
+    if (ApiConfig.isInsecureLanUrl(backendBaseUrl)) {
+      return ApiConfig.farmTunnelUrl;
+    }
+    return backendBaseUrl.startsWith('https://')
+        ? backendBaseUrl
+        : ApiConfig.farmTunnelUrl;
   }
 
   /// Called after a live session is cleared so the UI can return to sign-in.
   VoidCallback? onUnauthenticated;
 
   // ── Live inspection ─────────────────────────────────────────────────────
+  /// Calendar day (yyyy-MM-dd) that [liveGoodEggs]/crack/dirty belong to.
+  /// When the date rolls, yesterday is archived and counters restart at 0.
+  String liveCountersDate = '';
   int liveGoodEggs = 0;
   int liveCrackedEggs = 0;
   int liveDirtyEggs = 0;
@@ -723,8 +791,13 @@ class AppState extends ChangeNotifier {
   String liveLastLabel = 'N/A';
   double liveLastConfidence = 0.0;
   bool liveAwaitingWeight = false;
+  bool liveLastIsReject = false;
   String livePendingEggId = '';
   bool liveInspectionConnected = false;
+  /// True while the farm is in the fixed 5s Clean/Crack/Dirty scan window.
+  bool liveScanning = false;
+  double liveScanLeft = 0.0;
+  double liveScanTotal = 5.0;
 
   double liveLastWeightGrams = 0.0;
   EggSizeClass liveLastSizeClass = EggSizeClass.medium;
@@ -744,6 +817,7 @@ class AppState extends ChangeNotifier {
   /// Contextual notifications for all roles (web + mobile).
   List<WorkerNotification> workerNotifications = <WorkerNotification>[];
   final Set<String> _notificationReadIds = <String>{};
+  final Map<String, DateTime> _notificationSeenAt = <String, DateTime>{};
 
   int get workerUnreadCount =>
       workerNotifications.where((WorkerNotification n) => !n.read).length;
@@ -814,12 +888,17 @@ class AppState extends ChangeNotifier {
       if (!actionable) {
         _notificationReadIds.add(id);
       }
+      final DateTime seenAt = _notificationSeenAt.putIfAbsent(
+        id,
+        DateTime.now,
+      );
       next.add(
         WorkerNotification(
           id: id,
           message: message,
           type: type,
           read: wasRead,
+          createdAt: seenAt,
         ),
       );
     }
@@ -898,6 +977,7 @@ class AppState extends ChangeNotifier {
 
   Timer? _livePollingTimer;
   bool _metricsPollInFlight = false;
+  final http.Client _farmHttp = http.Client();
   /// Keep LIVE badge sticky for brief tunnel blips after camera was seen online.
   DateTime? _lastCameraLiveAt;
   Timer? _connectivityTimer;
@@ -974,10 +1054,14 @@ class AppState extends ChangeNotifier {
     Duration interval = const Duration(milliseconds: 350),
   }) {
     _livePollingTimer?.cancel();
+    ensureDailyProductionRollover();
     unawaited(_pollLiveInspectionMetrics());
     _livePollingTimer = Timer.periodic(
       interval,
-      (_) => _pollLiveInspectionMetrics(),
+      (_) {
+        ensureDailyProductionRollover(persist: false);
+        _pollLiveInspectionMetrics();
+      },
     );
   }
 
@@ -1088,16 +1172,15 @@ class AppState extends ChangeNotifier {
               : const Duration(seconds: 4);
           // Cache-bust so browsers/CDN never serve a stale empty board.
           final int bust = DateTime.now().millisecondsSinceEpoch;
-          // Do NOT send Cache-Control/Pragma — those force a CORS preflight
-          // that the farm tunnel rejects, so Live Inspection looks offline
-          // even when /metrics is healthy. Cache-bust with ?_= only.
-          final Future<http.Response> metricsFut = http
+          // Metrics first. /records must not hold the live board while the
+          // tunnel is slow — recentRecords on /metrics is the same tick.
+          final Future<http.Response> metricsFut = _farmHttp
               .get(
                 Uri.parse('$base/metrics?_=$bust'),
                 headers: _authHeaders,
               )
               .timeout(timeout);
-          final Future<http.Response?> recordsFut = http
+          final Future<http.Response?> recordsFut = _farmHttp
               .get(
                 Uri.parse('$base/records?_=$bust'),
                 headers: _authHeaders,
@@ -1105,17 +1188,19 @@ class AppState extends ChangeNotifier {
               .timeout(timeout)
               .then<http.Response?>((http.Response r) => r)
               .catchError((_) => null);
-          final List<Object?> pair = await Future.wait<Object?>(
-            <Future<Object?>>[metricsFut, recordsFut],
-          );
-          final http.Response candidate = pair[0]! as http.Response;
+          http.Response candidate;
+          try {
+            candidate = await metricsFut;
+          } catch (_) {
+            continue;
+          }
           if (candidate.statusCode == 200 && candidate.body.isNotEmpty) {
             metricsResp = candidate;
             usedBase = base;
-            final Object? rec = pair[1];
-            if (rec is http.Response) {
-              recordsResp = rec;
-            }
+            recordsResp = await recordsFut.timeout(
+              const Duration(milliseconds: 1500),
+              onTimeout: () => null,
+            );
             break;
           }
         } catch (_) {
@@ -1188,21 +1273,37 @@ class AppState extends ChangeNotifier {
       // Clean camera commit keeps weight at 0 until the pad reports grams.
       final double lastWeight =
           backendWeight >= 5.0 ? backendWeight : 0.0;
-      final EggSizeClass lastSize = lastWeight >= 5.0
-          ? EggSizeClass.fromGrams(lastWeight)
-          : EggSizeClass.medium;
+      final bool scanning = data['scanning'] == true;
+      // Prefer farm sizeClass string (matches DevKit lanes); else from grams.
+      final EggSizeClass lastSize = (!scanning && lastWeight >= 5.0)
+          ? _sizeClassFromString(
+              sizeRaw,
+              fallback: EggSizeClass.fromGrams(lastWeight),
+            )
+          : liveLastSizeClass;
+      final double scanLeft = (data['scanLeft'] as num?)?.toDouble() ?? 0.0;
+      final double scanTotal =
+          (data['scanTotal'] as num?)?.toDouble() ?? 5.0;
       String nextLabel = data['lastLabel'] as String? ?? liveLastLabel;
-      if (awaitingWeight) {
+      // During the 5s scan, keep the HUD on Scanning — never flash a grade early.
+      // Scanning wins over a stale awaitingWeight from the previous egg.
+      if (scanning) {
+        final double done =
+            (scanTotal - scanLeft).clamp(0.0, scanTotal).toDouble();
+        nextLabel = 'Scanning ${done.toStringAsFixed(1)}/${scanTotal.toStringAsFixed(0)}s';
+      } else if (awaitingWeight) {
         final String pipeCam =
             (data['pipeCamera'] as String? ?? '').trim().toLowerCase();
         final String low = nextLabel.toLowerCase();
         if (nextLabel.isEmpty ||
             nextLabel == 'N/A' ||
             low == 'empty model' ||
-            low == 'scanning' ||
+            low.startsWith('scanning') ||
             low == 'egg') {
           if (pipeCam.contains('crack')) {
             nextLabel = 'Crack Egg';
+          } else if (pipeCam.contains('dirty')) {
+            nextLabel = 'Dirty Egg';
           } else {
             nextLabel = 'Clean Egg';
           }
@@ -1220,37 +1321,53 @@ class AppState extends ChangeNotifier {
       // Also count Live Egg Records — backend restart can zero /metrics while
       // the board list is still on screen (cached / restored rows).
       // After admin Reset, trust farm metrics only so cached rows cannot revive.
+      // fromBoard is TODAY-only — never let yesterday's rows refill analytics.
       final ({int good, int cracked, int dirty}) fromBoard =
           _countsFromDetectionRecords();
-      final int useGood = _liveBoardHardReset
-          ? mGood
-          : <int>[liveGoodEggs, mGood, fromBoard.good]
-              .reduce((int a, int b) => a > b ? a : b);
-      final int useCrack = _liveBoardHardReset
-          ? mCrack
-          : <int>[liveCrackedEggs, mCrack, fromBoard.cracked]
-              .reduce((int a, int b) => a > b ? a : b);
-      final int useDirty = _liveBoardHardReset
-          ? mDirty
-          : <int>[liveDirtyEggs, mDirty, fromBoard.dirty]
-              .reduce((int a, int b) => a > b ? a : b);
-      if (_liveBoardHardReset &&
-          mGood == 0 &&
-          mCrack == 0 &&
-          mDirty == 0 &&
-          (_liveBoardHardResetAt == null ||
-              DateTime.now().difference(_liveBoardHardResetAt!) >
-                  const Duration(seconds: 3))) {
-        _liveBoardHardReset = false;
-        _liveBoardHardResetAt = null;
+      final int useGood;
+      final int useCrack;
+      final int useDirty;
+      if (_liveBoardHardReset) {
+        // After day rollover / Reset: ignore farm cumulative totals until farm zeros.
+        // Use today's board only so analytics stay at 0 for the new day.
+        useGood = fromBoard.good;
+        useCrack = fromBoard.cracked;
+        useDirty = fromBoard.dirty;
+        if (mGood == 0 &&
+            mCrack == 0 &&
+            mDirty == 0 &&
+            (_liveBoardHardResetAt == null ||
+                DateTime.now().difference(_liveBoardHardResetAt!) >
+                    const Duration(seconds: 3))) {
+          _liveBoardHardReset = false;
+          _liveBoardHardResetAt = null;
+        }
+      } else {
+        useGood = <int>[liveGoodEggs, mGood, fromBoard.good]
+            .reduce((int a, int b) => a > b ? a : b);
+        useCrack = <int>[liveCrackedEggs, mCrack, fromBoard.cracked]
+            .reduce((int a, int b) => a > b ? a : b);
+        useDirty = <int>[liveDirtyEggs, mDirty, fromBoard.dirty]
+            .reduce((int a, int b) => a > b ? a : b);
       }
       String liveStatus =
           data['status'] as String? ?? 'Live inspection running';
+      // Never keep a stale "waiting for weight" after the farm cleared the pipe.
+      if (!awaitingWeight &&
+          liveStatus.toLowerCase().contains('waiting for weight')) {
+        liveStatus = live
+            ? 'Camera online — waiting for egg'
+            : 'Farm PC online — waiting for camera frames';
+      }
       if (live &&
           (nextLabel.isEmpty ||
               nextLabel == 'N/A' ||
               liveStatus.toLowerCase() == 'running')) {
         liveStatus = 'Camera online — waiting for egg';
+      }
+      if (scanning) {
+        liveStatus =
+            'Scanning egg ${((scanTotal - scanLeft).clamp(0.0, scanTotal)).toStringAsFixed(1)}s / ${scanTotal.toStringAsFixed(0)}s';
       }
       updateLiveInspection(
         goodEggs: useGood,
@@ -1258,19 +1375,40 @@ class AppState extends ChangeNotifier {
         dirtyEggs: useDirty,
         status: live
             ? liveStatus
-            : 'Farm PC is online. Waiting for ESP32-CAM heartbeat.',
+            : (awaitingWeight
+                ? liveStatus
+                : (hardwareOnline
+                    ? 'ESP32 online — waiting for internet camera frames'
+                    : 'Farm PC is online. Waiting for ESP32-CAM heartbeat.')),
         lastLabel: nextLabel,
         lastConfidence:
             (data['lastConfidence'] as num?)?.toDouble() ?? liveLastConfidence,
         connected: live,
-        lastWeightGrams: lastWeight,
+        lastWeightGrams: scanning ? 0.0 : lastWeight,
         lastSizeClass: lastSize,
-        lastMeasurementStatus:
-            (data['lastMeasurementStatus'] as String? ?? liveLastMeasurementStatus)
+        lastMeasurementStatus: scanning
+            ? 'n/a'
+            : (data['lastMeasurementStatus'] as String? ?? liveLastMeasurementStatus)
                 .toLowerCase(),
-        awaitingWeight: awaitingWeight || sizeRaw == 'pending',
-        pendingEggId: pendingId,
+        scanning: scanning,
+        scanLeft: scanLeft,
+        scanTotal: scanTotal,
+        // Trust farm awaitingWeight only — sizeRaw==pending used to stick
+        // Crack/Dirty (and timed-out Clean) on "waiting for weight" forever.
+        awaitingWeight: scanning ? false : awaitingWeight,
+        lastIsReject: scanning
+            ? false
+            : (data['lastIsReject'] == true ||
+                (data['lastMeasurementStatus'] as String? ?? '')
+                        .toLowerCase() ==
+                    'reject' ||
+                (data['weightDisplay'] as String? ?? '').toLowerCase() ==
+                    'reject'),
+        pendingEggId: scanning ? '' : pendingId,
       );
+
+      // Farm-authored size/tray ledger — keeps Admin / Worker / Sales aligned.
+      _applySortedLedger(data['sortedLedger']);
 
       // Prefer recentRecords inside /metrics — same tick as the camera commit.
       final Object? embedded = data['recentRecords'];
@@ -1326,14 +1464,15 @@ class AppState extends ChangeNotifier {
     EggSizeClass? lastSizeClass,
     String? lastMeasurementStatus,
     bool? awaitingWeight,
+    bool? lastIsReject,
     String? pendingEggId,
+    bool? scanning,
+    double? scanLeft,
+    double? scanTotal,
   }) {
     liveGoodEggs = goodEggs;
     liveCrackedEggs = crackedEggs;
     liveDirtyEggs = dirtyEggs;
-    if (goodEggs + crackedEggs + dirtyEggs > 0) {
-      _syncTodayProductionFromLive();
-    }
     liveInspectionStatus = status;
     liveLastLabel = lastLabel;
     liveLastConfidence = lastConfidence;
@@ -1347,32 +1486,114 @@ class AppState extends ChangeNotifier {
     if (awaitingWeight != null) {
       liveAwaitingWeight = awaitingWeight;
     }
+    if (lastIsReject != null) {
+      liveLastIsReject = lastIsReject;
+    }
+    if (lastWeightGrams >= 5.0) {
+      liveLastIsReject = false;
+    } else if (lastMeasurementStatus != null &&
+        lastMeasurementStatus.toLowerCase() == 'reject') {
+      liveLastIsReject = true;
+      liveAwaitingWeight = false;
+    }
     if (pendingEggId != null) {
       livePendingEggId = pendingEggId;
     }
+    if (scanning != null) {
+      liveScanning = scanning;
+    }
+    if (scanLeft != null) {
+      liveScanLeft = scanLeft;
+    }
+    if (scanTotal != null && scanTotal > 0) {
+      liveScanTotal = scanTotal;
+    }
+    // Push live IoT counts into production / grading / inventory so every
+    // module (Dashboard → Reports) rebuilds from the same ledger.
+    _propagateIotAcrossModules(notify: false);
     refreshOperationalNotifications(notify: false);
     notifyListeners();
   }
 
-  /// Convert the snake_case string returned by the backend into the local enum.
+  /// One sync path: live egg → production ledger → grading → inventory stock.
+  void _propagateIotAcrossModules({bool notify = true}) {
+    ensureDailyProductionRollover(persist: false);
+    _syncTodayProductionFromLive();
+    reconcileLinkedEggStock();
+    // Worker collection total tracks every detected egg today (piece count).
+    final int todayPieces = liveGoodEggs + liveCrackedEggs + liveDirtyEggs;
+    if (todayPieces > workerTodayCollection) {
+      workerTodayCollection = todayPieces;
+    }
+    if (notify) {
+      notifyListeners();
+    }
+  }
+
+  /// Latest farm size buckets from `/metrics.sortedLedger` (weighed Good only).
+  Map<String, int> _farmSizedGood = <String, int>{
+    for (final String size in sellableEggSizes) size: 0,
+  };
+
+  /// Apply farm `/metrics.sortedLedger` so size + tray stock match the backend.
+  void _applySortedLedger(Object? raw) {
+    if (raw is! Map) {
+      return;
+    }
+    final Map<String, dynamic> ledger = Map<String, dynamic>.from(raw);
+    final Object? eggsBySize = ledger['eggsBySize'];
+    if (eggsBySize is Map) {
+      _farmSizedGood = <String, int>{
+        for (final String size in sellableEggSizes)
+          size: (eggsBySize[size] as num?)?.toInt() ?? 0,
+      };
+    }
+    final int good = (ledger['goodEggs'] as num?)?.toInt() ?? 0;
+    final int cracked = (ledger['crackedEggs'] as num?)?.toInt() ?? 0;
+    final int dirty = (ledger['dirtyEggs'] as num?)?.toInt() ?? 0;
+    final int total = (ledger['totalEggs'] as num?)?.toInt() ?? 0;
+    if (!_liveBoardHardReset) {
+      if (good > liveGoodEggs) {
+        liveGoodEggs = good;
+      }
+      if (cracked > liveCrackedEggs) {
+        liveCrackedEggs = cracked;
+      }
+      if (dirty > liveDirtyEggs) {
+        liveDirtyEggs = dirty;
+      }
+      if (total > workerTodayCollection) {
+        workerTodayCollection = total;
+      }
+    }
+  }
+
+  /// Map farm/size strings → Small | Medium | Large | Jumbo only.
+  /// Old peewee/xl aliases collapse into Small/Jumbo (not system sizes).
   static EggSizeClass _sizeClassFromString(
     String raw, {
     required EggSizeClass fallback,
   }) {
-    switch (raw) {
-      case 'peewee':
-        return EggSizeClass.small;
+    switch (raw.trim().toLowerCase()) {
       case 'small':
+      case 's':
+      case 'peewee': // legacy alias → Small
+      case 'pw':
         return EggSizeClass.small;
       case 'medium':
+      case 'med':
+      case 'm':
         return EggSizeClass.medium;
       case 'large':
+      case 'l':
         return EggSizeClass.large;
-      case 'extraLarge':
-      case 'extralarge':
-      case 'xl':
-        return EggSizeClass.jumbo;
       case 'jumbo':
+      case 'j':
+      case 'extralarge': // legacy alias → Jumbo
+      case 'extra large':
+      case 'extra-large':
+      case 'xl':
+      case 'x-large':
         return EggSizeClass.jumbo;
       default:
         return fallback;
@@ -1408,6 +1629,12 @@ class AppState extends ChangeNotifier {
     productionRecords = productionRecords
         .where((ProductionRecord r) => r.id != 'live-inspection-today')
         .toList();
+    // Drop auto live stock / waste rows for the reset day; keep manual history.
+    gradingRecords = gradingRecords
+        .where((GradingRecord r) => !r.id.startsWith('auto-'))
+        .toList();
+    liveCountersDate = _isoDate(DateTime.now());
+    workerTodayCollection = 0;
     updateLiveInspection(
       goodEggs: 0,
       crackedEggs: 0,
@@ -1419,8 +1646,10 @@ class AppState extends ChangeNotifier {
       lastWeightGrams: 0.0,
       lastSizeClass: EggSizeClass.medium,
       awaitingWeight: false,
+      lastIsReject: false,
       pendingEggId: '',
     );
+    reconcileLinkedEggStock();
     await persistFarm(clearLiveBoard: true);
     notifyListeners();
     return farmOk;
@@ -1451,15 +1680,26 @@ class AppState extends ChangeNotifier {
       return false;
     }
     if (_liveBoardHardReset) {
-      // After reset, replace with whatever the farm returns (usually empty).
-      // New camera rows after Reset must notify — otherwise UI stays empty
-      // until a hard refresh (updateLiveInspection already notified earlier
-      // with the old board).
-      detectionRecords = next;
+      // After day/manual reset: keep prior-day detections for calendar history.
+      // Only replace/merge today's board from the farm.
+      final String today = _isoDate(DateTime.now());
+      final List<DetectionRecord> history = detectionRecords.where(
+        (DetectionRecord row) {
+          final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
+          if (parsed == null) {
+            return true;
+          }
+          return _isoDate(parsed) != today;
+        },
+      ).toList();
+      detectionRecords = next.isEmpty
+          ? history
+          : _mergeDetectionRecords(history, next);
       if (next.isNotEmpty) {
         _liveBoardHardReset = false;
         _liveBoardHardResetAt = null;
       }
+      reconcileLinkedEggStock();
       notifyListeners();
       unawaited(_persistLiveDetectionsOnly());
       unawaited(_rememberDetections(raw));
@@ -1481,36 +1721,52 @@ class AppState extends ChangeNotifier {
       liveDirtyEggs = boardCounts.dirty;
     }
     _syncTodayProductionFromLive();
+    reconcileLinkedEggStock();
     unawaited(_persistLiveDetectionsOnly());
-    DetectionRecord? pending;
-    for (final DetectionRecord row in detectionRecords) {
-      if (row.isPendingWeight) {
-        pending = row;
-        break;
+    // Only reinforce pending HUD when the farm /metrics tick already says
+    // awaitingWeight. Stale board/cache rows used to resurrect
+    // "Clean recorded — waiting for weight" after the scale pipe cleared.
+    if (liveAwaitingWeight) {
+      DetectionRecord? pending;
+      for (final DetectionRecord row in detectionRecords) {
+        if (row.isPendingWeight) {
+          pending = row;
+          break;
+        }
       }
-    }
-    if (pending != null) {
-      liveAwaitingWeight = true;
-      livePendingEggId = pending.timestamp;
-      final String pl = pending.label.trim();
-      final String lowLab = liveLastLabel.toLowerCase();
-      if (liveLastLabel.isEmpty ||
-          liveLastLabel == 'N/A' ||
-          lowLab == 'empty model' ||
-          lowLab == 'scanning') {
-        liveLastLabel = pl.toLowerCase().contains('egg')
-            ? pl
-            : (pl.isEmpty ? 'Clean Egg' : '$pl Egg');
+      if (pending != null) {
+        if (livePendingEggId.isEmpty) {
+          livePendingEggId = pending.id.isNotEmpty
+              ? pending.id
+              : pending.timestamp;
+        }
+        final String pl = pending.label.trim();
+        final String lowLab = liveLastLabel.toLowerCase();
+        if (liveLastLabel.isEmpty ||
+            liveLastLabel == 'N/A' ||
+            lowLab == 'empty model' ||
+            lowLab == 'scanning') {
+          liveLastLabel = pl.toLowerCase().contains('egg')
+              ? pl
+              : (pl.isEmpty ? 'Clean Egg' : '$pl Egg');
+        }
+        if (liveLastConfidence < 1.0) {
+          liveLastConfidence = pending.confidence;
+        }
+        if (liveLastWeightGrams < 5.0) {
+          liveLastWeightGrams = 0.0;
+        }
+        if (!liveInspectionStatus.toLowerCase().contains('waiting for weight')) {
+          liveInspectionStatus =
+              '${pending.label} recorded — waiting for weight';
+        }
       }
-      if (liveLastConfidence < 1.0) {
-        liveLastConfidence = pending.confidence;
-      }
-      if (liveLastWeightGrams < 5.0) {
-        liveLastWeightGrams = 0.0;
-      }
-      if (!liveInspectionStatus.toLowerCase().contains('waiting for weight')) {
-        liveInspectionStatus = '${pending.label} recorded — waiting for weight';
-      }
+    } else if (liveInspectionStatus.toLowerCase().contains('waiting for weight')) {
+      liveInspectionStatus = liveInspectionConnected
+          ? 'Camera online — waiting for egg'
+          : (backendReachable
+              ? 'Farm PC online — waiting for camera frames'
+              : liveInspectionStatus);
     }
     notifyListeners();
     if (detectionRecords.isNotEmpty) {
@@ -1541,6 +1797,11 @@ class AppState extends ChangeNotifier {
         byId[key] = row;
       } else if (row.weightGrams < 5.0 && prev.weightGrams >= 5.0) {
         byId[key] = prev;
+      } else if (!row.awaitingWeight && prev.awaitingWeight) {
+        // Farm cleared pending — never resurrect "waiting for weight" from cache.
+        byId[key] = row;
+      } else if (row.awaitingWeight && !prev.awaitingWeight) {
+        byId[key] = prev;
       } else {
         byId[key] = row;
       }
@@ -1548,32 +1809,258 @@ class AppState extends ChangeNotifier {
     final List<DetectionRecord> merged = byId.values.toList()
       ..sort((DetectionRecord a, DetectionRecord b) =>
           b.timestamp.compareTo(a.timestamp));
-    if (merged.length > 200) {
-      return merged.sublist(0, 200);
+    // Collapse duplicate trackId (>0) to one egg — prefer real grams.
+    final Map<int, DetectionRecord> byTrack = <int, DetectionRecord>{};
+    final List<DetectionRecord> deduped = <DetectionRecord>[];
+    for (final DetectionRecord row in merged) {
+      if (row.trackId <= 0) {
+        deduped.add(row);
+        continue;
+      }
+      final DetectionRecord? prev = byTrack[row.trackId];
+      if (prev == null) {
+        byTrack[row.trackId] = row;
+        continue;
+      }
+      if (row.weightGrams >= 5.0 && prev.weightGrams < 5.0) {
+        byTrack[row.trackId] = row;
+      } else if (row.isRejectQuality && !prev.isRejectQuality) {
+        byTrack[row.trackId] = row;
+      } else if (!row.awaitingWeight && prev.awaitingWeight) {
+        byTrack[row.trackId] = row;
+      }
+      // else keep prev (newer already first)
     }
-    return merged;
+    deduped.addAll(byTrack.values);
+    deduped.sort((DetectionRecord a, DetectionRecord b) =>
+        b.timestamp.compareTo(a.timestamp));
+    // Keep ~30 days of egg history for calendar day views across modules.
+    if (deduped.length > 3000) {
+      return deduped.sublist(0, 3000);
+    }
+    return deduped;
   }
 
   Future<void> _persistLiveDetectionsOnly() async {
     // Live board is persisted by the farm backend → Firebase (farm_live/board).
   }
 
-  /// Keep the week production chart in sync with Live Egg Records / counts.
-  void _syncTodayProductionFromLive() {
-    final ({int good, int cracked, int dirty}) board =
-        _countsFromDetectionRecords();
-    final int total = <int>[
-      board.good + board.cracked + board.dirty,
-      liveGoodEggs + liveCrackedEggs + liveDirtyEggs,
-    ].reduce((int a, int b) => a > b ? a : b);
-    if (total <= 0) {
+  int _detectionCountForDate(String isoDay) {
+    int n = 0;
+    for (final DetectionRecord row in detectionRecords) {
+      final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
+      if (parsed == null) {
+        continue;
+      }
+      if (_isoDate(parsed) == isoDay) {
+        n += 1;
+      }
+    }
+    return n;
+  }
+
+  int get liveProductionToday =>
+      liveGoodEggs + liveCrackedEggs + liveDirtyEggs;
+
+  /// If the calendar day changed: archive yesterday's production, then zero live counters.
+  void ensureDailyProductionRollover({bool persist = true}) {
+    final String today = _isoDate(DateTime.now());
+    final ProductionRecord? liveRow = _liveProductionRow();
+
+    // Stale live row dated before today → archive then continue as new day.
+    if (liveRow != null &&
+        liveRow.date.isNotEmpty &&
+        liveRow.date != today &&
+        liveRow.count > 0) {
+      _archiveLiveProductionDay(liveRow.date, liveRow.count);
+      _freezeAutoGradingForDay(liveRow.date);
+      productionRecords = productionRecords
+          .where((ProductionRecord r) => r.id != 'live-inspection-today')
+          .toList();
+    }
+
+    if (liveCountersDate.isEmpty) {
+      // First boot after upgrade: if counters look like an old day, zero them.
+      // Keep dated archives / detection history for the calendar.
+      if (liveRow != null &&
+          liveRow.date.isNotEmpty &&
+          liveRow.date != today) {
+        _freezeAutoGradingForDay(liveRow.date);
+        _zeroLiveDayCounters(today, persist: persist);
+        return;
+      }
+      liveCountersDate = today;
+      // Align live-inspection-today date stamp to today without wiping same-day eggs.
+      if (liveProductionToday > 0) {
+        _syncTodayProductionFromLive();
+      }
       return;
     }
+    if (liveCountersDate == today) {
+      return;
+    }
+
+    final String previousDay = liveCountersDate;
+    final int archived = <int>[
+      liveRow?.count ?? 0,
+      liveProductionToday,
+      _detectionCountForDate(previousDay),
+    ].reduce((int a, int b) => a > b ? a : b);
+    if (archived > 0) {
+      _archiveLiveProductionDay(previousDay, archived);
+    }
+    // Freeze IoT auto grading into permanent history before counters hit 0.
+    _freezeAutoGradingForDay(previousDay);
+    _zeroLiveDayCounters(today, persist: persist);
+  }
+
+  /// Turn live `auto-*` rows into permanent `hist-*` rows for calendar history.
+  void _freezeAutoGradingForDay(String day) {
+    if (day.isEmpty) {
+      return;
+    }
+    final List<GradingRecord> frozen = <GradingRecord>[];
+    final List<GradingRecord> keep = <GradingRecord>[];
+    for (final GradingRecord row in gradingRecords) {
+      if (row.id.startsWith('hist-')) {
+        keep.add(row);
+        continue;
+      }
+      if (row.id.startsWith('auto-') && (row.date == day || row.date.isEmpty)) {
+        if (row.quantity <= 0) {
+          continue;
+        }
+        frozen.add(
+          GradingRecord(
+            id: 'hist-$day-${row.quality}-${row.size}',
+            date: day,
+            time: 'Archived',
+            batchId: 'SMARTSORT',
+            size: row.size,
+            quality: row.quality,
+            quantity: row.quantity,
+            gradedBy: 'SmartSort',
+          ),
+        );
+        continue;
+      }
+      if (!row.id.startsWith('auto-')) {
+        keep.add(row);
+      }
+    }
+    // Prefer larger qty if hist id already exists.
+    final Map<String, GradingRecord> byId = <String, GradingRecord>{
+      for (final GradingRecord row in keep) row.id: row,
+    };
+    for (final GradingRecord row in frozen) {
+      final GradingRecord? prev = byId[row.id];
+      if (prev == null || row.quantity > prev.quantity) {
+        byId[row.id] = row;
+      }
+    }
+    gradingRecords = byId.values.toList();
+  }
+
+  void _zeroLiveDayCounters(String today, {required bool persist}) {
+    productionRecords = productionRecords
+        .where((ProductionRecord r) => r.id != 'live-inspection-today')
+        .toList();
+    // Drop only live auto rows — hist-* + manual grading stay for calendars.
+    gradingRecords = gradingRecords
+        .where((GradingRecord r) => !r.id.startsWith('auto-'))
+        .toList();
+    liveGoodEggs = 0;
+    liveCrackedEggs = 0;
+    liveDirtyEggs = 0;
+    workerTodayCollection = 0;
+    liveAwaitingWeight = false;
+    livePendingEggId = '';
+    liveLastLabel = 'N/A';
+    liveLastConfidence = 0;
+    liveLastWeightGrams = 0;
+    liveInspectionStatus = 'New day — counters at 0 (history saved)';
+    liveCountersDate = today;
+    // Clear only *today* board rows locally; keep prior days for calendar.
+    detectionRecords = detectionRecords.where((DetectionRecord row) {
+      final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
+      if (parsed == null) {
+        return true;
+      }
+      return _isoDate(parsed) != today;
+    }).toList();
+    _liveBoardHardReset = true;
+    _liveBoardHardResetAt = DateTime.now();
+    unawaited(_postFarmDayResetQuiet());
+    if (persist) {
+      unawaited(persistFarm(clearLiveBoard: false));
+    }
+    notifyListeners();
+  }
+
+  ProductionRecord? _liveProductionRow() {
+    for (final ProductionRecord row in productionRecords) {
+      if (row.id == 'live-inspection-today') {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  void _archiveLiveProductionDay(String day, int count) {
+    if (day.isEmpty || count <= 0) {
+      return;
+    }
+    final String archiveId = 'live-day-$day';
+    final List<ProductionRecord> next = productionRecords
+        .where(
+          (ProductionRecord r) =>
+              r.id != archiveId && r.id != 'live-inspection-today',
+        )
+        .toList();
+    next.insert(
+      0,
+      ProductionRecord(
+        id: archiveId,
+        date: day,
+        timeSlot: 'Full day',
+        source: 'ESP32-CAM',
+        count: count,
+        method: 'IoT',
+      ),
+    );
+    productionRecords = next;
+  }
+
+  Future<void> _postFarmDayResetQuiet() async {
+    try {
+      await http
+          .post(
+            Uri.parse('$liveInspectionBackendUrl/reset'),
+            headers: <String, String>{
+              ..._authHeaders,
+              'Content-Type': 'application/json',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (_) {}
+  }
+
+  /// Keep the week production chart in sync with Live Egg Records / counts.
+  void _syncTodayProductionFromLive() {
+    ensureDailyProductionRollover(persist: false);
     final String today = _isoDate(DateTime.now());
+    final int boardToday = _detectionCountForDate(today);
+    final int liveTotal = liveProductionToday;
+    final int total =
+        boardToday > liveTotal ? boardToday : liveTotal;
     const String liveId = 'live-inspection-today';
     final List<ProductionRecord> next = productionRecords
         .where((ProductionRecord r) => r.id != liveId)
         .toList();
+    if (total <= 0) {
+      productionRecords = next; // keep today empty in the ledger
+      return;
+    }
     next.insert(
       0,
       ProductionRecord(
@@ -1586,6 +2073,82 @@ class AppState extends ChangeNotifier {
       ),
     );
     productionRecords = next;
+  }
+
+  int productionTotalForDate(DateTime day) {
+    final String iso = _isoDate(day);
+    final String today = _isoDate(DateTime.now());
+    // Today = live counters only (start at 0 each morning).
+    if (iso == today) {
+      final int live = liveProductionToday;
+      final int boardToday = _detectionCountForDate(today);
+      return live > boardToday ? live : boardToday;
+    }
+    // Past days = saved production records for that date (calendar history).
+    int saved = 0;
+    for (final ProductionRecord record in productionRecords) {
+      if (record.date != iso) {
+        continue;
+      }
+      if (record.id == 'live-inspection-today') {
+        continue; // never attribute live row to a past day
+      }
+      if (record.count > saved) {
+        saved = record.count;
+      }
+    }
+    final int boardThatDay = _detectionCountForDate(iso);
+    return saved > boardThatDay ? saved : boardThatDay;
+  }
+
+  int salesEggCountForDate(DateTime day) {
+    final String iso = _isoDate(day);
+    return eggSales
+        .where((EggSale s) => _saleDayIso(s) == iso)
+        .fold<int>(0, (int sum, EggSale s) => sum + s.eggCount);
+  }
+
+  double salesRevenueForDate(DateTime day) {
+    final String iso = _isoDate(day);
+    return eggSales
+        .where((EggSale s) => _saleDayIso(s) == iso)
+        .fold<double>(0, (double sum, EggSale s) => sum + s.total);
+  }
+
+  int damagedCountForDate(DateTime day) {
+    final String iso = _isoDate(day);
+    final String today = _isoDate(DateTime.now());
+    if (iso == today) {
+      return liveCrackedEggs + liveDirtyEggs;
+    }
+    int cracked = 0;
+    int dirty = 0;
+    for (final DetectionRecord row in detectionRecords) {
+      final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
+      if (parsed == null || _isoDate(parsed) != iso) {
+        continue;
+      }
+      final String low = '${row.label} ${row.category}'.toLowerCase();
+      if (low.contains('crack')) {
+        cracked += 1;
+      } else if (low.contains('dirty') ||
+          low.contains('soil') ||
+          low.contains('stain')) {
+        dirty += 1;
+      }
+    }
+    for (final GradingRecord row in gradingRecords) {
+      if (row.date != iso) {
+        continue;
+      }
+      final String q = row.quality.toLowerCase();
+      if (q.contains('crack')) {
+        cracked += row.quantity;
+      } else if (q.contains('dirt')) {
+        dirty += row.quantity;
+      }
+    }
+    return cracked + dirty;
   }
 
   Future<void> _rehydrateFarmRecords() async {
@@ -1641,11 +2204,20 @@ class AppState extends ChangeNotifier {
     } catch (_) {}
   }
 
-  ({int good, int cracked, int dirty}) _countsFromDetectionRecords() {
+  /// Live board counts for one calendar day only (default = today).
+  /// Never mix yesterday into today's analytics.
+  ({int good, int cracked, int dirty}) _countsFromDetectionRecords({
+    String? isoDay,
+  }) {
+    final String day = isoDay ?? _isoDate(DateTime.now());
     int good = 0;
     int cracked = 0;
     int dirty = 0;
     for (final DetectionRecord row in detectionRecords) {
+      final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
+      if (parsed == null || _isoDate(parsed) != day) {
+        continue;
+      }
       final String cat = row.category.toLowerCase();
       final String lab = row.label.toLowerCase();
       final bool isCrack = cat == 'crackedeggs' ||
@@ -1838,7 +2410,7 @@ class AppState extends ChangeNotifier {
       final int graded = gradingRecords
           .where((GradingRecord r) => r.date == iso)
           .fold<int>(0, (int s, GradingRecord r) => s + r.quantity);
-      final int cracked = gradingRecords
+      final int crackedGraded = gradingRecords
           .where(
             (GradingRecord r) =>
                 r.date == iso && r.quality.toLowerCase().contains('crack'),
@@ -1852,25 +2424,44 @@ class AppState extends ChangeNotifier {
                     r.quality.toLowerCase().contains('soil')),
           )
           .fold<int>(0, (int s, GradingRecord r) => s + r.quantity);
+      final int cleanGraded = gradingRecords
+          .where(
+            (GradingRecord r) =>
+                r.date == iso &&
+                (r.quality.toLowerCase().contains('good') ||
+                    r.quality.toLowerCase().contains('clean') ||
+                    r.quality.toLowerCase().contains('sellable')),
+          )
+          .fold<int>(0, (int s, GradingRecord r) => s + r.quantity);
       final bool isToday = iso == _isoDate(today);
       final int liveInspected =
           liveGoodEggs + liveCrackedEggs + liveDirtyEggs;
-      final int liveCrack = isToday ? liveCrackedEggs : 0;
-      final int liveDirty = isToday ? liveDirtyEggs : 0;
+      final int dayClean =
+          cleanGraded > 0 ? cleanGraded : (isToday ? liveGoodEggs : 0);
+      final int dayCracked = crackedGraded > 0
+          ? crackedGraded
+          : (isToday ? liveCrackedEggs : 0);
+      final int dayDirty =
+          dirtyGraded > 0 ? dirtyGraded : (isToday ? liveDirtyEggs : 0);
+      final int dayTotal = dayClean + dayCracked + dayDirty;
       points.add(
         ReportTrendPoint(
           label: '${cursor.month}/${cursor.day}',
+          title: _reportDayTitle(cursor),
           production: produced > 0
               ? produced
-              : (isToday ? liveInspected : 0),
+              : (isToday ? liveInspected : dayTotal),
           sales: sold,
-          losses: cracked + dirtyGraded + liveCrack + liveDirty,
+          losses: dayCracked + dayDirty,
           graded: graded > 0
               ? graded
-              : (isToday ? liveInspected : 0),
+              : (isToday ? liveInspected : dayTotal),
           collected: produced > 0
               ? produced
               : (isToday ? workerTodayCollection : 0),
+          clean: dayClean,
+          cracked: dayCracked,
+          dirty: dayDirty,
         ),
       );
       cursor = cursor.add(const Duration(days: 1));
@@ -1887,6 +2478,33 @@ class AppState extends ChangeNotifier {
     );
   }
 
+  static String _reportDayTitle(DateTime day) {
+    const List<String> weekdays = <String>[
+      'Monday',
+      'Tuesday',
+      'Wednesday',
+      'Thursday',
+      'Friday',
+      'Saturday',
+      'Sunday',
+    ];
+    const List<String> months = <String>[
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    return '${weekdays[day.weekday - 1]} · ${months[day.month - 1]} ${day.day}';
+  }
+
   List<ReportBreakdownRow> reportBreakdownFor(
     List<ReportTrendPoint> points,
   ) {
@@ -1894,9 +2512,10 @@ class AppState extends ChangeNotifier {
         .map(
           (ReportTrendPoint p) => ReportBreakdownRow(
             label: p.label,
-            production: p.production,
-            sales: p.sales,
-            losses: p.losses,
+            title: p.title.isEmpty ? p.label : p.title,
+            good: p.clean,
+            dirty: p.dirty,
+            cracked: p.cracked,
           ),
         )
         .toList();
@@ -1904,171 +2523,6 @@ class AppState extends ChangeNotifier {
 
   List<ReportBreakdownRow> get reportWeeklyBreakdown {
     return reportBreakdownFor(reportTrendPoints);
-  }
-
-  List<InsightNote> get reportInsights {
-    final List<InsightNote> notes = <InsightNote>[];
-    final int liveTotal = liveGoodEggs + liveCrackedEggs + liveDirtyEggs;
-    if (liveTotal > 0) {
-      final int goodPct =
-          ((liveGoodEggs / liveTotal) * 100).round().clamp(0, 100);
-      notes.add(
-        InsightNote(
-          title: 'Live inspection quality',
-          description:
-              '$goodPct% good today ($liveGoodEggs clean, $liveDirtyEggs dirty, $liveCrackedEggs cracked).',
-        ),
-      );
-    }
-    if (todayProductionTotal > 0) {
-      notes.add(
-        InsightNote(
-          title: 'Production logged',
-          description:
-              '$todayProductionTotal eggs recorded in production for today.',
-        ),
-      );
-    }
-    if (todaySalesEggCount > 0) {
-      notes.add(
-        InsightNote(
-          title: 'Sales moving',
-          description:
-              '$todaySalesEggCount eggs sold today (₱${todaySalesRevenue.toStringAsFixed(0)}).',
-        ),
-      );
-    }
-    if (notes.isEmpty) {
-      notes.add(
-        const InsightNote(
-          title: 'Waiting for farm activity',
-          description:
-              'Insights appear after production, inspection, or sales records are logged.',
-        ),
-      );
-    }
-    return notes;
-  }
-
-  List<ReportModuleSummary> get reportModuleSummaries {
-    final int produced = productionRecords.fold<int>(
-      0,
-      (int s, ProductionRecord r) => s + r.count,
-    );
-    final int soldEggs = eggSales.fold<int>(
-      0,
-      (int s, EggSale sale) => s + sale.eggCount,
-    );
-    final double revenue = eggSales.fold<double>(
-      0,
-      (double s, EggSale sale) => s + sale.total,
-    );
-    final int stock = totalInventoryUnits;
-    final int lowStock = inventoryItems
-        .where((InventoryItem i) => i.quantity <= i.minThreshold)
-        .length;
-    final int liveTotal = liveGoodEggs + liveCrackedEggs + liveDirtyEggs;
-    final int crackRate = liveTotal == 0
-        ? 0
-        : ((liveCrackedEggs / liveTotal) * 100).round();
-    final int dirtyRate = liveTotal == 0
-        ? 0
-        : ((liveDirtyEggs / liveTotal) * 100).round();
-    return <ReportModuleSummary>[
-    ReportModuleSummary(
-      module: 'Production',
-      icon: Icons.egg_alt_outlined,
-      color: Colors.amber,
-      metrics: <ReportMetric>[
-          ReportMetric(label: 'Total Produced', value: '$produced', change: 0),
-          ReportMetric(
-            label: 'Today',
-            value: '$todayProductionTotal',
-            change: 0,
-          ),
-          ReportMetric(
-            label: 'Live inspected',
-            value: '$liveTotal',
-            change: 0,
-          ),
-      ],
-    ),
-    ReportModuleSummary(
-      module: 'Sales',
-      icon: Icons.bar_chart_rounded,
-      color: Colors.green,
-      metrics: <ReportMetric>[
-          ReportMetric(
-            label: 'Total Revenue',
-            value: 'PHP ${revenue.toStringAsFixed(0)}',
-            change: 0,
-          ),
-          ReportMetric(label: 'Eggs Sold', value: '$soldEggs', change: 0),
-          ReportMetric(
-            label: 'Today',
-            value: '$todaySalesEggCount',
-            change: 0,
-          ),
-      ],
-    ),
-    ReportModuleSummary(
-      module: 'Inventory',
-      icon: Icons.inventory_2_outlined,
-      color: Colors.lightBlue,
-      metrics: <ReportMetric>[
-          ReportMetric(label: 'Current Stock', value: '$stock', change: 0),
-          ReportMetric(
-            label: 'SKUs tracked',
-            value: '${inventoryItems.length}',
-            change: 0,
-          ),
-          ReportMetric(
-            label: 'Low Stock Alerts',
-            value: '$lowStock',
-            change: 0,
-          ),
-      ],
-    ),
-    ReportModuleSummary(
-      module: 'Losses',
-      icon: Icons.warning_amber_rounded,
-      color: Colors.redAccent,
-      metrics: <ReportMetric>[
-          ReportMetric(
-            label: 'Cracked today',
-            value: '$liveCrackedEggs',
-            change: 0,
-          ),
-          ReportMetric(
-            label: 'Dirty today',
-            value: '$liveDirtyEggs',
-            change: 0,
-          ),
-          ReportMetric(
-            label: 'Loss Rate',
-            value: '${crackRate + dirtyRate}%',
-            change: 0,
-          ),
-      ],
-    ),
-    ReportModuleSummary(
-      module: 'Collection',
-      icon: Icons.schedule_outlined,
-      color: Colors.deepPurpleAccent,
-      metrics: <ReportMetric>[
-          ReportMetric(
-            label: 'Today collected',
-            value: '$workerTodayCollection',
-            change: 0,
-          ),
-          ReportMetric(
-            label: 'Unread alerts',
-            value: '$workerUnreadCount',
-            change: 0,
-          ),
-      ],
-    ),
-  ];
   }
 
   int get todayProductionTotal {
@@ -2094,12 +2548,15 @@ class AppState extends ChangeNotifier {
   ];
   static const int eggsPerTray = 30;
 
-  /// Maps legacy labels (e.g. Extra Large) onto the four sellable sizes.
+  /// Maps any size string onto the four system sizes only.
+  /// Peewee / Extra Large are not classes — aliases → Small / Jumbo.
   static String normalizeSellableSize(String raw) {
     final String key = raw.trim().toLowerCase();
     switch (key) {
       case 'small':
       case 's':
+      case 'peewee': // not a system size
+      case 'pw':
         return 'Small';
       case 'medium':
       case 'm':
@@ -2110,8 +2567,9 @@ class AppState extends ChangeNotifier {
         return 'Large';
       case 'jumbo':
       case 'j':
-      case 'extra large':
+      case 'extra large': // not a system size
       case 'extra-large':
+      case 'extralarge':
       case 'xl':
       case 'x-large':
         return 'Jumbo';
@@ -2120,8 +2578,254 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  bool _isGoodSellableLabel(String label, String category) {
+    final String low = '$label $category'.toLowerCase();
+    if (low.contains('crack') ||
+        low.contains('dirty') ||
+        low.contains('soil') ||
+        low.contains('stain') ||
+        low.contains('reject') ||
+        low.contains('empty')) {
+      return false;
+    }
+    return low.contains('good') ||
+        low.contains('clean') ||
+        low.contains('no crack') ||
+        category.toLowerCase().contains('goodeggs') ||
+        // Weighed clean eggs sometimes arrive with a plain "Egg" label.
+        (low.contains('egg') && !low.contains('crack') && !low.contains('dirty'));
+  }
+
+  /// Live SmartSort Good eggs that already have a size (from camera board + IoT).
+  Map<String, int> liveGoodEggsBySize() {
+    final Map<String, int> fromBoard = <String, int>{
+      for (final String size in sellableEggSizes) size: 0,
+    };
+    for (final DetectionRecord row in detectionRecords) {
+      if (!row.hasSellableSize) {
+        continue;
+      }
+      if (!_isGoodSellableLabel(row.label, row.category)) {
+        continue;
+      }
+      final String rawSize = row.sizeClassRaw.trim().isNotEmpty &&
+              row.sizeClassRaw.toLowerCase() != 'pending' &&
+              row.sizeClassRaw.toLowerCase() != 'n/a'
+          ? row.sizeClassRaw
+          : row.sizeClass.label;
+      final String key = normalizeSellableSize(rawSize);
+      if (!fromBoard.containsKey(key)) {
+        continue;
+      }
+      fromBoard[key] = (fromBoard[key] ?? 0) + 1;
+    }
+
+    final Map<String, int> fromIot = <String, int>{
+      for (final String size in sellableEggSizes) size: 0,
+    };
+    for (final IotEggReading row in iotReadings) {
+      if (row.displayGrade != 'Good') {
+        continue;
+      }
+      String rawSize = row.sizeClass.trim();
+      if (rawSize.isEmpty || rawSize.toLowerCase() == 'pending') {
+        if (row.weightGrams < 5.0) {
+          continue;
+        }
+        rawSize = EggSizeClass.fromGrams(row.weightGrams).label;
+      }
+      final String key = normalizeSellableSize(rawSize);
+      if (!fromIot.containsKey(key)) {
+        continue;
+      }
+      fromIot[key] = (fromIot[key] ?? 0) + 1;
+    }
+
+    return <String, int>{
+      for (final String size in sellableEggSizes)
+        size: <int>[
+          fromBoard[size] ?? 0,
+          fromIot[size] ?? 0,
+          _farmSizedGood[size] ?? 0,
+        ].reduce((int a, int b) => a > b ? a : b),
+    };
+  }
+
+  /// Keep grading / inventory / sales on one shared IoT ledger.
+  /// Live sized Good eggs → `auto-stock-*`; cracked/dirty → `auto-waste-*`.
+  void reconcileLinkedEggStock({bool persist = false}) {
+    final Map<String, int> live = liveGoodEggsBySize();
+    final List<GradingRecord> manual = gradingRecords
+        .where((GradingRecord r) => !r.id.startsWith('auto-'))
+        .toList();
+    final Map<String, int> manualGood = <String, int>{
+      for (final String size in sellableEggSizes) size: 0,
+    };
+    int manualCracked = 0;
+    int manualDirty = 0;
+    for (final GradingRecord record in manual) {
+      final String q = record.quality.trim().toLowerCase();
+      if (q == 'good' || q.contains('clean')) {
+        final String key = normalizeSellableSize(record.size);
+        if (!manualGood.containsKey(key)) {
+          continue;
+        }
+        manualGood[key] = (manualGood[key] ?? 0) + record.quantity;
+      } else if (q.contains('crack')) {
+        manualCracked += record.quantity;
+      } else if (q.contains('dirt') ||
+          q.contains('soil') ||
+          q.contains('reject') ||
+          q.contains('waste')) {
+        manualDirty += record.quantity;
+      }
+    }
+
+    final String today = _isoDate(DateTime.now());
+    final List<GradingRecord> autos = <GradingRecord>[];
+    for (final String size in sellableEggSizes) {
+      final int liveQty = live[size] ?? 0;
+      final int manualQty = manualGood[size] ?? 0;
+      final int autoQty = liveQty > manualQty ? liveQty - manualQty : 0;
+      if (autoQty <= 0) {
+        continue;
+      }
+      autos.add(
+        GradingRecord(
+          id: 'auto-stock-$size',
+          date: today,
+          time: 'Live',
+          batchId: 'SMARTSORT',
+          size: size,
+          quality: 'Good',
+          quantity: autoQty,
+          gradedBy: 'SmartSort',
+        ),
+      );
+    }
+
+    // Sized cracked/dirty from camera board (quality + size when weighed).
+    final List<GradingRecord> sizedWaste =
+        _autoSizedWasteFromDetections(today);
+    autos.addAll(sizedWaste);
+
+    // If waste has no size yet, keep day totals so Reports / QC still move.
+    final int sizedCrack = sizedWaste
+        .where((GradingRecord r) => r.quality == 'Cracked')
+        .fold<int>(0, (int s, GradingRecord r) => s + r.quantity);
+    final int sizedDirty = sizedWaste
+        .where((GradingRecord r) => r.quality == 'Dirty')
+        .fold<int>(0, (int s, GradingRecord r) => s + r.quantity);
+    final int crackNeed = liveCrackedEggs - manualCracked - sizedCrack;
+    if (crackNeed > 0) {
+      autos.add(
+        GradingRecord(
+          id: 'auto-waste-cracked',
+          date: today,
+          time: 'Live',
+          batchId: 'SMARTSORT',
+          size: 'Large',
+          quality: 'Cracked',
+          quantity: crackNeed,
+          gradedBy: 'SmartSort',
+        ),
+      );
+    }
+    final int dirtyNeed = liveDirtyEggs - manualDirty - sizedDirty;
+    if (dirtyNeed > 0) {
+      autos.add(
+        GradingRecord(
+          id: 'auto-waste-dirty',
+          date: today,
+          time: 'Live',
+          batchId: 'SMARTSORT',
+          size: 'Large',
+          quality: 'Dirty',
+          quantity: dirtyNeed,
+          gradedBy: 'SmartSort',
+        ),
+      );
+    }
+
+    gradingRecords = <GradingRecord>[...autos, ...manual];
+    _syncTrayInventoryFromGrading();
+    if (persist) {
+      unawaited(persistFarm());
+    }
+  }
+
+  List<GradingRecord> _autoSizedWasteFromDetections(String today) {
+    final Map<String, int> crackedBySize = <String, int>{
+      for (final String size in sellableEggSizes) size: 0,
+    };
+    final Map<String, int> dirtyBySize = <String, int>{
+      for (final String size in sellableEggSizes) size: 0,
+    };
+    for (final DetectionRecord row in detectionRecords) {
+      final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
+      if (parsed == null || _isoDate(parsed) != today) {
+        continue;
+      }
+      if (row.isPendingWeight || row.weightGrams < 5.0) {
+        continue;
+      }
+      final String low = '${row.label} ${row.category}'.toLowerCase();
+      final String rawSize = row.sizeClassRaw.trim().isNotEmpty &&
+              row.sizeClassRaw.toLowerCase() != 'pending'
+          ? row.sizeClassRaw
+          : row.sizeClass.label;
+      final String key = normalizeSellableSize(rawSize);
+      if (!sellableEggSizes.contains(key)) {
+        continue;
+      }
+      if (low.contains('crack')) {
+        crackedBySize[key] = (crackedBySize[key] ?? 0) + 1;
+      } else if (low.contains('dirty') ||
+          low.contains('soil') ||
+          low.contains('stain')) {
+        dirtyBySize[key] = (dirtyBySize[key] ?? 0) + 1;
+      }
+    }
+
+    final List<GradingRecord> rows = <GradingRecord>[];
+    for (final String size in sellableEggSizes) {
+      final int crack = crackedBySize[size] ?? 0;
+      if (crack > 0) {
+        rows.add(
+          GradingRecord(
+            id: 'auto-waste-cracked-$size',
+            date: today,
+            time: 'Live',
+            batchId: 'SMARTSORT',
+            size: size,
+            quality: 'Cracked',
+            quantity: crack,
+            gradedBy: 'SmartSort',
+          ),
+        );
+      }
+      final int dirty = dirtyBySize[size] ?? 0;
+      if (dirty > 0) {
+        rows.add(
+          GradingRecord(
+            id: 'auto-waste-dirty-$size',
+            date: today,
+            time: 'Live',
+            batchId: 'SMARTSORT',
+            size: size,
+            quality: 'Dirty',
+            quantity: dirty,
+            gradedBy: 'SmartSort',
+          ),
+        );
+      }
+    }
+    return rows;
+  }
+
   int eggsAvailableForSize(String size) {
     final String key = normalizeSellableSize(size);
+    // Shared ledger: manual grading + auto-stock from live SmartSort.
     final int graded = gradingRecords
         .where(
           (GradingRecord record) =>
@@ -2132,12 +2836,15 @@ class AppState extends ChangeNotifier {
           0,
           (int sum, GradingRecord record) => sum + record.quantity,
         );
+    final int live = liveGoodEggsBySize()[key] ?? 0;
+    // Prefer the higher supply so live IoT and grading stay connected.
+    final int supply = graded > live ? graded : live;
     final int sold = eggSales
         .where(
           (EggSale sale) => normalizeSellableSize(sale.size) == key,
         )
         .fold<int>(0, (int sum, EggSale sale) => sum + sale.eggCount);
-    final int left = graded - sold;
+    final int left = supply - sold;
     return left < 0 ? 0 : left;
   }
 
@@ -2444,7 +3151,7 @@ class AppState extends ChangeNotifier {
           : category == 'crackedEggs'
               ? 'Cracked'
               : category == 'dirtyEggs'
-                  ? 'Good'
+                  ? 'Dirty'
                   : 'UNSORTED';
       final String size = (row['sizeClass'] as String?)?.trim().isNotEmpty == true
           ? row['sizeClass'] as String
@@ -2470,6 +3177,7 @@ class AppState extends ChangeNotifier {
 
   Future<void> startBackgroundServices() async {
     await connectBackend(silent: true);
+    ensureDailyProductionRollover();
     workerTodayCollection = todayProductionTotal > workerTodayCollection
         ? todayProductionTotal
         : workerTodayCollection;
@@ -2487,24 +3195,17 @@ class AppState extends ChangeNotifier {
   }
 
   Future<bool> connectBackend({bool silent = false}) async {
-    // Hosted web → farm tunnel API (workers.dev rate-limits /auth with 429).
+    // Hosted web → Worker same-origin (proxies to FARM_ORIGIN). Never ping
+    // egg-farm.eggsorting.site — that DNS is often parked and breaks Live Camera.
     if (ApiConfig.isHostedHttpsWeb) {
       final String api = ApiConfig.apiBaseUrl;
       backendBaseUrl = api;
       _authApi = AuthApi(baseUrl: api);
-      // Skip LAN discover on HTTPS — mixed content + console spam.
-      bool ok = await OfflineStore.ping(api);
-      if (!ok && api != ApiConfig.workersFarmUrl) {
-        ok = await OfflineStore.ping(ApiConfig.workersFarmUrl);
-        if (ok) {
-          backendBaseUrl = ApiConfig.workersFarmUrl;
-          _authApi = AuthApi(baseUrl: backendBaseUrl);
-        }
-      }
+      final bool ok = await OfflineStore.ping(api);
       backendReachable = ok;
       if (!ok && !silent) {
         throw AuthException(
-          'Farm Cloudflare API offline. On the farm PC run start-egg-farm.bat.',
+          'Farm Cloudflare API offline. On the farm PC run start-egg-backend.bat then start-egg-tunnel.bat.',
           code: 'backend_unreachable',
         );
       }
@@ -2623,6 +3324,7 @@ class AppState extends ChangeNotifier {
                 );
               iotReadings = next;
               _applyTodaysCountsFromIot(next);
+              reconcileLinkedEggStock(persist: true);
               // Never let a late snapshot reduce live farm counts.
               // Live SIZE CLASS comes from farm /metrics (current load cell).
               if (next.isNotEmpty) {
@@ -2652,6 +3354,7 @@ class AppState extends ChangeNotifier {
                         );
                       iotReadings = next;
                       _applyTodaysCountsFromIot(next);
+                      reconcileLinkedEggStock(persist: true);
                       if (next.isNotEmpty) {
                         liveInspectionConnected = true;
                       }
@@ -2764,10 +3467,15 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _loadFarmFromDisk() async {
-    // Farm ledger + live board live in Firebase. Do not hydrate from local cache.
-    // Remote pull happens after a valid Firebase session is restored.
-    farmSyncPending = false;
-    await OfflineStore.clearFarmCache();
+    // Hydrate sales/inventory immediately so a refresh does not wipe history
+    // while the remote /farm/snapshot pull is still in flight.
+    try {
+      final Map<String, dynamic>? stored = await OfflineStore.loadFarm();
+      if (stored != null && stored.isNotEmpty) {
+        _applyFarmSnapshot(stored);
+      }
+    } catch (_) {}
+    farmSyncPending = await OfflineStore.isDirty();
   }
 
   Map<String, dynamic> _farmSnapshot() {
@@ -2788,6 +3496,7 @@ class AppState extends ChangeNotifier {
       'liveGoodEggs': liveGoodEggs,
       'liveCrackedEggs': liveCrackedEggs,
       'liveDirtyEggs': liveDirtyEggs,
+      'liveCountersDate': liveCountersDate,
       'detectionRecords':
           detectionRecords.map((DetectionRecord r) => r.toJson()).toList(),
     };
@@ -2869,10 +3578,12 @@ class AppState extends ChangeNotifier {
     if (stored.containsKey('todayTrayStockSet')) {
       todayTrayStockSet = stored['todayTrayStockSet'] as int? ?? 0;
     }
-    _syncTrayInventoryFromGrading();
     liveGoodEggs = stored['liveGoodEggs'] as int? ?? liveGoodEggs;
     liveCrackedEggs = stored['liveCrackedEggs'] as int? ?? liveCrackedEggs;
     liveDirtyEggs = stored['liveDirtyEggs'] as int? ?? liveDirtyEggs;
+    liveCountersDate =
+        stored['liveCountersDate'] as String? ?? liveCountersDate;
+    ensureDailyProductionRollover(persist: false);
     if (workerTodayCollection <= 0) {
       workerTodayCollection = todayProductionTotal;
     }
@@ -2907,6 +3618,7 @@ class AppState extends ChangeNotifier {
         liveDirtyEggs = boardCounts.dirty;
       }
     }
+    reconcileLinkedEggStock();
   }
 
   Future<void> persistFarm({
@@ -2914,14 +3626,22 @@ class AppState extends ChangeNotifier {
     bool notify = true,
     bool clearLiveBoard = false,
   }) async {
-    // Firebase is the only store — push via /farm/snapshot (no SharedPreferences ledger).
     if (clearLiveBoard || _liveBoardHardReset) {
       await OfflineStore.clearLiveDetections();
     }
+    // Always write local ledger first so sales survive refresh / offline.
+    try {
+      await OfflineStore.saveFarm(
+        _farmSnapshot(),
+        allowEmptyLiveBoard: clearLiveBoard || _liveBoardHardReset,
+      );
+    } catch (_) {}
     if (!markDirty) {
       farmSyncPending = false;
+      await OfflineStore.markSynced();
     } else {
       farmSyncPending = true;
+      await OfflineStore.markDirty();
       if (backendReachable) {
         unawaited(_pushFarmIfDirty());
       }
@@ -3045,18 +3765,18 @@ class AppState extends ChangeNotifier {
     return merged;
   }
 
-  void addEggSale(EggSale sale) {
+  Future<bool> addEggSale(EggSale sale) async {
     if (deletedEggSaleIds.contains(sale.id) ||
         eggSales.any((EggSale existing) => existing.id == sale.id)) {
-      return;
+      return false;
     }
     final String size = normalizeSellableSize(sale.size);
     final int needEggs = sale.eggCount;
     if (needEggs > eggsAvailableForSize(size)) {
-      return;
+      return false;
     }
     if (sale.perTray && sale.quantity > traysAvailableForSize(size)) {
-      return;
+      return false;
     }
     eggSales = <EggSale>[
       EggSale(
@@ -3075,8 +3795,9 @@ class AppState extends ChangeNotifier {
     ];
     _applySaleToInventory(eggSales.first);
     _syncTrayInventoryFromGrading();
-    unawaited(persistFarm());
-    notifyListeners();
+    // Await local persist so a quick refresh cannot drop the new sale.
+    await persistFarm();
+    return true;
   }
 
   /// Permanently removes a sale from UI + shared farm DB and restores stock.
@@ -3114,16 +3835,19 @@ class AppState extends ChangeNotifier {
   }
 
   void replaceGradingRecords(List<GradingRecord> records) {
-    gradingRecords = List<GradingRecord>.from(records);
-    _syncTrayInventoryFromGrading();
-    unawaited(persistFarm());
+    gradingRecords = List<GradingRecord>.from(records)
+        .where((GradingRecord r) => !r.id.startsWith('auto-'))
+        .toList();
+    reconcileLinkedEggStock(persist: true);
     notifyListeners();
   }
 
-  /// Keeps packaging / Grade A inventory rows aligned with auto tray math.
+  /// Keeps packaging / Grade A / waste inventory rows aligned with live IoT.
   void _syncTrayInventoryFromGrading() {
     final int eggs = availableSellableEggs;
     final int trays = availableTrays;
+    final int cracked = liveCrackedEggs;
+    final int dirty = liveDirtyEggs;
     final List<InventoryItem> next = <InventoryItem>[];
     for (final InventoryItem item in inventoryItems) {
       if (item.id == 'inv-trays') {
@@ -3132,6 +3856,14 @@ class AppState extends ChangeNotifier {
       }
       if (item.id == 'inv-egg-a') {
         next.add(_withQuantity(item, eggs));
+        continue;
+      }
+      if (item.id == 'inv-cracked') {
+        next.add(_withQuantity(item, cracked));
+        continue;
+      }
+      if (item.id == 'inv-reject') {
+        next.add(_withQuantity(item, dirty));
         continue;
       }
       next.add(item);
@@ -3269,110 +4001,108 @@ class AppState extends ChangeNotifier {
     return user;
   }
 
-  /// Real Gmail only — reject @eggsystem.local and any non-Gmail host.
+  /// Real Gmail only — reject Yahoo, Outlook, iCloud, .local, and any other host.
   static bool isRealGmail(String email) {
-    final String normalized = email.trim().toLowerCase();
+    final String normalized = email.trim().toLowerCase().replaceAll(
+      RegExp(r'\.+$'),
+      '',
+    );
     if (normalized.isEmpty ||
         normalized.contains(' ') ||
-        normalized.split('@').length != 2) {
+        '@'.allMatches(normalized).length != 1) {
       return false;
     }
-    return normalized.endsWith('@gmail.com') ||
-        normalized.endsWith('@googlemail.com');
+    final int at = normalized.indexOf('@');
+    final String local = normalized.substring(0, at);
+    final String domain = normalized.substring(at + 1);
+    if (local.isEmpty ||
+        local.startsWith('.') ||
+        local.endsWith('.') ||
+        local.contains('..') ||
+        domain.isEmpty) {
+      return false;
+    }
+    // Exact domain only — not yahoo.com, outlook.com, hotmail.com, etc.
+    return domain == 'gmail.com' || domain == 'googlemail.com';
   }
 
   Future<void> login({required String email, required String password}) async {
     if (!isRealGmail(email)) {
       throw AuthException(
-        'Use a real Gmail account (@gmail.com). Local emails are not allowed.',
+        'Only @gmail.com accounts can access the Egg System. '
+        'Yahoo, Outlook, and other email providers are not allowed.',
         code: 'gmail_required',
       );
     }
-    // Hosted web → farm tunnel (workers.dev returns 429 on /auth/login).
-    // LAN/desktop → farm PC URL. Accounts live in Firebase only — no offline login.
-    backendBaseUrl = ApiConfig.apiBaseUrl;
-    _authApi = AuthApi(baseUrl: backendBaseUrl);
-    try {
-      final result = await _authApi.login(email: email, password: password);
-      final DemoUser user = await _respectSalesDesk(
-        DemoUser.fromJson(result.user),
-      );
-      await _persistSession(result.session.token);
-      _applySession(user, result.session);
-      backendReachable = true;
-      await _persistCachedUser();
-      await OfflineStore.clearLocalAccounts();
-      unawaited(
-        _finishLoginInBackground(email: email, password: password),
-      );
-      return;
-    } on AuthException catch (error) {
-      // Retry via Worker once if the first path failed with gateway errors.
-      if (ApiConfig.isHostedHttpsWeb &&
-          backendBaseUrl != ApiConfig.workersFarmUrl &&
-          (error.message.contains('429') ||
-              error.message.contains('502') ||
-              error.message.contains('503') ||
-              error.message.contains('530') ||
-              error.message.contains('timeout') ||
-              error.message.contains('Failed host lookup') ||
-              error.message.contains('SocketException') ||
-              error.message.contains('ClientException'))) {
-        try {
-          backendBaseUrl = ApiConfig.workersFarmUrl;
-          _authApi = AuthApi(baseUrl: backendBaseUrl);
-          final result = await _authApi.login(email: email, password: password);
-          final DemoUser user = await _respectSalesDesk(
-            DemoUser.fromJson(result.user),
-          );
-          await _persistSession(result.session.token);
-          _applySession(user, result.session);
-          backendReachable = true;
-          await _persistCachedUser();
-          await OfflineStore.clearLocalAccounts();
-          unawaited(
-            _finishLoginInBackground(email: email, password: password),
-          );
-          return;
-        } on AuthException catch (retryError) {
-          throw AuthException(
-            'Farm server unreachable. Accounts are stored in Firebase — '
-            'start the backend / tunnel, then sign in again. (${retryError.message})',
-            code: 'backend_unreachable',
-          );
+    // Prefer Worker / same-origin. egg-farm.eggsorting.site DNS is often parked
+    // (Namecheap), so skip it while hosted on workers.dev.
+    final List<String> loginBases = <String>[
+      if (ApiConfig.isHostedHttpsWeb) ApiConfig.apiBaseUrl,
+      ApiConfig.workersFarmUrl,
+      if (!ApiConfig.isHostedHttpsWeb) ApiConfig.farmTunnelUrl,
+    ].where((String u) => u.startsWith('https://')).toSet().toList();
+
+    Object? lastError;
+    for (final String base in loginBases) {
+      backendBaseUrl = base;
+      _authApi = AuthApi(baseUrl: backendBaseUrl);
+      try {
+        final String? trustToken = await SecureSessionStore.readDeviceTrust();
+        final result = await _authApi.login(
+          email: email,
+          password: password,
+          deviceTrustToken: trustToken,
+        );
+        final DemoUser user = await _respectSalesDesk(
+          DemoUser.fromJson(result.user),
+        );
+        await _persistSession(result.session.token);
+        await _persistDeviceTrust(result.deviceTrust);
+        _applySession(user, result.session);
+        backendReachable = true;
+        await _persistCachedUser();
+        await OfflineStore.clearLocalAccounts();
+        unawaited(
+          _finishLoginInBackground(email: email, password: password),
+        );
+        return;
+      } on AuthException catch (error) {
+        // MFA / wrong password / unverified must surface — never retry as "down".
+        if (error.isMfaRequired ||
+            error.isUnverified ||
+            error.isUnauthorized ||
+            error.code == 'gmail_required' ||
+            error.code == 'account_disabled' ||
+            error.code == 'rate_limited' ||
+            error.code == 'email_delivery_failed' ||
+            error.code == 'otp_delivery_failed' ||
+            error.code == 'phone_required' ||
+            error.code == 'invalid_phone') {
+          rethrow;
         }
-      }
-      rethrow;
-    } catch (error) {
-      // Network failures (timeout / DNS) are not AuthException — still retry Worker.
-      if (ApiConfig.isHostedHttpsWeb &&
-          backendBaseUrl != ApiConfig.workersFarmUrl) {
-        try {
-          backendBaseUrl = ApiConfig.workersFarmUrl;
-          _authApi = AuthApi(baseUrl: backendBaseUrl);
-          final result = await _authApi.login(email: email, password: password);
-          final DemoUser user = await _respectSalesDesk(
-            DemoUser.fromJson(result.user),
-          );
-          await _persistSession(result.session.token);
-          _applySession(user, result.session);
-          backendReachable = true;
-          await _persistCachedUser();
-          await OfflineStore.clearLocalAccounts();
-          unawaited(
-            _finishLoginInBackground(email: email, password: password),
-          );
-          return;
-        } catch (_) {
-          // fall through
+        if (error.code == 'backend_unreachable' ||
+            error.message.contains('429') ||
+            error.message.contains('502') ||
+            error.message.contains('503') ||
+            error.message.contains('521') ||
+            error.message.contains('530') ||
+            error.message.contains('Failed to fetch') ||
+            error.message.contains('Request failed')) {
+          lastError = error;
+          continue;
         }
+        rethrow;
+      } catch (error) {
+        lastError = error;
+        continue;
       }
-      throw AuthException(
-        'Cannot reach the farm server. Accounts are stored in Firebase only — '
-        'no offline sign-in. Start the backend, then try again.',
-        code: 'backend_unreachable',
-      );
     }
+    throw AuthException(
+      'Cannot reach the farm server. Accounts are stored in Firebase only — '
+      'no offline sign-in. Start the backend, then try again.'
+      '${lastError == null ? '' : ' ($lastError)'}',
+      code: 'backend_unreachable',
+    );
   }
 
   Future<void> completeLoginWithCode(
@@ -3387,6 +4117,7 @@ class AppState extends ChangeNotifier {
     final result = await _authApi.verifyLogin(code);
     final DemoUser user = await _respectSalesDesk(DemoUser.fromJson(result.user));
     await _persistSession(result.session.token);
+    await _persistDeviceTrust(result.deviceTrust);
     _applySession(user, result.session);
     backendReachable = true;
     await _persistCachedUser();
@@ -3410,14 +4141,15 @@ class AppState extends ChangeNotifier {
   }) async {
     if (!isRealGmail(email)) {
       throw AuthException(
-        'Use a real Gmail account (@gmail.com). Local emails are not allowed.',
+        'Only @gmail.com accounts can access the Egg System. '
+        'Yahoo, Outlook, and other email providers are not allowed.',
         code: 'gmail_required',
       );
     }
     final bool online = await connectBackend(silent: true);
     if (!online) {
       throw AuthException(
-        'Cannot reach the farm server on port 8000. Start the backend, then create the account.',
+        'Cannot reach the Cloudflare farm API. Start the farm PC origin + tunnel, then create the account.',
         code: 'backend_unreachable',
       );
     }
@@ -3496,46 +4228,58 @@ class AppState extends ChangeNotifier {
   }
 
   /// Admin creates a worker in Firebase. Returns status + verification code to share.
-  Future<({String message, String? verificationCode, bool emailSent})>
+  Future<({String message, String? verificationCode, bool emailSent, bool smsSent})>
       createWorkerAccount({
     required String name,
     required String email,
     required String password,
+    required String phone,
   }) async {
     return _adminCreateFarmAccount(
       name: name,
       email: email,
       password: password,
+      phone: phone,
       role: 'worker',
     );
   }
 
   /// Admin creates a sales-only account in Firebase (not auto-verified).
-  Future<({String message, String? verificationCode, bool emailSent})>
+  Future<({String message, String? verificationCode, bool emailSent, bool smsSent})>
       createSalesAccount({
     required String name,
     required String email,
     required String password,
+    required String phone,
   }) async {
     return _adminCreateFarmAccount(
       name: name,
       email: email,
       password: password,
+      phone: phone,
       role: 'sales',
     );
   }
 
-  Future<({String message, String? verificationCode, bool emailSent})>
+  Future<({String message, String? verificationCode, bool emailSent, bool smsSent})>
       _adminCreateFarmAccount({
     required String name,
     required String email,
     required String password,
+    required String phone,
     required String role,
   }) async {
     if (!isRealGmail(email)) {
       throw AuthException(
-        'Use a real Gmail account (@gmail.com).',
+        'Only @gmail.com accounts can access the Egg System. '
+        'Yahoo, Outlook, and other email providers are not allowed.',
         code: 'gmail_required',
+      );
+    }
+    if (phone.trim().isEmpty) {
+      throw AuthException(
+        'Enter a Philippine mobile number (09XXXXXXXXX) for SMS OTP.',
+        code: 'phone_required',
       );
     }
     final String? token = _sessionToken;
@@ -3557,6 +4301,7 @@ class AppState extends ChangeNotifier {
       name: name,
       email: email,
       password: password,
+      phone: phone,
       role: role,
     );
     final String? code = (result.verificationCode ?? '').trim().isEmpty
@@ -3566,6 +4311,7 @@ class AppState extends ChangeNotifier {
       message: result.message,
       verificationCode: code,
       emailSent: result.emailSent,
+      smsSent: result.smsSent,
     );
   }
 
@@ -3582,7 +4328,8 @@ class AppState extends ChangeNotifier {
   }) async {
     if (!isRealGmail(email)) {
       throw AuthException(
-        'Use a real Gmail account (@gmail.com). Local emails are not allowed.',
+        'Only @gmail.com accounts can access the Egg System. '
+        'Yahoo, Outlook, and other email providers are not allowed.',
         code: 'gmail_required',
       );
     }
@@ -3608,7 +4355,16 @@ class AppState extends ChangeNotifier {
     );
   }
 
-  Future<String> forgotPassword(String email) => _authApi.forgotPassword(email);
+  Future<String> forgotPassword(String email) {
+    if (!isRealGmail(email)) {
+      throw AuthException(
+        'Only @gmail.com accounts can access the Egg System. '
+        'Yahoo, Outlook, and other email providers are not allowed.',
+        code: 'gmail_required',
+      );
+    }
+    return _authApi.forgotPassword(email);
+  }
 
   Future<String> resetPassword({
     required String token,
@@ -3697,6 +4453,14 @@ class AppState extends ChangeNotifier {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await prefs.remove(_sessionStorageKey);
     }
+  }
+
+  Future<void> _persistDeviceTrust(AuthDeviceTrust? trust) async {
+    final String? token = trust?.token.trim();
+    if (token == null || token.isEmpty) {
+      return;
+    }
+    await SecureSessionStore.writeDeviceTrust(token);
   }
 
   void _clearSession({required bool notify}) {

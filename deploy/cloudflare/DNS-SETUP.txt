@@ -58,7 +58,7 @@ Stable farm URL becomes:
 6) TEST
 ============================================================
   https://egg-farm.eggsorting.site/health
-  https://egg-system.paghasianjustine.workers.dev
+  https://smartsort.paghasianjustine.workers.dev
 
 Never bookmark :8000 or trycloudflare.com.
 

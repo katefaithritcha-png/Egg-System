@@ -50,6 +50,9 @@ def cors_origins() -> list[str] | str:
         # Cloudflare-only — UI Worker + farm tunnel. No localhost / LAN.
         return [
             'https://egg-system.paghasianjustine.workers.dev',
+            'https://smartsort.paghasianjustine.workers.dev',
+            'https://smartsort.site',
+            'https://www.smartsort.site',
             'https://egg-farm.eggsorting.site',
         ]
     return [o.strip() for o in raw.split(',') if o.strip()]
@@ -193,6 +196,7 @@ def gate_farm_routes(
         '/farm/snapshot',
         '/api/egg-records',
         '/api/egg-sync',
+        '/api/sorted-ledger',
     }
 
     def _before():

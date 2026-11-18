@@ -1,0 +1,64 @@
+SETUP: https://smartsort.site  (clean URL — no paghasianjustine)
+
+Right now smartsort.site nameservers are DreamHost, not Cloudflare.
+Move the domain to Cloudflare, then attach the Worker.
+
+============================================================
+1) ADD DOMAIN IN CLOUDFLARE
+============================================================
+1. https://dash.cloudflare.com → Add a domain
+2. Enter: smartsort.site
+3. Free plan → Continue
+4. Copy the 2 Cloudflare nameservers shown
+
+============================================================
+2) POINT REGISTRAR / DREAMHOST TO CLOUDFLARE
+============================================================
+Current NS (must change):
+  ns1.dreamhost.com
+  ns2.dreamhost.com
+  ns3.dreamhost.com
+
+Where you manage DNS for smartsort.site (DreamHost panel or registrar):
+1. Set Custom nameservers = the 2 Cloudflare NS only
+2. Turn OFF DNSSEC if it is on
+3. Save and wait until Cloudflare Overview = Active (green)
+   (often 15 min–few hours)
+
+Check:
+  nslookup -type=NS smartsort.site 8.8.8.8
+
+============================================================
+3) ATTACH WORKER CUSTOM DOMAIN
+============================================================
+After Active, on the farm PC:
+
+  cd "c:\Egg System\deploy\cloudflare"
+  flutter build web --release
+  "C:\Program Files\NodeJS\node.exe" node_modules\wrangler\bin\wrangler.js deploy
+
+wrangler.toml already has:
+  routes = smartsort.site + www.smartsort.site (custom_domain)
+
+Or in dashboard:
+  Workers & Pages → smartsort → Settings → Domains & Routes
+  → Add → Custom domain → smartsort.site
+
+Then:
+  echo https://egg-farm.eggsorting.site| "C:\Program Files\NodeJS\node.exe" node_modules\wrangler\bin\wrangler.js secret put FARM_ORIGIN
+
+============================================================
+4) TEST
+============================================================
+  https://smartsort.site
+  https://smartsort.site/health   (proxied via Worker if FARM_ORIGIN set)
+
+Bookmark ONLY https://smartsort.site
+(workers.dev still works as backup until you delete it)
+
+============================================================
+FASTER ALTERNATIVE (already on Cloudflare)
+============================================================
+If buying/moving smartsort.site is hard, use subdomain on eggsorting.site:
+  https://smartsort.eggsorting.site
+(Workers custom domain on eggsorting.site zone — no DreamHost move.)

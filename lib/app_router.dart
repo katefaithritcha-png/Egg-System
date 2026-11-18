@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_config.dart';
 import 'app_state.dart';
+import 'app_update.dart';
 import 'auth_api.dart';
 import 'csv_download.dart';
 import 'egg_breakpoints.dart';
@@ -53,12 +56,16 @@ class AppRouter {
       String? email;
       String? password;
       String? verificationCode;
+      String mode = 'verify';
       if (args is String) {
         email = args;
       } else if (args is Map) {
         email = args['email'] as String?;
         password = args['password'] as String?;
         verificationCode = args['verificationCode'] as String?;
+        mode = (args['mode'] as String?)?.trim().isNotEmpty == true
+            ? (args['mode'] as String).trim()
+            : 'verify';
       }
       return _page(
         settings,
@@ -67,6 +74,7 @@ class AppRouter {
           email: email,
           password: password,
           verificationCode: verificationCode,
+          mode: mode,
         ),
       );
     }
@@ -104,12 +112,11 @@ class AppRouter {
       );
     }
 
-    // Worker floor: production/QC/dashboard/profile only.
+    // Worker floor: no Egg Sales desk / accounts / inventory / reports sales.
     if (appState.isWorker &&
         (path == AppPaths.sales ||
             path == AppPaths.accounts ||
-            path == AppPaths.inventory ||
-            path == AppPaths.reports)) {
+            path == AppPaths.inventory)) {
       return _page(
         settings,
         AccessDeniedScreen(appState: appState, requestedPath: path),
@@ -139,7 +146,8 @@ class AppRouter {
       case AppPaths.production:
         return _page(settings, ProductionScreen(appState: appState));
       case AppPaths.grading:
-        return _page(settings, GradingScreen(appState: appState));
+        // QC lives inside Production — keep route for old bookmarks.
+        return _page(settings, ProductionScreen(appState: appState));
       case AppPaths.inventory:
         return _page(settings, InventoryScreen(appState: appState));
       case AppPaths.reports:
@@ -239,9 +247,9 @@ class AccessDeniedScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _StatusScaffold(
-      title: 'Admin Access Only',
+      title: 'Access Denied',
       message:
-          '$requestedPath is restricted to admin users. Current role: ${appState.role?.name ?? 'guest'}.',
+          '$requestedPath is not available for your role (${appState.role?.name ?? 'guest'}).',
       actionLabel: 'Back to dashboard',
       onPressed: () =>
           Navigator.of(context).pushReplacementNamed(AppPaths.dashboard),
@@ -420,12 +428,15 @@ class _AuthScreenState extends State<AuthScreen> {
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
+  final TextEditingController _mfaCodeController = TextEditingController();
 
-  bool _workerSignUp = false;
+  // Public signup disabled — Admin creates worker accounts in Account Management.
   bool _obscurePassword = true;
   bool _rememberMe = false;
   bool _submitting = false;
+  bool _awaitingMfa = false;
   String? _error;
+  String? _info;
 
   @override
   void initState() {
@@ -438,6 +449,7 @@ class _AuthScreenState extends State<AuthScreen> {
     _nameController.dispose();
     _emailController.dispose();
     _passwordController.dispose();
+    _mfaCodeController.dispose();
     super.dispose();
   }
 
@@ -467,6 +479,7 @@ class _AuthScreenState extends State<AuthScreen> {
     required String password,
     String? verificationCode,
     String? message,
+    String mode = 'verify',
   }) {
     if (message != null && message.isNotEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
@@ -476,10 +489,22 @@ class _AuthScreenState extends State<AuthScreen> {
       arguments: <String, String>{
         'email': email,
         'password': password,
+        'mode': mode,
         if (verificationCode != null && verificationCode.isNotEmpty)
           'verificationCode': verificationCode,
       },
     );
+  }
+
+  void _enterMfaStep({String? presetCode, String? info}) {
+    _mfaCodeController.text = (presetCode ?? '').trim();
+    setState(() {
+      _awaitingMfa = true;
+      _error = null;
+      _info = info ??
+          'Password accepted. Enter the 6-digit code we sent to your Gmail.';
+      _submitting = false;
+    });
   }
 
   Future<void> _submit() async {
@@ -491,50 +516,19 @@ class _AuthScreenState extends State<AuthScreen> {
     final String email = _emailController.text.trim();
     final String password = _passwordController.text;
 
+    if (_awaitingMfa) {
+      await _submitMfaCode(email: email, password: password);
+      return;
+    }
+
     setState(() {
       _submitting = true;
       _error = null;
+      _info = null;
     });
 
     try {
-      if (_workerSignUp) {
-        final String name = _nameController.text.trim();
-        if (name.isEmpty) {
-          setState(() => _error = 'Name is required');
-          return;
-        }
-        final String? passwordError = _validateNewPassword(password);
-        if (passwordError != null) {
-          setState(() => _error = passwordError);
-          return;
-        }
-        final AuthMailResult result = await widget.appState.signup(
-          name: name,
-          email: email,
-          password: password,
-          role: 'worker',
-        );
-        if (!mounted) {
-          return;
-        }
-        if (widget.appState.isAuthenticated) {
-          Navigator.of(context).pushReplacementNamed(_homeRoute(widget.appState));
-          return;
-        }
-        // Codes are emailed to the real Gmail — always open verify after signup.
-        _openVerifyEmail(
-          email: email,
-          password: password,
-          message:
-              'We sent a verification code to $email. Check your Gmail inbox (and Spam).',
-        );
-        if (result.message.isNotEmpty && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(result.message)),
-          );
-        }
-        return;
-      }
+      // Public self-signup removed — only Admin creates worker accounts.
       await widget.appState.login(email: email, password: password);
       await _persistRememberedEmail(email);
       if (!mounted) {
@@ -545,13 +539,37 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) {
         return;
       }
-      if (error.isUnverified || error.code == 'email_delivery_failed') {
+      // SMS / Gmail MFA after password (skipped for 15 days once this device is trusted).
+      if (error.code == 'phone_required') {
+        setState(() => _error = error.message);
+        return;
+      }
+      if (error.isMfaRequired ||
+          error.code == 'email_delivery_failed' ||
+          error.code == 'otp_delivery_failed') {
+        final String dest = (error.phoneMasked ?? '').trim().isNotEmpty
+            ? error.phoneMasked!
+            : email;
+        _enterMfaStep(
+          presetCode: error.verificationCode,
+          info: error.code == 'otp_delivery_failed' ||
+                  error.code == 'email_delivery_failed'
+              ? error.message
+              : error.message.toLowerCase().contains('sms otp failed')
+                  ? 'Password accepted. SMS failed — enter the 6-digit code from Gmail ($email). '
+                      'After this, this device stays trusted for 15 days.'
+                  : 'Password accepted. Enter the 6-digit code sent to $dest (SMS) and $email (Gmail). '
+                      'After this, this device stays trusted for 15 days.',
+        );
+        return;
+      }
+      if (error.isUnverified) {
         _openVerifyEmail(
           email: email,
           password: password,
-          message: error.code == 'email_delivery_failed'
-              ? 'Account saved. Fix farm email settings, then tap Resend to get your Gmail code.'
-              : 'Check $email for the 6-digit code.',
+          verificationCode: error.verificationCode,
+          mode: 'verify',
+          message: 'Check $email for the 6-digit code.',
         );
         return;
       }
@@ -565,6 +583,85 @@ class _AuthScreenState extends State<AuthScreen> {
             ? error.message
             : 'Cannot reach the farm server. Check your connection and try again.';
       });
+    } finally {
+      if (mounted && !_awaitingMfa) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  Future<void> _submitMfaCode({
+    required String email,
+    required String password,
+  }) async {
+    final String code = _mfaCodeController.text.replaceAll(RegExp(r'\D'), '');
+    if (code.length != 6) {
+      setState(() => _error = 'Enter all 6 digits from your Gmail.');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      await widget.appState.completeLoginWithCode(code, password: password);
+      await _persistRememberedEmail(email);
+      if (!mounted) {
+        return;
+      }
+      Navigator.of(context).pushReplacementNamed(_homeRoute(widget.appState));
+    } on AuthException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _error = error.message);
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _error = 'Unable to verify the code. Try again.');
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  Future<void> _resendMfaCode() async {
+    final String email = _emailController.text.trim();
+    final String password = _passwordController.text;
+    if (email.isEmpty) {
+      setState(() => _error = 'Enter your Gmail first.');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      final AuthMailResult result = await widget.appState.resendVerification(
+        email,
+        password: password,
+      );
+      if (!mounted) {
+        return;
+      }
+      if ((result.verificationCode ?? '').trim().isNotEmpty) {
+        _mfaCodeController.text = result.verificationCode!.trim();
+      }
+      setState(() {
+        _info = 'A new sign-in code was sent to $email. Check Gmail (and Spam).';
+      });
+    } on AuthException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _error = error.message);
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _error = 'Unable to resend the code right now.');
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -590,23 +687,15 @@ class _AuthScreenState extends State<AuthScreen> {
     if (trimmed.isEmpty) {
       return 'Email is required';
     }
-    final String normalized = trimmed.toLowerCase();
-    if (normalized.contains(' ') ||
-        normalized.split('@').length != 2 ||
-        !(normalized.endsWith('@gmail.com') ||
-            normalized.endsWith('@googlemail.com'))) {
-      return 'Use a real Gmail account (@gmail.com)';
-    }
-    if (normalized.endsWith('.local') ||
-        normalized.contains('@eggsystem.local')) {
-      return 'Local emails are not allowed';
+    if (!AppState.isRealGmail(trimmed)) {
+      return 'Only @gmail.com is allowed (no Yahoo, Outlook, etc.)';
     }
     return null;
   }
 
   InputDecoration _fieldDecoration({
-    required String hintText,
     required IconData icon,
+    required String hintText,
     Widget? suffixIcon,
   }) {
     final OutlineInputBorder border = OutlineInputBorder(
@@ -657,23 +746,7 @@ class _AuthScreenState extends State<AuthScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          Image.asset(
-            'assets/egg-factory-bg.jpg',
-            fit: BoxFit.cover,
-          ),
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: <Color>[
-                  Color(0xCC3A2A12),
-                  Color(0xB31A120C),
-                  Color(0xE6140E0A),
-                ],
-              ),
-            ),
-          ),
+          const _FactoryBackdrop(),
           SafeArea(
             child: LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
@@ -697,37 +770,7 @@ class _AuthScreenState extends State<AuthScreen> {
                           mainAxisAlignment: MainAxisAlignment.center,
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                      ClipOval(
-                        child: Image.asset(
-                          'assets/egg-logo.png',
-                          width: 72,
-                          height: 72,
-                          fit: BoxFit.cover,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      const Text(
-                        'SMARTSORT',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: Color(0xFFE8B84A),
-                          fontSize: 28,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.6,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      const Text(
-                        'EGG SIZING, SORTING & INVENTORY SYSTEM',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: Color(0xFFE8B84A),
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.3,
-                        ),
-                      ),
-                      const SizedBox(height: 22),
+                      // Brand icon sits on the card — one leveled block.
                       DecoratedBox(
                         decoration: BoxDecoration(
                           color: const Color(0xD9241C16),
@@ -742,71 +785,98 @@ class _AuthScreenState extends State<AuthScreen> {
                           ],
                         ),
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(24, 28, 24, 22),
+                          padding: const EdgeInsets.fromLTRB(24, 22, 24, 22),
                           child: Form(
                             key: _formKey,
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: <Widget>[
+                    Center(
+                      child: ClipOval(
+                        child: Image.asset(
+                          'assets/egg-logo.png',
+                          width: 64,
+                          height: 64,
+                          fit: BoxFit.cover,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'SMARTSORT',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Color(0xFFE8B84A),
+                        fontSize: 24,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'EGG SIZING, SORTING & INVENTORY SYSTEM',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Color(0xFFE8B84A),
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.2,
+                      ),
+                    ),
+                    const SizedBox(height: 18),
                     Text(
-                      _workerSignUp ? 'Create worker account' : 'Welcome Back!',
+                      _awaitingMfa ? '2-step verification' : 'Welcome Back!',
                       textAlign: TextAlign.center,
                       style: const TextStyle(
                         color: _ink,
-                        fontSize: 30,
+                        fontSize: 26,
                         fontWeight: FontWeight.w800,
                         height: 1.15,
                       ),
                     ),
-                    if (!_workerSignUp) ...<Widget>[
-                      const SizedBox(height: 8),
-                      const Text(
-                        'Log in to continue to SMARTSORT',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: _muted,
-                          fontSize: 15,
-                          height: 1.3,
-                        ),
+                    const SizedBox(height: 6),
+                    Text(
+                      _awaitingMfa
+                          ? 'Enter the code from your Gmail to finish signing in'
+                          : 'Log in to continue to SMARTSORT',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: _muted,
+                        fontSize: 14,
+                        height: 1.3,
                       ),
-                    ],
-                    const SizedBox(height: 32),
-                    if (_workerSignUp) ...<Widget>[
-                      _fieldLabel('Full name'),
-                      TextFormField(
-                        controller: _nameController,
-                        textInputAction: TextInputAction.next,
-                        cursorColor: _orange,
-                        style: const TextStyle(color: Colors.white, fontSize: 15),
-                        decoration: _fieldDecoration(
-                          hintText: 'Enter your name',
-                          icon: Icons.person_outline,
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                    ],
+                    ),
+                    const SizedBox(height: 24),
                     _fieldLabel('Email'),
                     TextFormField(
                       controller: _emailController,
+                      enabled: !_awaitingMfa,
                       keyboardType: TextInputType.emailAddress,
                       textInputAction: TextInputAction.next,
                       cursorColor: _orange,
                       style: const TextStyle(color: Colors.white, fontSize: 15),
                       validator: _validateEmail,
                       decoration: _fieldDecoration(
-                        hintText: 'Enter your email',
                         icon: Icons.mail_outline_rounded,
+                        hintText: 'Enter your email',
                       ),
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 16),
                     _fieldLabel('Password'),
                     TextFormField(
                       controller: _passwordController,
+                      enabled: !_awaitingMfa,
                       obscureText: _obscurePassword,
-                      textInputAction: TextInputAction.done,
+                      textInputAction: _awaitingMfa
+                          ? TextInputAction.next
+                          : TextInputAction.done,
                       cursorColor: _orange,
                       style: const TextStyle(color: Colors.white, fontSize: 15),
-                      onFieldSubmitted: (_) => _submit(),
+                      onFieldSubmitted: (_) {
+                        if (!_awaitingMfa) {
+                          _submit();
+                        }
+                      },
                       validator: (String? value) {
                         if ((value ?? '').isEmpty) {
                           return 'Password is required';
@@ -814,8 +884,8 @@ class _AuthScreenState extends State<AuthScreen> {
                         return null;
                       },
                       decoration: _fieldDecoration(
-                        hintText: 'Enter your password',
                         icon: Icons.lock_outline_rounded,
+                        hintText: 'Enter your password',
                         suffixIcon: IconButton(
                           onPressed: () {
                             setState(() {
@@ -832,8 +902,34 @@ class _AuthScreenState extends State<AuthScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    if (!_workerSignUp)
+                    if (_awaitingMfa) ...<Widget>[
+                      const SizedBox(height: 16),
+                      _fieldLabel('Sign-in code'),
+                      TextFormField(
+                        controller: _mfaCodeController,
+                        keyboardType: TextInputType.number,
+                        textInputAction: TextInputAction.done,
+                        cursorColor: _orange,
+                        maxLength: 6,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 22,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 8,
+                        ),
+                        inputFormatters: <TextInputFormatter>[
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(6),
+                        ],
+                        onFieldSubmitted: (_) => _submit(),
+                        decoration: _fieldDecoration(
+                          icon: Icons.pin_outlined,
+                          hintText: '6-digit code',
+                        ).copyWith(counterText: ''),
+                      ),
+                    ],
+                    if (!_awaitingMfa) ...<Widget>[
+                      const SizedBox(height: 8),
                       Wrap(
                         spacing: 8,
                         runSpacing: 4,
@@ -890,6 +986,19 @@ class _AuthScreenState extends State<AuthScreen> {
                           ),
                         ],
                       ),
+                    ],
+                    if (_info != null) ...<Widget>[
+                      const SizedBox(height: 10),
+                      Text(
+                        _info!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Color(0xFFE8B84A),
+                          height: 1.35,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                    ],
                     if (_error != null) ...<Widget>[
                       const SizedBox(height: 8),
                       Text(
@@ -927,37 +1036,49 @@ class _AuthScreenState extends State<AuthScreen> {
                                 color: Color(0xFF2A2118),
                               ),
                             )
-                          : Text(_workerSignUp ? 'Sign up' : 'Log In'),
+                          : Text(_awaitingMfa ? 'Finish sign-in' : 'Log In'),
                     ),
-                    const SizedBox(height: 28),
-                    Wrap(
-                      alignment: WrapAlignment.center,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: <Widget>[
-                        Text(
-                          _workerSignUp
-                              ? 'Already have an account? '
-                              : "Don't have an account? ",
-                          style: const TextStyle(color: _muted, fontSize: 14),
+                    if (!_awaitingMfa) ...<Widget>[
+                      const SizedBox(height: 8),
+                      TextButton.icon(
+                        onPressed: _submitting
+                            ? null
+                            : () {
+                                unawaited(AppUpdateService.openDownloadPage());
+                              },
+                        icon: const Icon(Icons.android_rounded, color: _orange),
+                        label: const Text(
+                          'Download Android APK',
+                          style: TextStyle(color: _orange),
                         ),
-                        GestureDetector(
-                          onTap: () {
-                            setState(() {
-                              _workerSignUp = !_workerSignUp;
-                              _error = null;
-                            });
-                          },
-                          child: Text(
-                            _workerSignUp ? 'Sign in' : 'Sign up',
-                            style: const TextStyle(
-                              color: _orange,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
+                      ),
+                    ],
+                    if (_awaitingMfa) ...<Widget>[
+                      const SizedBox(height: 4),
+                      TextButton(
+                        onPressed: _submitting ? null : _resendMfaCode,
+                        child: const Text(
+                          'Resend SMS / email code',
+                          style: TextStyle(color: _muted),
                         ),
-                      ],
-                    ),
+                      ),
+                      TextButton(
+                        onPressed: _submitting
+                            ? null
+                            : () {
+                                setState(() {
+                                  _awaitingMfa = false;
+                                  _mfaCodeController.clear();
+                                  _info = null;
+                                  _error = null;
+                                });
+                              },
+                        child: const Text(
+                          'Back to password',
+                          style: TextStyle(color: _orange),
+                        ),
+                      ),
+                    ],
                               ],
                             ),
                           ),
@@ -1058,8 +1179,11 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
               onFieldSubmitted: (_) => _submit(),
               validator: (String? value) {
                 final String trimmed = value?.trim() ?? '';
-                if (trimmed.isEmpty || !trimmed.contains('@')) {
+                if (trimmed.isEmpty) {
                   return 'Enter a valid email';
+                }
+                if (!AppState.isRealGmail(trimmed)) {
+                  return 'Only @gmail.com is allowed (no Yahoo, Outlook, etc.)';
                 }
                 return null;
               },
@@ -1119,12 +1243,15 @@ class VerifyEmailScreen extends StatefulWidget {
     this.email,
     this.password,
     this.verificationCode,
+    this.mode = 'verify',
   });
 
   final AppState appState;
   final String? email;
   final String? password;
   final String? verificationCode;
+  /// `login` = 2-step MFA after password; `verify` = first-time email verify.
+  final String mode;
 
   @override
   State<VerifyEmailScreen> createState() => _VerifyEmailScreenState();
@@ -1137,9 +1264,15 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   String? _message;
   String? _error;
 
+  bool get _isLoginMfa => widget.mode.trim().toLowerCase() == 'login';
+
   @override
   void initState() {
     super.initState();
+    final String? preset = widget.verificationCode?.trim();
+    if (preset != null && preset.isNotEmpty) {
+      _tokenController.text = preset;
+    }
   }
 
   @override
@@ -1160,6 +1293,17 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       _message = null;
     });
     try {
+      if (_isLoginMfa) {
+        await widget.appState.completeLoginWithCode(
+          token,
+          password: widget.password,
+        );
+        if (!mounted) {
+          return;
+        }
+        Navigator.of(context).pushReplacementNamed(_homeRoute(widget.appState));
+        return;
+      }
       final String message = await widget.appState.verifyEmail(token);
       if (!mounted) {
         return;
@@ -1254,6 +1398,29 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       if (!mounted) {
         return;
       }
+      // Gmail link confirmed — still need the 6-digit login MFA code.
+      if (error.isMfaRequired || error.code == 'email_delivery_failed') {
+        final String note = error.code == 'email_delivery_failed'
+            ? 'Gmail confirmed, but the farm could not email your sign-in code. Fix SMTP, then tap Resend.'
+            : 'Gmail confirmed. Enter the 6-digit sign-in code sent to $email.';
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(note)),
+          );
+        }
+        Navigator.of(context).pushReplacementNamed(
+          AppPaths.verifyEmail,
+          arguments: <String, String>{
+            'email': email,
+            'password': password,
+            'mode': 'login',
+            if (error.verificationCode != null &&
+                error.verificationCode!.isNotEmpty)
+              'verificationCode': error.verificationCode!,
+          },
+        );
+        return;
+      }
       setState(() => _error = error.message);
     } catch (_) {
       if (!mounted) {
@@ -1270,7 +1437,7 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   @override
   Widget build(BuildContext context) {
     return _AuthFormScaffold(
-      title: 'Verify email',
+      title: _isLoginMfa ? '2-step verification' : 'Verify email',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -1301,7 +1468,9 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                 Text(
                   _verified
                       ? 'Email confirmed'
-                      : 'Enter the 6-digit code',
+                      : (_isLoginMfa
+                          ? 'Enter your sign-in code'
+                          : 'Enter the 6-digit code'),
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: _AuthPalette.foreground,
@@ -1313,6 +1482,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                 Text(
                   _verified
                       ? 'Your account is verified. You can sign in and start using Egg System.'
+                      : _isLoginMfa
+                      ? (widget.email == null
+                          ? 'Password accepted. Open Gmail for the 6-digit sign-in code. After this, this device is trusted for 15 days.'
+                          : 'Password accepted. Enter the 6-digit code sent to ${widget.email}. This device will stay trusted for 15 days.')
                       : widget.email == null
                       ? 'Open your Gmail for the Egg System message. Enter the 6-digit code, or open the verification link then tap Continue below.'
                       : 'We emailed ${widget.email}. Enter the 6-digit code from Gmail, or open the verification link in that message then tap “I opened the Gmail link”.',
@@ -1372,7 +1545,11 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                 foregroundColor: _AuthPalette.primaryForeground,
                 padding: const EdgeInsets.symmetric(vertical: 16),
               ),
-              child: Text(_submitting ? 'Verifying…' : 'Verify code'),
+              child: Text(
+                _submitting
+                    ? 'Verifying…'
+                    : (_isLoginMfa ? 'Finish sign-in' : 'Verify code'),
+              ),
             ),
             const SizedBox(height: 4),
             TextButton(
@@ -1382,13 +1559,14 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                 style: TextStyle(color: _AuthPalette.mutedForeground),
               ),
             ),
-            TextButton(
-              onPressed: _submitting ? null : _confirmGmailLink,
-              child: const Text(
-                'I opened the Gmail link',
-                style: TextStyle(color: _AuthPalette.primary),
+            if (!_isLoginMfa)
+              TextButton(
+                onPressed: _submitting ? null : _confirmGmailLink,
+                child: const Text(
+                  'I opened the Gmail link',
+                  style: TextStyle(color: _AuthPalette.primary),
+                ),
               ),
-            ),
           ],
           TextButton(
             onPressed: () => Navigator.of(
@@ -1582,27 +1760,10 @@ class _AuthFormScaffold extends StatelessWidget {
   Widget build(BuildContext context) {
     final EdgeInsets viewInsets = MediaQuery.viewInsetsOf(context);
     return Scaffold(
+      backgroundColor: const Color(0xFF1A120C),
       body: Stack(
         children: <Widget>[
-          Positioned.fill(
-            child: ColoredBox(
-              color: const Color(0xFF140F0C),
-            ),
-          ),
-          Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: <Color>[
-                    _AuthPalette.overlayTop,
-                    _AuthPalette.overlayBottom,
-                  ],
-                ),
-              ),
-            ),
-          ),
+          const Positioned.fill(child: _FactoryBackdrop()),
           SafeArea(
             child: Center(
               child: SingleChildScrollView(
@@ -1756,6 +1917,38 @@ String _formatDashboardDate() {
   return '${months[now.month - 1]} ${now.day}, ${now.year}';
 }
 
+/// Login-page factory photo. Used behind every screen; the sidebar stays solid.
+class _FactoryBackdrop extends StatelessWidget {
+  const _FactoryBackdrop();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        ColoredBox(color: Color(0xFF1A120C)),
+        Image(
+          image: AssetImage('assets/egg-factory-bg.jpg'),
+          fit: BoxFit.cover,
+        ),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: <Color>[
+                Color(0xCC3A2A12),
+                Color(0xB31A120C),
+                Color(0xE6140E0A),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _DashboardPalette {
   static const Color foreground = _AuthPalette.foreground;
   static const Color mutedForeground = _AuthPalette.mutedForeground;
@@ -1867,159 +2060,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
     final bool isWorker = !appState.isAdmin;
 
-    // ── Worker stat cards — driven by live AppState data ──────────────────
-    final List<_DashboardStat> stats = isWorker
-        ? <_DashboardStat>[
-            _DashboardStat(
-              label: 'Today\'s Collection',
-              value: (appState.workerTodayCollection > 0
-                      ? appState.workerTodayCollection
-                      : appState.todayProductionTotal)
-                  .toString(),
-              unit: 'Eggs Collected',
-              icon: Icons.trending_up_rounded,
-              accent: _DashboardPalette.success,
-              route: AppPaths.production,
-            ),
-            _DashboardStat(
-              label: 'Grading Progress',
-              value:
-                  '${appState.liveGoodEggs > 0 ? ((appState.liveGoodEggs / (appState.liveGoodEggs + appState.liveCrackedEggs + appState.liveDirtyEggs).clamp(1, 999999)) * 100).toStringAsFixed(0) : '0'}%',
-              unit: 'Good Quality',
-              icon: Icons.fact_check_outlined,
-              accent: _DashboardPalette.primary,
-              route: AppPaths.grading,
-            ),
-            _DashboardStat(
-              label: 'Damaged / Rejected',
-              value: appState.workerDamagedCount.toString(),
-              unit: 'Cracked + Dirty',
-              icon: Icons.warning_amber_rounded,
-              accent: _DashboardPalette.warning,
-              route: AppPaths.grading,
-            ),
-          ]
-        : <_DashboardStat>[
-            _DashboardStat(
-              label: 'Current Inventory',
-              value: appState.totalInventoryUnits.toString(),
-              unit: 'Eggs in Stock',
-              icon: Icons.inventory_2_outlined,
-              accent: _DashboardPalette.foreground,
-              route: AppPaths.inventory,
-            ),
-            _DashboardStat(
-              label: 'Today\'s Sales',
-              value: appState.todaySalesEggCount > 0
-                  ? '₱${appState.todaySalesRevenue.toStringAsFixed(0)}'
-                  : '₱0',
-              unit: appState.todaySalesEggCount > 0
-                  ? '${appState.todaySalesEggCount} eggs sold'
-                  : 'Eggs Sold',
-              icon: Icons.payments_outlined,
-              accent: _DashboardPalette.primary,
-              route: AppPaths.inventory,
-            ),
-            _DashboardStat(
-              label: 'Damaged / Rejected',
-              value: '${appState.liveCrackedEggs + appState.liveDirtyEggs}',
-              unit: 'Cracked + Dirty',
-              icon: Icons.warning_amber_rounded,
-              accent: _DashboardPalette.warning,
-              route: AppPaths.grading,
-            ),
-          ];
-
-    // ── Worker quick links — four essential actions ────────────────────────
-    final List<_QuickLinkItem> quickLinks = isWorker
-        ? <_QuickLinkItem>[
-            const _QuickLinkItem(
-              label: 'Production',
-              route: AppPaths.production,
-              icon: Icons.egg_alt_outlined,
-            ),
-            const _QuickLinkItem(
-              label: 'Quality Control',
-              route: AppPaths.grading,
-              icon: Icons.shield_outlined,
-            ),
-            const _QuickLinkItem(
-              label: 'Profile',
-              route: AppPaths.profile,
-              icon: Icons.verified_user_outlined,
-            ),
-          ]
-        : const <_QuickLinkItem>[
-            _QuickLinkItem(
-              label: 'Production',
-              route: AppPaths.production,
-              icon: Icons.egg_alt_outlined,
-            ),
-            _QuickLinkItem(
-              label: 'Quality Control',
-              route: AppPaths.grading,
-              icon: Icons.shield_outlined,
-            ),
-            _QuickLinkItem(
-              label: 'Inventory',
-              route: AppPaths.inventory,
-              icon: Icons.inventory_2_outlined,
-            ),
-            _QuickLinkItem(
-              label: 'Reports',
-              route: AppPaths.reports,
-              icon: Icons.assessment_outlined,
-            ),
-          ];
-
-    Widget zoneLine = Text(
-      'Zone: ${user.assignedZone}',
-      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-        color: _DashboardPalette.mutedForeground,
-        letterSpacing: 0.4,
-      ),
-    );
-
     return EggScaffold(
       appState: appState,
-      title: 'Dashboard',
+      title: 'Home',
       selectedRoute: AppPaths.dashboard,
       body: LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
-          final Widget links = _QuickLinkGrid(items: quickLinks);
           final Widget inspect = _LiveInspectionLedger(appState: appState);
-          final Widget analytics = _EggAnalyticsBoard(appState: appState);
           if (!isWorker) {
             return _AdminDashboardBody(
               appState: appState,
-              links: links,
               inspect: inspect,
-              zoneLine: zoneLine,
             );
           }
-          final Widget kpis = _DashboardStatGrid(stats: stats);
+          // Worker home: Live Inspection only (no Overview / analytics / quick links).
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const _DashboardHeading('Overview'),
-              kpis,
-              const SizedBox(height: 16),
-              analytics,
-              const SizedBox(height: 16),
-              const _DashboardHeading('Modules'),
-              links,
-              const SizedBox(height: 16),
               inspect,
-              const SizedBox(height: 10),
-              zoneLine,
-              const SizedBox(height: 16),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: _LiveCameraStream(
-                  appState: appState,
-                  pollSnapshots: true,
-                ),
-              ),
             ],
           );
         },
@@ -2031,111 +2089,226 @@ class _DashboardScreenState extends State<DashboardScreen> {
 class _AdminDashboardBody extends StatefulWidget {
   const _AdminDashboardBody({
     required this.appState,
-    required this.links,
     required this.inspect,
-    required this.zoneLine,
   });
 
   final AppState appState;
-  final Widget links;
   final Widget inspect;
-  final Widget zoneLine;
 
   @override
   State<_AdminDashboardBody> createState() => _AdminDashboardBodyState();
 }
 
 class _AdminDashboardBodyState extends State<_AdminDashboardBody> {
-  final GlobalKey _productionOverviewKey = GlobalKey();
+  late DateTime _viewDay;
 
-  void _showProductionOverview() {
-    final BuildContext? target = _productionOverviewKey.currentContext;
-    if (target == null) {
+  @override
+  void initState() {
+    super.initState();
+    _viewDay = _dashboardDay(DateTime.now());
+    widget.appState.ensureDailyProductionRollover();
+    widget.appState.addListener(_onApp);
+  }
+
+  @override
+  void dispose() {
+    widget.appState.removeListener(_onApp);
+    super.dispose();
+  }
+
+  void _onApp() {
+    if (!mounted) {
       return;
     }
-    Scrollable.ensureVisible(
-      target,
-      duration: const Duration(milliseconds: 350),
-      curve: Curves.easeOut,
-      alignment: 0.05,
+    // Keep "today" view glued to the real calendar day after midnight rollover.
+    final DateTime today = _dashboardDay(DateTime.now());
+    if (_isViewingToday && _viewDay != today) {
+      setState(() => _viewDay = today);
+      return;
+    }
+    setState(() {});
+  }
+
+  bool get _isViewingToday =>
+      _viewDay == _dashboardDay(DateTime.now());
+
+  String get _viewDayLabel {
+    final String month = <String>[
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ][_viewDay.month - 1];
+    return '$month ${_viewDay.day}, ${_viewDay.year}';
+  }
+
+  Future<void> _pickViewDay() async {
+    final DateTime? picked = await _showFloatingEggCalendar(
+      context: context,
+      appState: widget.appState,
+      selected: _viewDay,
     );
+    if (picked == null || !mounted) {
+      return;
+    }
+    setState(() => _viewDay = _dashboardDay(picked));
   }
 
   @override
   Widget build(BuildContext context) {
     final AppState appState = widget.appState;
+    appState.ensureDailyProductionRollover(persist: false);
+    final int produced = appState.productionTotalForDate(_viewDay);
+    final int salesEggs = appState.salesEggCountForDate(_viewDay);
+    final double salesRevenue = appState.salesRevenueForDate(_viewDay);
+    final int damaged = appState.damagedCountForDate(_viewDay);
     final List<_DashboardStat> stats = <_DashboardStat>[
       _DashboardStat(
-        label: 'Today\'s Egg Production',
-        value: _productionBetween(
-          appState,
-          _dashboardDay(DateTime.now()),
-          _dashboardDay(DateTime.now()),
-        ).toString(),
-        unit: 'Eggs logged today',
+        label: _isViewingToday
+            ? 'Today\'s Egg Production'
+            : 'Production · $_viewDayLabel',
+        value: produced.toString(),
+        unit: _isViewingToday
+            ? 'Eggs logged today (resets each day)'
+            : 'Eggs recorded this date',
         icon: Icons.trending_up_rounded,
         accent: _DashboardPalette.success,
         route: AppPaths.production,
-        onTap: _showProductionOverview,
       ),
       _DashboardStat(
         label: 'Current Inventory',
         value: appState.totalInventoryUnits.toString(),
-        unit: 'Eggs in Stock',
+        unit: 'Eggs in Stock (live)',
         icon: Icons.inventory_2_outlined,
         accent: _DashboardPalette.foreground,
         route: AppPaths.inventory,
       ),
       _DashboardStat(
-        label: 'Today\'s Sales',
-        value: appState.todaySalesEggCount > 0
-            ? '₱${appState.todaySalesRevenue.toStringAsFixed(0)}'
+        label: _isViewingToday ? 'Today\'s Sales' : 'Sales · $_viewDayLabel',
+        value: salesEggs > 0
+            ? '₱${salesRevenue.toStringAsFixed(0)}'
             : '₱0',
-        unit: appState.todaySalesEggCount > 0
-            ? '${appState.todaySalesEggCount} eggs sold'
-            : 'Eggs Sold',
+        unit: salesEggs > 0 ? '$salesEggs eggs sold' : 'Eggs Sold',
         icon: Icons.payments_outlined,
         accent: _DashboardPalette.primary,
         route: AppPaths.inventory,
       ),
       _DashboardStat(
-        label: 'Damaged / Rejected',
-        value: '${appState.liveCrackedEggs}',
-        unit: 'Eggs Today',
+        label: _isViewingToday
+            ? 'Damaged / Rejected'
+            : 'Damaged · $_viewDayLabel',
+        value: '$damaged',
+        unit: _isViewingToday ? 'Eggs Today' : 'Eggs that date',
         icon: Icons.warning_amber_rounded,
         accent: _DashboardPalette.warning,
-        route: AppPaths.grading,
+        route: AppPaths.production,
       ),
     ];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        const _DashboardHeading('Analytics'),
-        _DashboardStatGrid(stats: stats),
-        const SizedBox(height: 16),
-        const _DashboardHeading('Modules'),
-        widget.links,
-        const SizedBox(height: 16),
-        KeyedSubtree(
-          key: _productionOverviewKey,
-          child: _WeeklyProductionOverview(appState: appState),
+        Row(
+          children: <Widget>[
+            const Expanded(child: _DashboardHeading('Analytics')),
+            TextButton.icon(
+              onPressed: _pickViewDay,
+              icon: const Icon(Icons.calendar_month_outlined, size: 18),
+              label: Text(_isViewingToday ? 'Today' : _viewDayLabel),
+              style: TextButton.styleFrom(
+                foregroundColor: _DashboardPalette.primary,
+              ),
+            ),
+            if (!_isViewingToday)
+              TextButton(
+                onPressed: () => setState(
+                  () => _viewDay = _dashboardDay(DateTime.now()),
+                ),
+                child: const Text('Back to today'),
+              ),
+          ],
         ),
-        const SizedBox(height: 16),
-        _InventoryStatusCard(appState: appState),
-        const SizedBox(height: 16),
-        widget.inspect,
-        const SizedBox(height: 10),
-        widget.zoneLine,
-        const SizedBox(height: 16),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: _LiveCameraStream(
-            appState: appState,
-            // Cloudflare cancels long /stream MJPEG; poll /live.jpg instead.
-            pollSnapshots: true,
+        const SizedBox(height: 8),
+        _DashboardStatGrid(stats: stats),
+        const SizedBox(height: 12),
+        _GlassSection(
+          title: 'Sorted stock by size',
+          titleIcon: Icons.grid_view_rounded,
+          trailing: const Text(
+            '1 tray = 30 eggs · live from farm',
+            style: TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final bool fourUp =
+                  constraints.maxWidth >= EggBreakpoints.medium;
+              int eggsFor(String size) {
+                if (_isViewingToday) {
+                  return appState.eggsAvailableForSize(size);
+                }
+                final String iso = _toIsoDate(_viewDay);
+                final String key = AppState.normalizeSellableSize(size);
+                return appState.gradingRecords
+                    .where(
+                      (GradingRecord r) =>
+                          r.date == iso &&
+                          r.quality.trim().toLowerCase() == 'good' &&
+                          AppState.normalizeSellableSize(r.size) == key,
+                    )
+                    .fold<int>(0, (int s, GradingRecord r) => s + r.quantity);
+              }
+
+              final List<Widget> cards = <Widget>[
+                for (final String size in AppState.sellableEggSizes)
+                  _SizeStockCard(
+                    size: size,
+                    eggs: eggsFor(size),
+                    trays: eggsFor(size) ~/ AppState.eggsPerTray,
+                  ),
+              ];
+              if (fourUp) {
+                return IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      for (int i = 0; i < cards.length; i++) ...<Widget>[
+                        if (i > 0) const SizedBox(width: 12),
+                        Expanded(child: cards[i]),
+                      ],
+                    ],
+                  ),
+                );
+              }
+              return Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: cards
+                    .map(
+                      (Widget c) => SizedBox(
+                        width: (constraints.maxWidth - 12) / 2,
+                        child: c,
+                      ),
+                    )
+                    .toList(),
+              );
+            },
           ),
         ),
+        const SizedBox(height: 16),
+        widget.inspect,
+        // Live camera sits inside Live Inspection panel for advisers/demo.
       ],
     );
   }
@@ -2151,336 +2324,108 @@ class ProductionScreen extends StatefulWidget {
 }
 
 class _ProductionScreenState extends State<ProductionScreen> {
-  late List<_ProductionEntry> _records;
+  late DateTime _viewDay;
 
   @override
   void initState() {
     super.initState();
-    _records = widget.appState.productionRecords
-        .map(
-          (ProductionRecord record) => _ProductionEntry.fromRecord(
-            record.id.isEmpty
-                ? 'seed-${record.date}-${record.source}'
-                : record.id,
-            record,
-          ),
-        )
-        .toList();
+    _viewDay = _dashboardDay(DateTime.now());
+    widget.appState.ensureDailyProductionRollover();
+    widget.appState.addListener(_onApp);
   }
 
-  String get _activeDateString {
-    if (_records.isEmpty) {
-      return _toIsoDate(DateTime.now());
-    }
-    final List<String> dates =
-        _records.map((record) => record.date).toSet().toList()..sort();
-    return dates.last;
+  @override
+  void dispose() {
+    widget.appState.removeListener(_onApp);
+    super.dispose();
   }
 
-  int get _todayTotal => _records
-      .where((record) => record.date == _activeDateString)
-      .fold<int>(0, (int sum, _ProductionEntry record) => sum + record.count);
-
-  int get _todayEntries =>
-      _records.where((record) => record.date == _activeDateString).length;
-
-  int get _allTimeTotal => _records.fold<int>(
-    0,
-    (int sum, _ProductionEntry record) => sum + record.count,
-  );
-
-  List<MapEntry<String, _DailyTotal>> get _dailyTotals {
-    final Map<String, _DailyTotal> grouped = <String, _DailyTotal>{};
-    for (final _ProductionEntry record in _records) {
-      final _DailyTotal current =
-          grouped[record.date] ?? const _DailyTotal(total: 0, records: 0);
-      grouped[record.date] = _DailyTotal(
-        total: current.total + record.count,
-        records: current.records + 1,
-      );
+  void _onApp() {
+    if (mounted) {
+      setState(() {});
     }
-    final List<MapEntry<String, _DailyTotal>> entries = grouped.entries.toList()
-      ..sort(
-        (MapEntry<String, _DailyTotal> a, MapEntry<String, _DailyTotal> b) =>
-            b.key.compareTo(a.key),
-      );
-    return entries;
+  }
+
+  String get _activeDateString => _toIsoDate(_viewDay);
+
+  bool get _isViewingToday => _viewDay == _dashboardDay(DateTime.now());
+
+  Future<void> _pickDay() async {
+    final DateTime? picked = await _showFloatingEggCalendar(
+      context: context,
+      appState: widget.appState,
+      selected: _viewDay,
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    setState(() => _viewDay = _dashboardDay(picked));
   }
 
   @override
   Widget build(BuildContext context) {
-    final List<_ProductionStat> stats = <_ProductionStat>[
-      _ProductionStat(
-        icon: Icons.egg_alt_outlined,
-        iconColor: _DashboardPalette.primary,
-        label: 'Today\'s Total',
-        value: _todayTotal.toString(),
-        suffix: 'eggs',
-      ),
-      _ProductionStat(
-        icon: Icons.schedule_outlined,
-        iconColor: _DashboardPalette.success,
-        label: 'Today\'s Entries',
-        value: _todayEntries.toString(),
-        suffix: 'records',
-      ),
-      _ProductionStat(
-        icon: Icons.trending_up_rounded,
-        iconColor: _DashboardPalette.warning,
-        label: 'All-Time Total',
-        value: _allTimeTotal.toString(),
-        suffix: 'eggs',
-      ),
-    ];
-
+    final bool isWorker = widget.appState.isWorker;
     return EggScaffold(
       appState: widget.appState,
       title: 'Production',
       selectedRoute: AppPaths.production,
       body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: _DashboardPalette.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: const Icon(
-                  Icons.egg_alt_outlined,
-                  color: _DashboardPalette.primary,
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'EGG PRODUCTION',
-                      style: Theme.of(context).textTheme.headlineSmall
-                          ?.copyWith(
-                            color: _DashboardPalette.foreground,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2,
-                          ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Automatic egg counting from live inspection — view only',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: _DashboardPalette.mutedForeground,
+          _ModulePageHeader(
+            icon: Icons.egg_alt_outlined,
+            title: 'EGG PRODUCTION',
+            subtitle: '',
+            actions: isWorker
+                ? null
+                : <Widget>[
+                    OutlinedButton.icon(
+                      onPressed: _pickDay,
+                      icon: const Icon(Icons.calendar_month_outlined, size: 18),
+                      label: Text(
+                        _isViewingToday ? 'Today' : _activeDateString,
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: _DashboardPalette.foreground,
+                        side: const BorderSide(
+                          color: _DashboardPalette.glassBorder,
+                        ),
+                        visualDensity: VisualDensity.compact,
                       ),
                     ),
+                    if (!_isViewingToday) ...<Widget>[
+                      const SizedBox(width: 8),
+                      TextButton(
+                        onPressed: () => setState(
+                          () => _viewDay = _dashboardDay(DateTime.now()),
+                        ),
+                        child: const Text('Jump to today'),
+                      ),
+                    ],
                   ],
-                ),
-              ),
-            ],
           ),
-          const SizedBox(height: 20),
-          _ProductionStatGrid(stats: stats),
-          const SizedBox(height: 20),
-          _GlassSection(
-            title: 'Daily Totals',
-            titleIcon: Icons.bar_chart_rounded,
-            child: _ProductionDailyTotals(
-              activeDateString: _activeDateString,
-              dailyTotals: _dailyTotals,
+          const SizedBox(height: 16),
+          _WeeklyProductionOverview(
+            appState: widget.appState,
+            selectedDay: _viewDay,
+            onDaySelected: isWorker
+                ? null
+                : (DateTime day) {
+                    setState(() => _viewDay = _dashboardDay(day));
+                  },
+            showCalendar: !isWorker,
+          ),
+          if (!isWorker) ...<Widget>[
+            const SizedBox(height: 18),
+            _QualityControlSection(
+              appState: widget.appState,
+              selectedDay: _viewDay,
+              onDaySelected: (DateTime day) {
+                setState(() => _viewDay = _dashboardDay(day));
+              },
             ),
-          ),
-          const SizedBox(height: 20),
-          _GlassSection(
-            title: 'Collection Records',
-            child: _ProductionRecordsTable(records: _records),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ProductionDailyTotals extends StatelessWidget {
-  const _ProductionDailyTotals({
-    required this.activeDateString,
-    required this.dailyTotals,
-  });
-
-  final String activeDateString;
-  final List<MapEntry<String, _DailyTotal>> dailyTotals;
-
-  @override
-  Widget build(BuildContext context) {
-    return Wrap(
-      spacing: 12,
-      runSpacing: 12,
-      children: dailyTotals
-          .map(
-            (MapEntry<String, _DailyTotal> entry) => _DailyTotalCard(
-              date: entry.key,
-              dailyTotal: entry.value,
-              activeDateString: activeDateString,
-            ),
-          )
-          .toList(),
-    );
-  }
-}
-
-class _DailyTotalCard extends StatelessWidget {
-  const _DailyTotalCard({
-    required this.date,
-    required this.dailyTotal,
-    required this.activeDateString,
-  });
-
-  final String date;
-  final _DailyTotal dailyTotal;
-  final String activeDateString;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool active = date == activeDateString;
-    return Container(
-      width: MediaQuery.sizeOf(context).width < EggBreakpoints.compact
-          ? MediaQuery.sizeOf(context).width - 48
-          : 240,
-      constraints: const BoxConstraints(maxWidth: 420),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: active
-            ? _DashboardPalette.primary.withValues(alpha: 0.08)
-            : _DashboardPalette.tabBackground,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: active
-              ? _DashboardPalette.primary.withValues(alpha: 0.28)
-              : _DashboardPalette.glassBorder,
-        ),
-      ),
-      child: Row(
-        children: <Widget>[
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  active ? 'Today' : date,
-                  style: const TextStyle(
-                    color: _DashboardPalette.mutedForeground,
-                    fontSize: 12,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  dailyTotal.total.toString(),
-                  style: const TextStyle(
-                    color: _DashboardPalette.foreground,
-                    fontSize: 28,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              Text(
-                '${dailyTotal.records} entries',
-                style: const TextStyle(
-                  color: _DashboardPalette.mutedForeground,
-                  fontSize: 12,
-                ),
-              ),
-              const SizedBox(height: 6),
-              if (active)
-                const Text(
-                  'LIVE',
-                  style: TextStyle(
-                    color: _DashboardPalette.primary,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1,
-                  ),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ProductionRecordsTable extends StatelessWidget {
-  const _ProductionRecordsTable({required this.records});
-
-  final List<_ProductionEntry> records;
-
-  @override
-  Widget build(BuildContext context) {
-    if (records.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 40),
-        child: Center(
-          child: Text(
-            'No production records yet',
-            style: TextStyle(color: _DashboardPalette.mutedForeground),
-          ),
-        ),
-      );
-    }
-
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Theme(
-        data: Theme.of(
-          context,
-        ).copyWith(dividerColor: _DashboardPalette.glassBorder),
-        child: DataTable(
-          horizontalMargin: 10,
-          columnSpacing: 28,
-          headingTextStyle: const TextStyle(
-            color: _DashboardPalette.mutedForeground,
-            fontWeight: FontWeight.w600,
-          ),
-          dataTextStyle: const TextStyle(color: _DashboardPalette.foreground),
-          columns: const <DataColumn>[
-            DataColumn(label: Text('Date')),
-            DataColumn(label: Text('Time')),
-            DataColumn(label: Text('Source')),
-            DataColumn(numeric: true, label: Text('Count')),
-            DataColumn(label: Text('Method')),
           ],
-          rows: records
-              .map(
-                (_ProductionEntry record) => DataRow(
-                  cells: <DataCell>[
-                    DataCell(Text(record.date)),
-                    DataCell(_TimeChip(timeSlot: record.timeSlot)),
-                    DataCell(
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          const Icon(
-                            Icons.home_work_outlined,
-                            size: 15,
-                            color: _DashboardPalette.mutedForeground,
-                          ),
-                          const SizedBox(width: 6),
-                          Text(record.source),
-                        ],
-                      ),
-                    ),
-                    DataCell(Text(record.count.toString())),
-                    DataCell(_MethodChip(method: record.method)),
-                  ],
-                ),
-              )
-              .toList(),
-        ),
+        ],
       ),
     );
   }
@@ -2736,65 +2681,6 @@ class _ProductionTextField extends StatelessWidget {
   }
 }
 
-class _TimeChip extends StatelessWidget {
-  const _TimeChip({required this.timeSlot});
-
-  final String timeSlot;
-
-  @override
-  Widget build(BuildContext context) {
-    final Color color = switch (timeSlot) {
-      'Morning' => _DashboardPalette.warning,
-      'Afternoon' => _DashboardPalette.primary,
-      _ => _DashboardPalette.foreground,
-    };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        timeSlot,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-    );
-  }
-}
-
-class _MethodChip extends StatelessWidget {
-  const _MethodChip({required this.method});
-
-  final String method;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool isIot = method == 'IoT Sensor';
-    final Color color = isIot
-        ? _DashboardPalette.success
-        : _DashboardPalette.mutedForeground;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        method,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-    );
-  }
-}
-
 String _formatLongDate(DateTime date) {
   const List<String> months = <String>[
     'January',
@@ -2823,42 +2709,6 @@ String _toIsoDate(DateTime date) {
   return '${date.year}-$month-$day';
 }
 
-class _ProductionEntry {
-  const _ProductionEntry({
-    required this.id,
-    required this.date,
-    required this.timeSlot,
-    required this.source,
-    required this.count,
-    required this.method,
-  });
-
-  factory _ProductionEntry.fromRecord(String id, ProductionRecord record) {
-    return _ProductionEntry(
-      id: id,
-      date: record.date,
-      timeSlot: record.timeSlot,
-      source: record.source,
-      count: record.count,
-      method: record.method,
-    );
-  }
-
-  final String id;
-  final String date;
-  final String timeSlot;
-  final String source;
-  final int count;
-  final String method;
-}
-
-class _DailyTotal {
-  const _DailyTotal({required this.total, required this.records});
-
-  final int total;
-  final int records;
-}
-
 class _ProductionStat {
   const _ProductionStat({
     required this.icon,
@@ -2875,16 +2725,23 @@ class _ProductionStat {
   final String suffix;
 }
 
-class GradingScreen extends StatefulWidget {
-  const GradingScreen({super.key, required this.appState});
+/// Quality / size / grading tables — embedded under Production overview.
+class _QualityControlSection extends StatefulWidget {
+  const _QualityControlSection({
+    required this.appState,
+    required this.selectedDay,
+    required this.onDaySelected,
+  });
 
   final AppState appState;
+  final DateTime selectedDay;
+  final ValueChanged<DateTime> onDaySelected;
 
   @override
-  State<GradingScreen> createState() => _GradingScreenState();
+  State<_QualityControlSection> createState() => _QualityControlSectionState();
 }
 
-class _GradingScreenState extends State<GradingScreen> {
+class _QualityControlSectionState extends State<_QualityControlSection> {
   static const List<String> _sizes = <String>[
     'Small',
     'Medium',
@@ -2895,19 +2752,13 @@ class _GradingScreenState extends State<GradingScreen> {
     'Good',
     'Cracked',
     'Dirty',
-    'Rejected',
   ];
 
   late List<_GradingEntry> _records;
-  late DateTime _qualityDate;
-  late DateTime _sizeDate;
 
   @override
   void initState() {
     super.initState();
-    final DateTime today = DateTime.now();
-    _qualityDate = DateTime(today.year, today.month, today.day);
-    _sizeDate = DateTime(today.year, today.month, today.day);
     widget.appState.addListener(_onAppState);
     _reloadRecords();
   }
@@ -2942,18 +2793,7 @@ class _GradingScreenState extends State<GradingScreen> {
         .toList();
   }
 
-  String get _activeDateString {
-    if (_records.isEmpty) {
-      return _toIsoDate(DateTime.now());
-    }
-    final List<String> dates =
-        _records.map((record) => record.date).toSet().toList()..sort();
-    return dates.last;
-  }
-
-  List<_GradingEntry> get _todayRecords => _records
-      .where((_GradingEntry record) => record.date == _activeDateString)
-      .toList();
+  DateTime get _viewDay => _dashboardDay(widget.selectedDay);
 
   List<_GradingEntry> _recordsOn(DateTime day) {
     final String iso = _toIsoDate(day);
@@ -2965,31 +2805,6 @@ class _GradingScreenState extends State<GradingScreen> {
   bool _isSameDay(DateTime a, DateTime b) =>
       a.year == b.year && a.month == b.month && a.day == b.day;
 
-  int get _collectedToday => widget.appState.todayProductionTotal;
-
-  int get _todayGraded => _todayRecords.fold<int>(
-    0,
-    (int sum, _GradingEntry record) => sum + record.quantity,
-  );
-
-  int get _remaining => _collectedToday - _todayGraded;
-
-  int get _sellable => _todayRecords
-      .where((record) => record.quality == 'Good')
-      .fold<int>(0, (int sum, _GradingEntry record) => sum + record.quantity);
-
-  int get _nonSellable => _todayGraded - _sellable;
-
-  int get _batchCount =>
-      _todayRecords.map((record) => record.batchId).toSet().length;
-
-  double get _gradedRatio {
-    if (_collectedToday <= 0) {
-      return 0;
-    }
-    return (_todayGraded / _collectedToday).clamp(0, 1).toDouble();
-  }
-
   String _normalizeQuality(String raw) {
     final String q = raw.trim().toLowerCase();
     if (q.contains('good') || q.contains('clean')) {
@@ -2998,13 +2813,15 @@ class _GradingScreenState extends State<GradingScreen> {
     if (q.contains('crack')) {
       return 'Cracked';
     }
-    if (q.contains('dirty') || q.contains('soil') || q.contains('stain')) {
+    if (q.contains('dirty') ||
+        q.contains('soil') ||
+        q.contains('stain') ||
+        q.contains('reject') ||
+        q.contains('empty') ||
+        q.contains('waste')) {
       return 'Dirty';
     }
-    if (q.contains('reject') || q.contains('empty') || q.contains('waste')) {
-      return 'Rejected';
-    }
-    return raw.trim().isEmpty ? 'Rejected' : raw.trim();
+    return raw.trim().isEmpty ? 'Dirty' : raw.trim();
   }
 
   Map<String, int> _breakdownByQuality(DateTime day) {
@@ -3019,7 +2836,6 @@ class _GradingScreenState extends State<GradingScreen> {
       }
       counts[key] = (counts[key] ?? 0) + record.quantity;
     }
-    // Live board is today-only — use as floor so Dirty/Clean appear immediately.
     if (_isSameDay(day, DateTime.now())) {
       final AppState app = widget.appState;
       counts['Good'] = <int>[counts['Good'] ?? 0, app.liveGoodEggs]
@@ -3042,80 +2858,86 @@ class _GradingScreenState extends State<GradingScreen> {
       if (!counts.containsKey(key)) {
         continue;
       }
+      // Only Good rows feed size production (rejects are quality, not size stock).
+      if (_normalizeQuality(record.quality) != 'Good') {
+        continue;
+      }
       counts[key] = (counts[key] ?? 0) + record.quantity;
     }
     if (_isSameDay(day, DateTime.now())) {
-      final String iso = _toIsoDate(day);
-      for (final DetectionRecord row in widget.appState.detectionRecords) {
-        final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
-        if (parsed == null || _toIsoDate(parsed) != iso) {
-          continue;
-        }
-        if (row.isPendingWeight) {
-          continue;
-        }
-        final String label = row.label.toLowerCase();
-        if (label.contains('crack') ||
-            label.contains('dirty') ||
-            label.contains('empty') ||
-            label.contains('reject')) {
-          continue;
-        }
-        final String key = AppState.normalizeSellableSize(row.sizeClass.name);
-        if (!counts.containsKey(key)) {
-          continue;
-        }
-        counts[key] = (counts[key] ?? 0) + 1;
+      final Map<String, int> live = widget.appState.liveGoodEggsBySize();
+      for (final String size in _sizes) {
+        final int liveQty = live[size] ?? 0;
+        final int cur = counts[size] ?? 0;
+        counts[size] = liveQty > cur ? liveQty : cur;
       }
     }
     return counts;
   }
 
-  Future<void> _pickBreakdownDate({required bool forQuality}) async {
-    final DateTime initial = forQuality ? _qualityDate : _sizeDate;
-    final DateTime now = DateTime.now();
-    final DateTime? picked = await showDatePicker(
+  Future<void> _pickSharedDay() async {
+    final DateTime? picked = await _showFloatingEggCalendar(
       context: context,
-      initialDate: initial,
-      firstDate: DateTime(now.year - 2),
-      lastDate: DateTime(now.year, now.month, now.day),
-      builder: (BuildContext context, Widget? child) {
-        return Theme(
-          data: Theme.of(context).copyWith(
-            colorScheme: const ColorScheme.dark(
-              primary: _DashboardPalette.primary,
-              onPrimary: Color(0xFF2A2118),
-              surface: Color(0xFF241C16),
-              onSurface: _DashboardPalette.foreground,
-            ),
-          ),
-          child: child!,
-        );
-      },
+      appState: widget.appState,
+      selected: _viewDay,
     );
     if (picked == null || !mounted) {
       return;
     }
-    setState(() {
-      final DateTime day = DateTime(picked.year, picked.month, picked.day);
-      if (forQuality) {
-        _qualityDate = day;
-      } else {
-        _sizeDate = day;
-      }
-    });
+    widget.onDaySelected(_dashboardDay(picked));
   }
 
-  Widget _breakdownDateButton({
-    required DateTime date,
-    required VoidCallback onTap,
-  }) {
-    final bool isToday = _isSameDay(date, DateTime.now());
+  /// One row per batch + size + quality (qty summed — not one egg per line).
+  List<_GradingEntry> get _batchRecordsForDay {
+    final String iso = _toIsoDate(_viewDay);
+    final Map<String, _GradingEntry> grouped = <String, _GradingEntry>{};
+    for (final _GradingEntry record in _records) {
+      if (record.date != iso) {
+        continue;
+      }
+      final String size = AppState.normalizeSellableSize(record.size);
+      final String quality = _normalizeQuality(record.quality);
+      final String key =
+          '${record.date}|${record.batchId}|$size|$quality|${record.gradedBy}';
+      final _GradingEntry? existing = grouped[key];
+      if (existing == null) {
+        grouped[key] = _GradingEntry(
+          id: key,
+          date: record.date,
+          time: '',
+          batchId: record.batchId,
+          size: size,
+          quality: quality,
+          quantity: record.quantity,
+          gradedBy: record.gradedBy,
+        );
+      } else {
+        grouped[key] = _GradingEntry(
+          id: existing.id,
+          date: existing.date,
+          time: '',
+          batchId: existing.batchId,
+          size: existing.size,
+          quality: existing.quality,
+          quantity: existing.quantity + record.quantity,
+          gradedBy: existing.gradedBy,
+        );
+      }
+    }
+    final List<_GradingEntry> rows = grouped.values.toList();
+    rows.sort(
+      (_GradingEntry a, _GradingEntry b) => b.quantity.compareTo(a.quantity),
+    );
+    return rows;
+  }
+
+  Widget _dayChip() {
+    final bool isToday = _isSameDay(_viewDay, DateTime.now());
     return TextButton.icon(
-      onPressed: onTap,
+      onPressed: _pickSharedDay,
       icon: const Icon(Icons.calendar_month_outlined, size: 18),
       label: Text(
-        isToday ? 'Today' : _toIsoDate(date),
+        isToday ? 'Today' : _toIsoDate(_viewDay),
         style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
       ),
       style: TextButton.styleFrom(
@@ -3130,220 +2952,129 @@ class _GradingScreenState extends State<GradingScreen> {
   @override
   Widget build(BuildContext context) {
     final bool isWorker = !widget.appState.isAdmin;
-    final Map<String, int> qualityBreakdown = _breakdownByQuality(_qualityDate);
-    final Map<String, int> sizeBreakdown = _breakdownBySize(_sizeDate);
+    final DateTime day = _viewDay;
+    final Map<String, int> qualityBreakdown = _breakdownByQuality(day);
+    final Map<String, int> sizeBreakdown = _breakdownBySize(day);
     final int qualityTotal =
         qualityBreakdown.values.fold<int>(0, (int a, int b) => a + b);
     final int qualityGood = qualityBreakdown['Good'] ?? 0;
     final int sizeTotal =
         sizeBreakdown.values.fold<int>(0, (int a, int b) => a + b);
-    final List<_ProductionStat> stats = <_ProductionStat>[
-      _ProductionStat(
-        icon: Icons.egg_alt_outlined,
-        iconColor: _DashboardPalette.primary,
-        label: 'Graded Today',
-        value: _todayGraded.toString(),
-        suffix: 'eggs',
-      ),
-      _ProductionStat(
-        icon: Icons.check_circle_outline_rounded,
-        iconColor: _DashboardPalette.success,
-        label: 'Sellable',
-        value: _sellable.toString(),
-        suffix: 'good',
-      ),
-      _ProductionStat(
-        icon: Icons.cancel_outlined,
-        iconColor: _DashboardPalette.warning,
-        label: 'Non-Sellable',
-        value: _nonSellable.toString(),
-        suffix: 'cracked',
-      ),
-      _ProductionStat(
-        icon: Icons.bar_chart_rounded,
-        iconColor: _DashboardPalette.primary,
-        label: 'Batches Today',
-        value: _batchCount.toString(),
-        suffix: 'batches',
-      ),
-    ];
 
-    return EggScaffold(
-      appState: widget.appState,
-      title: 'Grading',
-      selectedRoute: AppPaths.grading,
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: _DashboardPalette.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: const Icon(
-                  Icons.assignment_outlined,
-                  color: _DashboardPalette.primary,
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'QUALITY CONTROL',
-                      style: Theme.of(context).textTheme.headlineSmall
-                          ?.copyWith(
-                            color: _DashboardPalette.foreground,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2,
-                          ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Automatic quality and size from live inspection — view only',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: _DashboardPalette.mutedForeground,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          _GradingValidationBar(
-            collectedToday: _collectedToday,
-            todayGraded: _todayGraded,
-            remaining: _remaining,
-            gradedRatio: _gradedRatio,
-          ),
-          const SizedBox(height: 18),
-          _ProductionStatGrid(stats: stats),
-          if (!isWorker) ...<Widget>[
-            const SizedBox(height: 18),
-            LayoutBuilder(
-              builder: (BuildContext context, BoxConstraints constraints) {
-                final bool medium = constraints.maxWidth >= EggBreakpoints.medium;
-                final double width = medium
-                    ? (constraints.maxWidth - 16) / 2
-                    : constraints.maxWidth;
-
-                return Wrap(
-                  spacing: 16,
-                  runSpacing: 16,
-                  children: <Widget>[
-                    SizedBox(
-                      width: width,
-                      child: _GlassSection(
-                        title: 'Quality Breakdown',
-                        trailing: _breakdownDateButton(
-                          date: _qualityDate,
-                          onTap: () => _pickBreakdownDate(forQuality: true),
-                        ),
-                        child: _GradingBreakdownPanel(
-                          totalLabel: qualityTotal > 0
-                              ? '${((qualityGood / qualityTotal) * 100).round()}%'
-                              : '--',
-                          totalValue: qualityTotal > 0
-                              ? (qualityGood / qualityTotal).clamp(0, 1)
-                              : 0,
-                          centerColor: _DashboardPalette.success,
-                          breakdown: qualityBreakdown,
-                          colorForKey: _gradingQualityColor,
-                        ),
-                      ),
-                    ),
-                    SizedBox(
-                      width: width,
-                      child: _GlassSection(
-                        title: 'Size Breakdown',
-                        trailing: _breakdownDateButton(
-                          date: _sizeDate,
-                          onTap: () => _pickBreakdownDate(forQuality: false),
-                        ),
-                        child: _GradingBreakdownPanel(
-                          totalLabel: sizeTotal.toString(),
-                          totalValue: sizeTotal > 0 ? 1 : 0,
-                          centerColor: _DashboardPalette.foreground,
-                          breakdown: sizeBreakdown,
-                          colorForKey: _gradingSizeColor,
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              },
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            const Icon(
+              Icons.fact_check_outlined,
+              color: _DashboardPalette.primary,
+              size: 18,
             ),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: Text(
+                'Quality control',
+                style: TextStyle(
+                  color: _DashboardPalette.foreground,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 15,
+                  letterSpacing: 0.4,
+                ),
+              ),
+            ),
+            _dayChip(),
           ],
-          const SizedBox(height: 18),
-          _GlassSection(
-            title: 'Grading Records',
-            child: _GradingRecordsTable(records: _records),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Grades and sizes for the selected production day.',
+          style: TextStyle(
+            color: _DashboardPalette.mutedForeground,
+            fontSize: 12,
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _GradingValidationBar extends StatelessWidget {
-  const _GradingValidationBar({
-    required this.collectedToday,
-    required this.todayGraded,
-    required this.remaining,
-    required this.gradedRatio,
-  });
-
-  final int collectedToday;
-  final int todayGraded;
-  final int remaining;
-  final double gradedRatio;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool complete = remaining == 0;
-    final bool over = remaining < 0;
-    final Color accent = over
-        ? _DashboardPalette.danger
-        : complete
-        ? _DashboardPalette.success
-        : _DashboardPalette.primary;
-
-    return _GlassSection(
-      title: 'Grading Validation',
-      titleIcon: Icons.verified_outlined,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Text(
-            '$collectedToday collected today - $todayGraded graded (${(gradedRatio * 100).toStringAsFixed(1)}%)'
-            '${remaining > 0
-                ? ' - $remaining remaining'
-                : complete
-                ? ' - All graded'
-                : ' - Over-graded by ${remaining.abs()}'}',
+        ),
+        const SizedBox(height: 14),
+        LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            final bool sideBySide =
+                constraints.maxWidth >= EggBreakpoints.medium;
+            final Widget qualityCard = _GlassSection(
+              title: 'Quality Breakdown',
+              child: _GradingBreakdownPanel(
+                totalLabel: qualityTotal > 0
+                    ? '${((qualityGood / qualityTotal) * 100).round()}%'
+                    : '--',
+                centerColor: const Color(0xFF2ED573),
+                breakdown: qualityBreakdown,
+                colorForKey: _gradingQualityColor,
+              ),
+            );
+            final Map<String, int> trayBreakdown = <String, int>{
+              for (final MapEntry<String, int> e in sizeBreakdown.entries)
+                e.key: e.value ~/ AppState.eggsPerTray,
+            };
+            final Widget sizeCard = _GlassSection(
+              title: 'Size Breakdown (eggs + trays)',
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _GradingBreakdownPanel(
+                    totalLabel: sizeTotal.toString(),
+                    centerColor: _DashboardPalette.foreground,
+                    breakdown: sizeBreakdown,
+                    colorForKey: _gradingSizeColor,
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'Trays (30 eggs each): '
+                    '${AppState.sellableEggSizes.map((String s) => '$s ${trayBreakdown[s] ?? 0}').join(' · ')}',
+                    style: const TextStyle(
+                      color: _DashboardPalette.mutedForeground,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            );
+            if (!sideBySide) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  qualityCard,
+                  const SizedBox(height: 16),
+                  sizeCard,
+                ],
+              );
+            }
+            return IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Expanded(child: qualityCard),
+                  const SizedBox(width: 16),
+                  Expanded(child: sizeCard),
+                ],
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 16),
+        _GlassSection(
+          title: 'Grading Records',
+          titleIcon: Icons.list_alt_rounded,
+          trailing: Text(
+            _toIsoDate(_viewDay),
             style: const TextStyle(
               color: _DashboardPalette.mutedForeground,
-              height: 1.5,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
             ),
           ),
-          const SizedBox(height: 14),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              value: gradedRatio,
-              minHeight: 10,
-              color: accent,
-              backgroundColor: _DashboardPalette.border,
-            ),
-          ),
-        ],
-      ),
+          child: _GradingRecordsTable(records: _batchRecordsForDay),
+        ),
+      ],
     );
   }
 }
@@ -3351,14 +3082,12 @@ class _GradingValidationBar extends StatelessWidget {
 class _GradingBreakdownPanel extends StatelessWidget {
   const _GradingBreakdownPanel({
     required this.totalLabel,
-    required this.totalValue,
     required this.centerColor,
     required this.breakdown,
     required this.colorForKey,
   });
 
   final String totalLabel;
-  final double totalValue;
   final Color centerColor;
   final Map<String, int> breakdown;
   final Color Function(String key) colorForKey;
@@ -3366,6 +3095,7 @@ class _GradingBreakdownPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Widget legend = Column(
+      mainAxisSize: MainAxisSize.min,
       children: breakdown.entries
           .map(
             (MapEntry<String, int> entry) => Padding(
@@ -3379,30 +3109,20 @@ class _GradingBreakdownPanel extends StatelessWidget {
           )
           .toList(),
     );
-    final Widget score = _CircularScore(
-      value: totalValue,
-      label: totalLabel,
-      color: centerColor,
+    final Widget donut = _BreakdownDonut(
+      breakdown: breakdown,
+      colorForKey: colorForKey,
+      centerLabel: totalLabel,
+      centerColor: centerColor,
     );
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        if (constraints.maxWidth < EggBreakpoints.compact) {
-          return Column(
-            children: <Widget>[
-              score,
-              const SizedBox(height: 16),
-              legend,
-            ],
-          );
-        }
-        return Row(
-          children: <Widget>[
-            score,
-            const SizedBox(width: 20),
-            Expanded(child: legend),
-          ],
-        );
-      },
+    // Same layout for both tiles so they stay organized side by side.
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        donut,
+        const SizedBox(width: 20),
+        Expanded(child: legend),
+      ],
     );
   }
 }
@@ -3412,6 +3132,17 @@ class _GradingRecordsTable extends StatelessWidget {
 
   final List<_GradingEntry> records;
 
+  static const TextStyle _headingStyle = TextStyle(
+    color: _DashboardPalette.mutedForeground,
+    fontWeight: FontWeight.w600,
+    fontSize: 13,
+  );
+
+  static const TextStyle _cellStyle = TextStyle(
+    color: _DashboardPalette.foreground,
+    fontSize: 13,
+  );
+
   @override
   Widget build(BuildContext context) {
     if (records.isEmpty) {
@@ -3419,54 +3150,113 @@ class _GradingRecordsTable extends StatelessWidget {
         padding: EdgeInsets.symmetric(vertical: 40),
         child: Center(
           child: Text(
-            'No grading records yet',
+            'No grading batches for this day',
             style: TextStyle(color: _DashboardPalette.mutedForeground),
           ),
         ),
       );
     }
 
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: DataTable(
-        horizontalMargin: 10,
-        columnSpacing: 24,
-        headingTextStyle: const TextStyle(
-          color: _DashboardPalette.mutedForeground,
-          fontWeight: FontWeight.w600,
-        ),
-        dataTextStyle: const TextStyle(color: _DashboardPalette.foreground),
-        columns: const <DataColumn>[
-          DataColumn(label: Text('Date')),
-          DataColumn(label: Text('Batch')),
-          DataColumn(label: Text('Size')),
-          DataColumn(label: Text('Quality')),
-          DataColumn(numeric: true, label: Text('Qty')),
-          DataColumn(label: Text('Grader')),
-        ],
-        rows: records
-            .map(
-              (_GradingEntry record) => DataRow(
-                cells: <DataCell>[
-                  DataCell(Text('${record.date} ${record.time}')),
-                  DataCell(
-                    Text(
-                      record.batchId,
-                      style: const TextStyle(
-                        color: _DashboardPalette.primary,
-                        fontFamily: 'monospace',
-                      ),
-                    ),
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        return SizedBox(
+          width: constraints.maxWidth,
+          child: Table(
+            defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+            columnWidths: const <int, TableColumnWidth>{
+              0: FlexColumnWidth(1.6),
+              1: FlexColumnWidth(1.2),
+              2: FlexColumnWidth(1.2),
+              3: FlexColumnWidth(1.0),
+              4: FlexColumnWidth(1.8),
+            },
+            border: const TableBorder(
+              horizontalInside: BorderSide(
+                color: _DashboardPalette.glassBorder,
+                width: 1,
+              ),
+            ),
+            children: <TableRow>[
+              TableRow(
+                children: <Widget>[
+                  _gradingHeaderCell('Date'),
+                  _gradingHeaderCell('Size'),
+                  _gradingHeaderCell('Quality'),
+                  _gradingHeaderCell(
+                    'Qty',
+                    alignEnd: true,
+                    padding: const EdgeInsets.fromLTRB(14, 10, 36, 16),
                   ),
-                  DataCell(_GradingSizeChip(size: record.size)),
-                  DataCell(_GradingQualityChip(quality: record.quality)),
-                  DataCell(Text(record.quantity.toString())),
-                  DataCell(Text(record.gradedBy)),
+                  _gradingHeaderCell(
+                    'Grader',
+                    padding: const EdgeInsets.fromLTRB(36, 10, 14, 16),
+                  ),
                 ],
               ),
-            )
-            .toList(),
+              ...records.map(
+                (_GradingEntry record) => TableRow(
+                  children: <Widget>[
+                    _gradingBodyCell(
+                      Text(
+                        record.time.trim().isEmpty
+                            ? record.date
+                            : '${record.date} ${record.time}',
+                        style: _cellStyle,
+                      ),
+                    ),
+                    _gradingBodyCell(_GradingSizeChip(size: record.size)),
+                    _gradingBodyCell(
+                      _GradingQualityChip(quality: record.quality),
+                    ),
+                    _gradingBodyCell(
+                      Text(
+                        record.quantity.toString(),
+                        style: _cellStyle.copyWith(fontWeight: FontWeight.w700),
+                        textAlign: TextAlign.right,
+                      ),
+                      alignEnd: true,
+                      padding: const EdgeInsets.fromLTRB(14, 18, 36, 18),
+                    ),
+                    _gradingBodyCell(
+                      Text(record.gradedBy, style: _cellStyle),
+                      padding: const EdgeInsets.fromLTRB(36, 18, 14, 18),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  static Widget _gradingHeaderCell(
+    String label, {
+    bool alignEnd = false,
+    EdgeInsetsGeometry padding = const EdgeInsets.fromLTRB(14, 10, 14, 16),
+  }) {
+    return Padding(
+      padding: padding,
+      child: Text(
+        label,
+        textAlign: alignEnd ? TextAlign.right : TextAlign.left,
+        style: _headingStyle,
       ),
+    );
+  }
+
+  static Widget _gradingBodyCell(
+    Widget child, {
+    bool alignEnd = false,
+    EdgeInsetsGeometry padding =
+        const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+  }) {
+    return Padding(
+      padding: padding,
+      child: alignEnd
+          ? Align(alignment: Alignment.centerRight, child: child)
+          : Align(alignment: Alignment.centerLeft, child: child),
     );
   }
 }
@@ -3526,13 +3316,11 @@ class _GradingQualityChip extends StatelessWidget {
 Color _gradingQualityColor(String quality) {
   switch (quality) {
     case 'Good':
-      return _DashboardPalette.success;
+      return const Color(0xFF2ED573); // vivid green
     case 'Cracked':
-      return _DashboardPalette.warning;
+      return const Color(0xFFFF6B6B); // bright coral-red
     case 'Dirty':
-      return const Color(0xFFC4A574);
-    case 'Rejected':
-      return _DashboardPalette.danger;
+      return const Color(0xFFFFC043); // bright amber
     default:
       return _DashboardPalette.mutedForeground;
   }
@@ -3541,13 +3329,13 @@ Color _gradingQualityColor(String quality) {
 Color _gradingSizeColor(String size) {
   switch (AppState.normalizeSellableSize(size)) {
     case 'Small':
-      return const Color(0xFF9B5DE5);
+      return const Color(0xFFB388FF); // bright violet
     case 'Medium':
-      return const Color(0xFF4DA3FF);
+      return const Color(0xFF4FC3F7); // bright sky blue
     case 'Large':
-      return _DashboardPalette.primary;
+      return const Color(0xFFFFD54F); // bright gold
     case 'Jumbo':
-      return const Color(0xFFFF7F50);
+      return const Color(0xFFFF8A65); // bright coral
     default:
       return _DashboardPalette.mutedForeground;
   }
@@ -3586,11 +3374,12 @@ class InventoryScreen extends StatefulWidget {
 
 class _InventoryScreenState extends State<InventoryScreen> {
   late List<InventoryItem> _items;
-  late List<InventoryMovement> _movements;
+  late DateTime _viewDay;
 
   @override
   void initState() {
     super.initState();
+    _viewDay = _dashboardDay(DateTime.now());
     widget.appState.addListener(_onAppState);
     _reloadFromAppState();
   }
@@ -3604,9 +3393,6 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   void _reloadFromAppState() {
     _items = List<InventoryItem>.from(widget.appState.inventoryItems);
-    _movements = List<InventoryMovement>.from(
-      widget.appState.inventoryMovements,
-    );
   }
 
   @override
@@ -3615,219 +3401,405 @@ class _InventoryScreenState extends State<InventoryScreen> {
     super.dispose();
   }
 
-  InventoryItem? _itemById(String itemId) {
+  bool get _isViewingToday => _viewDay == _dashboardDay(DateTime.now());
+
+  String get _activeDateString => _toIsoDate(_viewDay);
+
+  int _qtyById(String id) {
     for (final InventoryItem item in _items) {
-      if (item.id == itemId) {
-        return item;
+      if (item.id == id) {
+        return item.quantity;
       }
     }
-    return null;
+    return 0;
+  }
+
+  /// Rejected waste for the selected day.
+  int get _rejectedEggs {
+    if (!_isViewingToday) {
+      return widget.appState.damagedCountForDate(_viewDay);
+    }
+    final int stored = _qtyById('inv-reject');
+    // Dirty/waste from live QC counts as rejected when stock row is empty.
+    final int liveWaste = widget.appState.liveDirtyEggs;
+    return stored > liveWaste ? stored : liveWaste;
+  }
+
+  int _eggsForSize(String size) {
+    if (_isViewingToday) {
+      return widget.appState.eggsAvailableForSize(size);
+    }
+    final String key = AppState.normalizeSellableSize(size);
+    final String iso = _activeDateString;
+    return widget.appState.gradingRecords
+        .where(
+          (GradingRecord record) =>
+              record.date == iso &&
+              record.quality.trim().toLowerCase() == 'good' &&
+              AppState.normalizeSellableSize(record.size) == key,
+        )
+        .fold<int>(0, (int sum, GradingRecord record) => sum + record.quantity);
+  }
+
+  int _traysForSize(String size) =>
+      _eggsForSize(size) ~/ AppState.eggsPerTray;
+
+  int get _sellableEggs {
+    if (_isViewingToday) {
+      return widget.appState.availableSellableEggs;
+    }
+    return AppState.sellableEggSizes.fold<int>(
+      0,
+      (int sum, String size) => sum + _eggsForSize(size),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final int sellableEggs = widget.appState.availableSellableEggs;
-    final int sellableTrays = widget.appState.availableTrays;
+    final int sellableEggs = _sellableEggs;
+    final int rejected = _rejectedEggs;
     final List<_ProductionStat> stats = <_ProductionStat>[
       _ProductionStat(
         icon: Icons.egg_alt_outlined,
         iconColor: _DashboardPalette.primary,
-        label: 'Sellable eggs',
+        label: _isViewingToday ? 'Sellable eggs' : 'Good eggs this day',
         value: sellableEggs.toString(),
         suffix: 'eggs',
       ),
       _ProductionStat(
-        icon: Icons.inventory_2_outlined,
-        iconColor: _DashboardPalette.success,
-        label: 'Full trays',
-        value: sellableTrays.toString(),
-        suffix: 'trays',
-      ),
-      _ProductionStat(
-        icon: Icons.history_rounded,
-        iconColor: _DashboardPalette.warning,
-        label: 'Movements',
-        value: _movements.length.toString(),
-        suffix: 'logged',
+        icon: Icons.delete_outline_rounded,
+        iconColor: const Color(0xFFFF6B6B),
+        label: _isViewingToday ? 'Rejected eggs' : 'Rejected this day',
+        value: rejected.toString(),
+        suffix: 'waste',
       ),
     ];
+
+    final Widget stockColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        const _ModulePageHeader(
+          icon: Icons.inventory_2_outlined,
+          title: 'INVENTORY',
+          subtitle:
+              '',
+        ),
+        const SizedBox(height: 16),
+        _ProductionStatGrid(stats: stats),
+        const SizedBox(height: 16),
+        _GlassSection(
+          title: 'Stock by size',
+          titleIcon: Icons.grid_view_rounded,
+          trailing: Text(
+            _isViewingToday
+                ? '30 eggs = 1 tray'
+                : '$_activeDateString · 30 eggs = 1 tray',
+            style: const TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final bool fourUp =
+                  constraints.maxWidth >= EggBreakpoints.medium;
+              final bool twoUp =
+                  constraints.maxWidth >= EggBreakpoints.compact;
+              if (fourUp) {
+                return IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      for (int i = 0;
+                          i < AppState.sellableEggSizes.length;
+                          i++) ...<Widget>[
+                        if (i > 0) const SizedBox(width: 12),
+                        Expanded(
+                          child: _SizeStockCard(
+                            size: AppState.sellableEggSizes[i],
+                            eggs: _eggsForSize(
+                              AppState.sellableEggSizes[i],
+                            ),
+                            trays: _traysForSize(
+                              AppState.sellableEggSizes[i],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              }
+              final int columns = twoUp ? 2 : 1;
+              final double width =
+                  (constraints.maxWidth - 12 * (columns - 1)) / columns;
+              return Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: <Widget>[
+                  for (final String size in AppState.sellableEggSizes)
+                    SizedBox(
+                      width: width,
+                      child: _SizeStockCard(
+                        size: size,
+                        eggs: _eggsForSize(size),
+                        trays: _traysForSize(size),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    );
+
+    final Widget dayCalendar = _InventoryDayCalendar(
+      appState: widget.appState,
+      selected: _viewDay,
+      onDaySelected: (DateTime day) {
+        setState(() => _viewDay = _dashboardDay(day));
+      },
+    );
 
     return EggScaffold(
       appState: widget.appState,
       title: 'Inventory',
       selectedRoute: AppPaths.inventory,
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: _DashboardPalette.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(16),
-                ),
-                child: const Icon(
-                  Icons.inventory_2_outlined,
-                  color: _DashboardPalette.primary,
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      'LIVE INVENTORY',
-                      style: Theme.of(context).textTheme.headlineSmall
-                          ?.copyWith(
-                            color: _DashboardPalette.foreground,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2,
-                          ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Trays unlock automatically from grading — 30 eggs = 1 tray',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: _DashboardPalette.mutedForeground,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          _ProductionStatGrid(stats: stats),
-          const SizedBox(height: 18),
-          _GlassSection(
-            title: 'Trays ready for sale',
-            titleIcon: Icons.egg_alt_outlined,
-            child: Column(
+      body: LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+          final bool wide = constraints.maxWidth >= 980;
+          if (!wide) {
+            return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                const Text(
-                  'Counted from Good graded eggs (Small, Medium, Large, Jumbo). '
-                  'Every 30 eggs of a size becomes 1 tray on the seller screen.',
-                  style: TextStyle(
-                    color: _DashboardPalette.mutedForeground,
-                    height: 1.4,
+                Align(
+                  alignment: Alignment.topRight,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 340),
+                    child: dayCalendar,
                   ),
                 ),
                 const SizedBox(height: 16),
-                LayoutBuilder(
-                  builder: (BuildContext context, BoxConstraints constraints) {
-                    final int columns =
-                        constraints.maxWidth >= EggBreakpoints.medium
-                            ? 4
-                            : constraints.maxWidth >= EggBreakpoints.compact
-                                ? 2
-                                : 1;
-                    final double width =
-                        (constraints.maxWidth - 12 * (columns - 1)) / columns;
-                    return Wrap(
-                      spacing: 12,
-                      runSpacing: 12,
-                      children: <Widget>[
-                        for (final String size in AppState.sellableEggSizes)
-                          SizedBox(
-                            width: width,
-                            child: _SizeStockCard(
-                              size: size,
-                              eggs: widget.appState.eggsAvailableForSize(size),
-                              trays:
-                                  widget.appState.traysAvailableForSize(size),
-                            ),
-                          ),
-                      ],
-                    );
-                  },
+                stockColumn,
+              ],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(child: stockColumn),
+              const SizedBox(width: 16),
+              SizedBox(width: 320, child: dayCalendar),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Right-side day picker — Inventory stock follows the selected date only.
+class _InventoryDayCalendar extends StatefulWidget {
+  const _InventoryDayCalendar({
+    required this.appState,
+    required this.selected,
+    required this.onDaySelected,
+  });
+
+  final AppState appState;
+  final DateTime selected;
+  final ValueChanged<DateTime> onDaySelected;
+
+  @override
+  State<_InventoryDayCalendar> createState() => _InventoryDayCalendarState();
+}
+
+class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
+  late DateTime _visibleMonth;
+
+  @override
+  void initState() {
+    super.initState();
+    final DateTime selected = _dashboardDay(widget.selected);
+    _visibleMonth = DateTime(selected.year, selected.month);
+  }
+
+  @override
+  void didUpdateWidget(covariant _InventoryDayCalendar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final DateTime selected = _dashboardDay(widget.selected);
+    if (selected.year != _visibleMonth.year ||
+        selected.month != _visibleMonth.month) {
+      _visibleMonth = DateTime(selected.year, selected.month);
+    }
+  }
+
+  void _shiftMonth(int delta) {
+    setState(() {
+      _visibleMonth = DateTime(_visibleMonth.year, _visibleMonth.month + delta);
+    });
+  }
+
+  int _goodEggsOnDay(DateTime day) {
+    final DateTime date = _dashboardDay(day);
+    if (date == _dashboardDay(DateTime.now())) {
+      return widget.appState.availableSellableEggs;
+    }
+    final String iso = _dashboardIsoDate(date);
+    return widget.appState.gradingRecords
+        .where(
+          (GradingRecord record) =>
+              record.date == iso &&
+              record.quality.trim().toLowerCase() == 'good',
+        )
+        .fold<int>(0, (int sum, GradingRecord record) => sum + record.quantity);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final DateTime today = _dashboardDay(DateTime.now());
+    final DateTime selected = _dashboardDay(widget.selected);
+    final int daysInMonth =
+        DateTime(_visibleMonth.year, _visibleMonth.month + 1, 0).day;
+    final int leading =
+        DateTime(_visibleMonth.year, _visibleMonth.month, 1).weekday -
+            DateTime.monday;
+    final List<DateTime?> cells = <DateTime?>[
+      ...List<DateTime?>.filled(leading, null),
+      for (int day = 1; day <= daysInMonth; day++)
+        DateTime(_visibleMonth.year, _visibleMonth.month, day),
+    ];
+    while (cells.length % 7 != 0) {
+      cells.add(null);
+    }
+    final String monthTitle =
+        '${_shortMonthDay(DateTime(_visibleMonth.year, _visibleMonth.month, 1)).split(' ').first} ${_visibleMonth.year}';
+    final bool viewingToday = selected == today;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+      decoration: BoxDecoration(
+        color: _DashboardPalette.glassBackground,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: _DashboardPalette.glassBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.calendar_month_outlined,
+                color: _DashboardPalette.primary,
+                size: 18,
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'Day inventory',
+                  style: TextStyle(
+                    color: _DashboardPalette.foreground,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 14,
+                  ),
                 ),
+              ),
+              if (!viewingToday)
+                TextButton(
+                  onPressed: () => widget.onDaySelected(today),
+                  style: TextButton.styleFrom(
+                    foregroundColor: _DashboardPalette.primary,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('Today'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            viewingToday
+                ? 'Showing live stock · today'
+                : 'Showing stock for ${_shortMonthDay(selected)}',
+            style: const TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 12,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: <Widget>[
+              IconButton(
+                onPressed: () => _shiftMonth(-1),
+                icon: const Icon(Icons.chevron_left_rounded),
+                color: _DashboardPalette.foreground,
+                visualDensity: VisualDensity.compact,
+              ),
+              Expanded(
+                child: Text(
+                  monthTitle,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: _DashboardPalette.foreground,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              IconButton(
+                onPressed: () => _shiftMonth(1),
+                icon: const Icon(Icons.chevron_right_rounded),
+                color: _DashboardPalette.foreground,
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
+          Row(
+            children: _weekDayLabels
+                .map(
+                  (String label) => Expanded(
+                    child: Text(
+                      label,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: _DashboardPalette.mutedForeground,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+          const SizedBox(height: 6),
+          for (int row = 0; row < cells.length ~/ 7; row++)
+            Row(
+              children: <Widget>[
+                for (int column = 0; column < 7; column++)
+                  Expanded(
+                    child: _DayCell(
+                      day: cells[row * 7 + column],
+                      selected: cells[row * 7 + column] == selected,
+                      today: cells[row * 7 + column] == today,
+                      eggs: cells[row * 7 + column] == null
+                          ? 0
+                          : _goodEggsOnDay(cells[row * 7 + column]!),
+                      onTap: cells[row * 7 + column] == null
+                          ? null
+                          : () {
+                              final DateTime day = cells[row * 7 + column]!;
+                              if (day.isAfter(today)) {
+                                return;
+                              }
+                              widget.onDaySelected(_dashboardDay(day));
+                            },
+                    ),
+                  ),
               ],
             ),
-          ),
-          const SizedBox(height: 18),
-          _GlassSection(
-            title: 'Other stock',
-            titleIcon: Icons.inventory_2_outlined,
-            child: _items
-                    .where(
-                      (InventoryItem item) =>
-                          item.id != 'inv-trays' && item.id != 'inv-egg-a',
-                    )
-                    .isEmpty
-                ? const Text(
-                    'No other inventory items.',
-                    style: TextStyle(color: _DashboardPalette.mutedForeground),
-                  )
-                : Column(
-                    children: <Widget>[
-                      for (final InventoryItem item in _items.where(
-                        (InventoryItem item) =>
-                            item.id != 'inv-trays' && item.id != 'inv-egg-a',
-                      ))
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
-                          child: Container(
-                            padding: const EdgeInsets.all(14),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF241C16),
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(
-                                color: const Color(0xFF4A4038),
-                              ),
-                            ),
-                            child: Row(
-                              children: <Widget>[
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: <Widget>[
-                                      Text(
-                                        item.name,
-                                        style: const TextStyle(
-                                          color: _DashboardPalette.foreground,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        '${item.sku} · ${item.category}',
-                                        style: const TextStyle(
-                                          color:
-                                              _DashboardPalette.mutedForeground,
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Text(
-                                  '${item.quantity} ${item.unit}',
-                                  style: const TextStyle(
-                                    color: _DashboardPalette.primary,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-          ),
-          const SizedBox(height: 18),
-          _GlassSection(
-            title: 'Recent Movements',
-            titleIcon: Icons.history_rounded,
-            child: _InventoryMovementsTable(
-              movements: _movements,
-              itemById: _itemById,
-            ),
-          ),
         ],
       ),
     );
@@ -3850,195 +3822,73 @@ class _SizeStockCard extends StatelessWidget {
     final Color accent = _gradingSizeColor(size);
     final int remainder = eggs % AppState.eggsPerTray;
     return Container(
-      padding: const EdgeInsets.all(16),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
       decoration: BoxDecoration(
         color: const Color(0xFF241C16),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF3A322B)),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: accent.withValues(alpha: 0.35),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            size,
-            style: TextStyle(
-              color: accent,
-              fontWeight: FontWeight.w800,
-              fontSize: 14,
-            ),
+          Row(
+            children: <Widget>[
+              Container(
+                width: 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: accent,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                size,
+                style: TextStyle(
+                  color: accent,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 11,
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 6),
           Text(
-            '$trays',
+            '$eggs',
             style: const TextStyle(
               color: _DashboardPalette.foreground,
               fontWeight: FontWeight.w800,
-              fontSize: 28,
+              fontSize: 20,
+              height: 1,
             ),
           ),
-          const Text(
-            'full trays',
-            style: TextStyle(
-              color: _DashboardPalette.mutedForeground,
-              fontSize: 12,
-            ),
-          ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 3),
           Text(
-            '$eggs eggs'
-            '${remainder > 0 ? ' · $remainder toward next tray' : ''}',
+            trays == 1 ? '1 full tray' : '$trays full trays',
             style: const TextStyle(
               color: _DashboardPalette.mutedForeground,
-              fontSize: 12,
-              height: 1.35,
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          // Fixed slot so all size cards stay the same height.
+          const SizedBox(height: 4),
+          Text(
+            remainder > 0 ? '+$remainder toward next' : ' ',
+            style: TextStyle(
+              color: remainder > 0
+                  ? accent.withValues(alpha: 0.85)
+                  : Colors.transparent,
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
       ),
     );
-  }
-}
-
-class _InventoryMovementsTable extends StatelessWidget {
-  const _InventoryMovementsTable({
-    required this.movements,
-    required this.itemById,
-  });
-
-  final List<InventoryMovement> movements;
-  final InventoryItem? Function(String itemId) itemById;
-
-  @override
-  Widget build(BuildContext context) {
-    if (movements.isEmpty) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 36),
-        child: Center(
-          child: Text(
-            'No inventory movements recorded yet',
-            style: TextStyle(color: _DashboardPalette.mutedForeground),
-          ),
-        ),
-      );
-    }
-
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: DataTable(
-        horizontalMargin: 10,
-        columnSpacing: 20,
-        headingTextStyle: const TextStyle(
-          color: _DashboardPalette.mutedForeground,
-          fontWeight: FontWeight.w600,
-        ),
-        dataTextStyle: const TextStyle(color: _DashboardPalette.foreground),
-        columns: const <DataColumn>[
-          DataColumn(label: Text('When')),
-          DataColumn(label: Text('Item')),
-          DataColumn(label: Text('Type')),
-          DataColumn(label: Text('Source')),
-          DataColumn(numeric: true, label: Text('Delta')),
-          DataColumn(numeric: true, label: Text('After')),
-          DataColumn(label: Text('Note')),
-        ],
-        rows: movements.map((InventoryMovement movement) {
-          final InventoryItem? item = itemById(movement.itemId);
-          final bool incoming = movement.quantityDelta > 0;
-          return DataRow(
-            cells: <DataCell>[
-              DataCell(Text(movement.timestamp)),
-              DataCell(Text(item?.name ?? movement.itemId)),
-              DataCell(
-                _InventoryPill(
-                  label: _movementTypeLabel(movement.movementType),
-                  color: _movementTypeColor(movement.movementType),
-                ),
-              ),
-              DataCell(
-                _InventoryPill(
-                  label: movement.source == 'iot_device'
-                      ? 'IoT Device'
-                      : 'User',
-                  color: movement.source == 'iot_device'
-                      ? _DashboardPalette.primary
-                      : _DashboardPalette.mutedForeground,
-                ),
-              ),
-              DataCell(
-                Text(
-                  '${incoming ? '+' : '-'}${movement.quantityDelta.abs()}',
-                  style: TextStyle(
-                    color: incoming
-                        ? _DashboardPalette.success
-                        : _DashboardPalette.danger,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-              DataCell(Text(movement.quantityAfter.toString())),
-              DataCell(
-                SizedBox(width: 220, child: Text(movement.note ?? '--')),
-              ),
-            ],
-          );
-        }).toList(),
-      ),
-    );
-  }
-}
-
-class _InventoryPill extends StatelessWidget {
-  const _InventoryPill({required this.label, required this.color});
-
-  final String label;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-        ),
-      ),
-    );
-  }
-}
-
-String _movementTypeLabel(String movementType) {
-  switch (movementType) {
-    case 'stock_in':
-      return 'Stock In';
-    case 'stock_out':
-      return 'Stock Out';
-    case 'release':
-      return 'Release';
-    case 'refill':
-      return 'Refill';
-    default:
-      return movementType;
-  }
-}
-
-Color _movementTypeColor(String movementType) {
-  switch (movementType) {
-    case 'stock_in':
-    case 'refill':
-      return _DashboardPalette.success;
-    case 'stock_out':
-      return _DashboardPalette.warning;
-    case 'release':
-      return _DashboardPalette.primary;
-    default:
-      return _DashboardPalette.mutedForeground;
   }
 }
 
@@ -4054,12 +3904,148 @@ class ReportsScreen extends StatefulWidget {
 }
 
 class _ReportsScreenState extends State<ReportsScreen> {
+  static const List<String> _salesSizes = AppState.sellableEggSizes;
+
   _ReportPeriod _selectedPeriod = _ReportPeriod.weekly;
-  String? _expandedModule;
-  String? _lastExportFileName;
+  late DateTime _salesViewDay;
+  late DateTime _chartAnchorDay;
+  _SalesUnitFilter _salesUnitFilter = _SalesUnitFilter.piece;
+  String _salesSizeFilter = 'all';
+
+  @override
+  void initState() {
+    super.initState();
+    final DateTime today = _dashboardDay(DateTime.now());
+    _salesViewDay = today;
+    _chartAnchorDay = today;
+    widget.appState.addListener(_onAppState);
+  }
+
+  @override
+  void dispose() {
+    widget.appState.removeListener(_onAppState);
+    super.dispose();
+  }
+
+  void _onAppState() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  bool get _isChartAnchorToday =>
+      _chartAnchorDay == _dashboardDay(DateTime.now());
+
+  Future<void> _pickChartDay() async {
+    final DateTime? picked = await _showFloatingEggCalendar(
+      context: context,
+      appState: widget.appState,
+      selected: _chartAnchorDay,
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    setState(() => _chartAnchorDay = _dashboardDay(picked));
+  }
+
+  Widget _chartCalendarTrailing() {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        TextButton.icon(
+          onPressed: _pickChartDay,
+          icon: const Icon(Icons.calendar_month_outlined, size: 18),
+          label: Text(
+            _isChartAnchorToday ? 'Calendar' : _toIsoDate(_chartAnchorDay),
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+          ),
+          style: TextButton.styleFrom(
+            foregroundColor: _DashboardPalette.primary,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+        ),
+        if (!_isChartAnchorToday)
+          TextButton(
+            onPressed: () => setState(
+              () => _chartAnchorDay = _dashboardDay(DateTime.now()),
+            ),
+            style: TextButton.styleFrom(
+              foregroundColor: _DashboardPalette.primary,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              minimumSize: Size.zero,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            child: const Text('Today'),
+          ),
+      ],
+    );
+  }
+
+  String get _salesViewDayIso => _toIsoDate(_salesViewDay);
+
+  bool get _isSalesViewingToday =>
+      _salesViewDay == _dashboardDay(DateTime.now());
+
+  List<EggSale> get _salesOnViewDay {
+    return widget.appState.eggSales.where((EggSale sale) {
+      final DateTime? parsed = DateTime.tryParse(sale.createdAt);
+      return parsed != null && _dashboardDay(parsed) == _salesViewDay;
+    }).toList();
+  }
+
+  List<EggSale> get _filteredDaySales {
+    return _salesOnViewDay.where((EggSale sale) {
+      if (_salesUnitFilter == _SalesUnitFilter.piece && sale.perTray) {
+        return false;
+      }
+      if (_salesUnitFilter == _SalesUnitFilter.tray && !sale.perTray) {
+        return false;
+      }
+      if (_salesSizeFilter != 'all' && sale.size != _salesSizeFilter) {
+        return false;
+      }
+      return true;
+    }).toList();
+  }
+
+  List<EggSale> get _salesForSizeBreakdown {
+    return _salesOnViewDay.where((EggSale sale) {
+      if (_salesUnitFilter == _SalesUnitFilter.piece && sale.perTray) {
+        return false;
+      }
+      if (_salesUnitFilter == _SalesUnitFilter.tray && !sale.perTray) {
+        return false;
+      }
+      return true;
+    }).toList();
+  }
+
+  void _selectSalesUnit(_SalesUnitFilter unit) {
+    if (_salesUnitFilter == unit) {
+      return;
+    }
+    setState(() => _salesUnitFilter = unit);
+  }
+
+  Future<void> _pickSalesViewDay() async {
+    final DateTime now = DateTime.now();
+    final DateTime? picked = await showDatePicker(
+      context: context,
+      initialDate: _salesViewDay,
+      firstDate: DateTime(now.year - 2),
+      lastDate: _dashboardDay(now),
+      helpText: 'Choose sales date',
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    setState(() => _salesViewDay = _dashboardDay(picked));
+  }
 
   String get _periodLabel {
-    final DateTime now = DateTime.now();
+    final DateTime anchor = _chartAnchorDay;
     String mon(int m) {
       const List<String> names = <String>[
         'Jan',
@@ -4080,12 +4066,12 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
     switch (_selectedPeriod) {
       case _ReportPeriod.daily:
-        return '${mon(now.month)} ${now.day}, ${now.year}';
+        return '${mon(anchor.month)} ${anchor.day}, ${anchor.year}';
       case _ReportPeriod.weekly:
-        final DateTime start = now.subtract(const Duration(days: 6));
-        return '${mon(start.month)} ${start.day} - ${mon(now.month)} ${now.day}, ${now.year}';
+        final DateTime start = _periodStart;
+        return '${mon(start.month)} ${start.day} - ${mon(anchor.month)} ${anchor.day}, ${anchor.year}';
       case _ReportPeriod.monthly:
-        return '${mon(now.month)} ${now.year}';
+        return '${mon(anchor.month)} ${anchor.year}';
     }
   }
 
@@ -4101,44 +4087,39 @@ class _ReportsScreenState extends State<ReportsScreen> {
   }
 
   List<ReportTrendPoint> get _trendPoints {
-    final DateTime now = DateTime.now();
-    final DateTime today = DateTime(now.year, now.month, now.day);
+    final DateTime end = _chartAnchorDay;
     switch (_selectedPeriod) {
       case _ReportPeriod.daily:
-        return widget.appState.reportTrendPointsForRange(today, today);
+        return widget.appState.reportTrendPointsForRange(end, end);
       case _ReportPeriod.weekly:
-        return widget.appState.reportTrendPointsForRange(
-          today.subtract(const Duration(days: 6)),
-          today,
-        );
+        return widget.appState.reportTrendPointsForRange(_periodStart, end);
       case _ReportPeriod.monthly:
-        return widget.appState.reportTrendPointsForRange(
-          DateTime(now.year, now.month, 1),
-          today,
-        );
+        return widget.appState.reportTrendPointsForRange(_periodStart, end);
     }
   }
 
   List<ReportBreakdownRow> get _breakdownRows =>
       widget.appState.reportBreakdownFor(_trendPoints);
 
+  /// Sales-focused report (seller only): day Sales panel + sales CSV.
+  /// Admin keeps full farm analytics under the same Sales panel.
   bool get _sellerMode => widget.appState.isSales;
 
   DateTime get _periodStart {
-    final DateTime now = DateTime.now();
-    final DateTime today = DateTime(now.year, now.month, now.day);
+    final DateTime end = _chartAnchorDay;
     switch (_selectedPeriod) {
       case _ReportPeriod.daily:
-        return today;
+        return end;
       case _ReportPeriod.weekly:
-        return today.subtract(const Duration(days: 6));
+        return end.subtract(const Duration(days: 6));
       case _ReportPeriod.monthly:
-        return DateTime(now.year, now.month, 1);
+        return DateTime(end.year, end.month, 1);
     }
   }
 
   List<EggSale> get _salesInPeriod {
     final DateTime start = _periodStart;
+    final DateTime end = _chartAnchorDay;
     return widget.appState.eggSales.where((EggSale sale) {
       final DateTime? parsed = DateTime.tryParse(sale.createdAt);
       if (parsed == null) {
@@ -4146,7 +4127,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       }
       final DateTime local = parsed.toLocal();
       final DateTime day = DateTime(local.year, local.month, local.day);
-      return !day.isBefore(start);
+      return !day.isBefore(start) && !day.isAfter(end);
     }).toList();
   }
 
@@ -4211,7 +4192,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final bool empty = _sellerMode
         ? _salesInPeriod.isEmpty
         : _trendPoints.isEmpty;
-    setState(() => _lastExportFileName = fileName);
     if (!empty) {
       downloadTextFile(fileName, '$csv\n');
     }
@@ -4229,59 +4209,222 @@ class _ReportsScreenState extends State<ReportsScreen> {
     );
   }
 
+  Widget _buildReportsSalesDayPanel() {
+    final List<EggSale> filtered = _filteredDaySales;
+    final List<EggSale> sizeScope = _salesForSizeBreakdown;
+    final int eggsSold = filtered.fold<int>(
+      0,
+      (int sum, EggSale sale) => sum + sale.eggCount,
+    );
+    final int traysSold = filtered.fold<int>(
+      0,
+      (int sum, EggSale sale) => sum + (sale.perTray ? sale.quantity : 0),
+    );
+    final double revenue = filtered.fold<double>(
+      0,
+      (double sum, EggSale sale) => sum + sale.total,
+    );
+    final String dayTag =
+        _isSalesViewingToday ? 'today' : _salesViewDayIso;
+
+    return _GlassSection(
+      title: 'Sales',
+      titleIcon: Icons.point_of_sale_outlined,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (!_isSalesViewingToday)
+            TextButton(
+              onPressed: () => setState(
+                () => _salesViewDay = _dashboardDay(DateTime.now()),
+              ),
+              child: const Text('Today'),
+            ),
+          OutlinedButton.icon(
+            onPressed: _pickSalesViewDay,
+            icon: const Icon(Icons.calendar_month_outlined, size: 18),
+            label: Text(_isSalesViewingToday ? 'Today' : _salesViewDayIso),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: _DashboardPalette.foreground,
+              side: const BorderSide(color: _DashboardPalette.glassBorder),
+              visualDensity: VisualDensity.compact,
+            ),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          const Text(
+            'Unit',
+            style: TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: <Widget>[
+              _SalesFilterChip(
+                label: 'Pieces',
+                selected: _salesUnitFilter == _SalesUnitFilter.piece,
+                onTap: () => _selectSalesUnit(_SalesUnitFilter.piece),
+              ),
+              const SizedBox(width: 8),
+              _SalesFilterChip(
+                label: 'Trays',
+                selected: _salesUnitFilter == _SalesUnitFilter.tray,
+                onTap: () => _selectSalesUnit(_SalesUnitFilter.tray),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 220),
+            switchInCurve: Curves.easeOut,
+            switchOutCurve: Curves.easeIn,
+            transitionBuilder: (Widget child, Animation<double> animation) {
+              return FadeTransition(
+                opacity: animation,
+                child: SlideTransition(
+                  position: Tween<Offset>(
+                    begin: const Offset(0.04, 0),
+                    end: Offset.zero,
+                  ).animate(animation),
+                  child: child,
+                ),
+              );
+            },
+            child: KeyedSubtree(
+              key: ValueKey<String>(
+                '${_salesUnitFilter.name}|$_salesSizeFilter|$_salesViewDayIso',
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  LayoutBuilder(
+                    builder:
+                        (BuildContext context, BoxConstraints constraints) {
+                      final int columns =
+                          constraints.maxWidth >= EggBreakpoints.medium
+                              ? 3
+                              : constraints.maxWidth >= EggBreakpoints.compact
+                                  ? 2
+                                  : 1;
+                      final double width =
+                          (constraints.maxWidth - 12 * (columns - 1)) /
+                              columns;
+                      final List<Widget> cards = <Widget>[
+                        _SalesMetric(
+                          icon: Icons.egg_alt_outlined,
+                          label: 'Eggs sold · $dayTag',
+                          value: '$eggsSold',
+                        ),
+                        _SalesMetric(
+                          icon: Icons.inventory_2_outlined,
+                          label: 'Trays sold · $dayTag',
+                          value: '$traysSold',
+                        ),
+                        _SalesMetric(
+                          icon: Icons.payments_outlined,
+                          label: 'Revenue · $dayTag',
+                          value: _peso(revenue),
+                          accent: _DashboardPalette.success,
+                        ),
+                      ];
+                      return Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        children: cards
+                            .map(
+                              (Widget card) =>
+                                  SizedBox(width: width, child: card),
+                            )
+                            .toList(),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Sold by size',
+                    style: TextStyle(
+                      color: _DashboardPalette.mutedForeground,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  LayoutBuilder(
+                    builder:
+                        (BuildContext context, BoxConstraints constraints) {
+                      final int columns =
+                          constraints.maxWidth >= EggBreakpoints.medium
+                              ? 4
+                              : constraints.maxWidth >= EggBreakpoints.compact
+                                  ? 2
+                                  : 1;
+                      final double width =
+                          (constraints.maxWidth - 12 * (columns - 1)) /
+                              columns;
+                      return Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        children: <Widget>[
+                          for (final String size in _salesSizes)
+                            SizedBox(
+                              width: width,
+                              child: _SalesSizeSoldTile(
+                                size: size,
+                                eggs: sizeScope
+                                    .where((EggSale s) => s.size == size)
+                                    .fold<int>(
+                                      0,
+                                      (int sum, EggSale s) =>
+                                          sum + s.eggCount,
+                                    ),
+                                trays: sizeScope
+                                    .where(
+                                      (EggSale s) =>
+                                          s.size == size && s.perTray,
+                                    )
+                                    .fold<int>(
+                                      0,
+                                      (int sum, EggSale s) =>
+                                          sum + s.quantity,
+                                    ),
+                                selected: _salesSizeFilter == size,
+                                onTap: () => setState(() {
+                                  _salesSizeFilter = _salesSizeFilter == size
+                                      ? 'all'
+                                      : size;
+                                }),
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                  if (filtered.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 16),
+                    Column(
+                      children: <Widget>[
+                        for (final EggSale sale in filtered)
+                          _SaleHistoryRow(sale: sale),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final List<_ProductionStat> stats = <_ProductionStat>[
-      _ProductionStat(
-        icon: Icons.egg_alt_outlined,
-        iconColor: _DashboardPalette.primary,
-        label: 'Production',
-        value: _trendPoints
-            .fold<int>(
-              0,
-              (int sum, ReportTrendPoint point) => sum + point.production,
-            )
-            .toString(),
-        suffix: 'eggs',
-      ),
-      _ProductionStat(
-        icon: Icons.point_of_sale_outlined,
-        iconColor: _DashboardPalette.success,
-        label: 'Sales',
-        value: _trendPoints
-            .fold<int>(
-              0,
-              (int sum, ReportTrendPoint point) => sum + point.sales,
-            )
-            .toString(),
-        suffix: 'sold',
-      ),
-      _ProductionStat(
-        icon: Icons.fact_check_outlined,
-        iconColor: _DashboardPalette.primary,
-        label: 'Graded',
-        value: _trendPoints
-            .fold<int>(
-              0,
-              (int sum, ReportTrendPoint point) => sum + point.graded,
-            )
-            .toString(),
-        suffix: 'graded',
-      ),
-      _ProductionStat(
-        icon: Icons.warning_amber_rounded,
-        iconColor: _DashboardPalette.warning,
-        label: 'Losses',
-        value: _trendPoints
-            .fold<int>(
-              0,
-              (int sum, ReportTrendPoint point) => sum + point.losses,
-            )
-            .toString(),
-        suffix: 'units',
-      ),
-    ];
-
     return EggScaffold(
       appState: widget.appState,
       title: 'Reports',
@@ -4319,16 +4462,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
                                 color: _DashboardPalette.foreground,
                                 fontWeight: FontWeight.w800,
                                 letterSpacing: 1.2,
-                              ),
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          _sellerMode
-                              ? 'Generate and download daily, weekly, or monthly sales reports'
-                              : 'Exportable daily, weekly, and monthly admin summaries',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(
-                                color: _DashboardPalette.mutedForeground,
                               ),
                         ),
                       ],
@@ -4423,81 +4556,32 @@ class _ReportsScreenState extends State<ReportsScreen> {
             ),
           ),
           const SizedBox(height: 18),
-          _ProductionStatGrid(stats: stats),
+          // Day Sales panel: seller desk + admin only (workers cannot handle sales).
+          if (widget.appState.isAdmin || widget.appState.isSales)
+            _buildReportsSalesDayPanel(),
           if (!_sellerMode) ...<Widget>[
             const SizedBox(height: 18),
             _GlassSection(
               title: 'Overview Trend',
               titleIcon: Icons.show_chart_rounded,
-              child: _ReportsTrendChart(points: _trendPoints),
-            ),
-            const SizedBox(height: 18),
-            _GlassSection(
-              title: 'Module Summaries',
-              titleIcon: Icons.dashboard_customize_outlined,
-              child: _ReportsModuleGrid(
-                modules: widget.appState.reportModuleSummaries,
-                expandedModule: _expandedModule,
-                onToggle: (String module) {
-                  setState(() {
-                    _expandedModule =
-                        _expandedModule == module ? null : module;
-                  });
-                },
+              trailing: _chartCalendarTrailing(),
+              child: _ReportsTrendChart(
+                points: _trendPoints,
+                periodLabel: _periodLabel,
               ),
             ),
           ],
-          const SizedBox(height: 18),
-          LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              final bool medium = constraints.maxWidth >= EggBreakpoints.medium;
-              final double width = (!_sellerMode && medium)
-                  ? (constraints.maxWidth - 16) / 2
-                  : constraints.maxWidth;
-
-              return Wrap(
-                spacing: 16,
-                runSpacing: 16,
-                children: <Widget>[
-                  if (!_sellerMode)
-                    SizedBox(
-                      width: width,
-                      child: _GlassSection(
-                        title: _selectedPeriod == _ReportPeriod.monthly
-                            ? 'Monthly Breakdown by Day'
-                            : _selectedPeriod == _ReportPeriod.daily
-                                ? 'Daily Breakdown'
-                                : 'Weekly Breakdown by Day',
-                        titleIcon: Icons.bar_chart_rounded,
-                        child: _ReportsBreakdownChart(rows: _breakdownRows),
-                      ),
-                    ),
-                  SizedBox(
-                    width: width,
-                    child: _GlassSection(
-                      title: 'Export Preview',
-                      titleIcon: Icons.description_outlined,
-                      child: _ReportsExportPreview(
-                        fileName: _lastExportFileName ??
-                            (_sellerMode
-                                ? 'egg-sales-report-$_periodName.csv'
-                                : 'egg-report-$_periodName.csv'),
-                        csvPreview: _exportPreview,
-                      ),
-                    ),
-                  ),
-                ],
-              );
-            },
-          ),
           if (!_sellerMode) ...<Widget>[
             const SizedBox(height: 18),
             _GlassSection(
-              title: 'Key Insights',
-              titleIcon: Icons.lightbulb_outline_rounded,
-              child: _ReportsInsightsGrid(
-                insights: widget.appState.reportInsights,
-              ),
+              title: _selectedPeriod == _ReportPeriod.monthly
+                  ? 'Monthly Breakdown by Day'
+                  : _selectedPeriod == _ReportPeriod.daily
+                      ? 'Daily Breakdown'
+                      : 'Weekly Breakdown by Day',
+              titleIcon: Icons.bar_chart_rounded,
+              trailing: _chartCalendarTrailing(),
+              child: _ReportsBreakdownChart(rows: _breakdownRows),
             ),
           ],
         ],
@@ -4550,9 +4634,18 @@ class _ReportsPeriodChip extends StatelessWidget {
 }
 
 class _ReportsTrendChart extends StatelessWidget {
-  const _ReportsTrendChart({required this.points});
+  const _ReportsTrendChart({
+    required this.points,
+    required this.periodLabel,
+  });
 
   final List<ReportTrendPoint> points;
+  final String periodLabel;
+
+  static const Color _totalColor = Color(0xFFEFB73E);
+  static const Color _cleanColor = Color(0xFF3DBA6A);
+  static const Color _crackedColor = Color(0xFFE1645A);
+  static const Color _dirtyColor = Color(0xFFE8AA34);
 
   @override
   Widget build(BuildContext context) {
@@ -4566,329 +4659,96 @@ class _ReportsTrendChart extends StatelessWidget {
       );
     }
 
-    final int rawMax = points
-        .map(
-          (ReportTrendPoint point) => <int>[
-            point.production,
-            point.sales,
-            point.losses,
-          ].reduce((int a, int b) => a > b ? a : b),
-        )
-        .reduce((int a, int b) => a > b ? a : b);
-    final int maxValue = rawMax <= 0 ? 1 : rawMax;
-    final bool compact =
-        MediaQuery.sizeOf(context).width < EggBreakpoints.compact;
-    final bool scrollBars =
-        points.length > 10 || (compact && points.length > 5);
+    final int totalSum = points.fold<int>(
+      0,
+      (int s, ReportTrendPoint p) =>
+          s + (p.totalClassified > 0 ? p.totalClassified : p.production),
+    );
+    final int cleanSum =
+        points.fold<int>(0, (int s, ReportTrendPoint p) => s + p.clean);
+    final int crackedSum =
+        points.fold<int>(0, (int s, ReportTrendPoint p) => s + p.cracked);
+    final int dirtySum =
+        points.fold<int>(0, (int s, ReportTrendPoint p) => s + p.dirty);
 
-    if (scrollBars) {
-      return SizedBox(
-        height: 280,
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: points
-                .map(
-                  (ReportTrendPoint point) => SizedBox(
-                    width: 56,
-                    child: _ReportsTrendColumn(
-                      point: point,
-                      maxValue: maxValue,
-                    ),
-                  ),
-                )
-                .toList(),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          'Daily Egg Classification ($periodLabel)',
+          style: const TextStyle(
+            color: _DashboardPalette.mutedForeground,
+            fontSize: 13,
+            fontWeight: FontWeight.w500,
           ),
         ),
-      );
-    }
-
-    return SizedBox(
-      height: 280,
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: points
-            .map(
-              (ReportTrendPoint point) => Expanded(
-                child: _ReportsTrendColumn(
-                  point: point,
-                  maxValue: maxValue,
-                ),
-              ),
-            )
-            .toList(),
-      ),
-    );
-  }
-}
-
-class _ReportsTrendColumn extends StatelessWidget {
-  const _ReportsTrendColumn({
-    required this.point,
-    required this.maxValue,
-  });
-
-  final ReportTrendPoint point;
-  final int maxValue;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.end,
-        children: <Widget>[
-          Text(
-            point.label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: _DashboardPalette.mutedForeground,
-              fontSize: 10,
-            ),
-          ),
-          const SizedBox(height: 10),
-          Expanded(
-            child: Align(
-              alignment: Alignment.bottomCenter,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: <Widget>[
-                  _MiniBar(
-                    heightFactor: point.production / maxValue,
-                    color: _DashboardPalette.primary,
-                  ),
-                  const SizedBox(width: 4),
-                  _MiniBar(
-                    heightFactor: point.sales / maxValue,
-                    color: _DashboardPalette.success,
-                  ),
-                  const SizedBox(width: 4),
-                  _MiniBar(
-                    heightFactor: point.losses / maxValue,
-                    color: _DashboardPalette.danger,
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'P ${point.production}',
-            style: const TextStyle(
-              color: _DashboardPalette.primary,
-              fontSize: 9,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          Text(
-            'S ${point.sales}',
-            style: const TextStyle(
-              color: _DashboardPalette.success,
-              fontSize: 9,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          Text(
-            'L ${point.losses}',
-            style: const TextStyle(
-              color: _DashboardPalette.danger,
-              fontSize: 9,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ReportsModuleGrid extends StatelessWidget {
-  const _ReportsModuleGrid({
-    required this.modules,
-    required this.expandedModule,
-    required this.onToggle,
-  });
-
-  final List<ReportModuleSummary> modules;
-  final String? expandedModule;
-  final ValueChanged<String> onToggle;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final bool large = constraints.maxWidth >= 1120;
-        final bool medium = constraints.maxWidth >= EggBreakpoints.compact;
-        final double width = large
-            ? (constraints.maxWidth - 36) / 4
-            : medium
-            ? (constraints.maxWidth - 12) / 2
-            : constraints.maxWidth;
-
-        return Wrap(
-          spacing: 12,
-          runSpacing: 12,
-          children: modules
-              .map(
-                (ReportModuleSummary module) => SizedBox(
-                  width: width,
-                  child: _ReportsModuleCard(
-                    module: module,
-                    expanded: expandedModule == module.module,
-                    onTap: () => onToggle(module.module),
-                  ),
-                ),
-              )
-              .toList(),
-        );
-      },
-    );
-  }
-}
-
-class _ReportsModuleCard extends StatelessWidget {
-  const _ReportsModuleCard({
-    required this.module,
-    required this.expanded,
-    required this.onTap,
-  });
-
-  final ReportModuleSummary module;
-  final bool expanded;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(20),
-      child: Ink(
-        decoration: BoxDecoration(
-          color: _DashboardPalette.tabBackground,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: _DashboardPalette.glassBorder),
+        const SizedBox(height: 14),
+        SizedBox(
+          height: 300,
+          child: _ClassificationLineChart(points: points),
         ),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
-                children: <Widget>[
-                  Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: module.color.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(module.icon, color: module.color, size: 18),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      module.module,
-                      style: const TextStyle(
-                        color: _DashboardPalette.foreground,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  Icon(
-                    expanded
-                        ? Icons.keyboard_arrow_up_rounded
-                        : Icons.keyboard_arrow_down_rounded,
-                    color: _DashboardPalette.mutedForeground,
-                  ),
-                ],
-              ),
-              if (expanded) ...<Widget>[
-                const SizedBox(height: 16),
-                ...module.metrics.map(
-                  (ReportMetric metric) => Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Expanded(
-                          child: Text(
-                            metric.label,
-                            style: const TextStyle(
-                              color: _DashboardPalette.mutedForeground,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Text(
-                          metric.value,
-                          style: const TextStyle(
-                            color: _DashboardPalette.foreground,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (metric.change != 0) ...<Widget>[
-                          const SizedBox(width: 10),
-                          _ReportsChangeChip(change: metric.change),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ] else ...<Widget>[
-                const SizedBox(height: 14),
-                Text(
-                  '${module.metrics.first.value} ${module.metrics.first.label}',
-                  style: const TextStyle(
-                    color: _DashboardPalette.mutedForeground,
-                    fontSize: 12,
-                  ),
-                ),
-              ],
-            ],
-          ),
+        const SizedBox(height: 14),
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 10,
+          runSpacing: 8,
+          children: <Widget>[
+            _TrendLegendChip(
+              color: _totalColor,
+              label: 'Total ($totalSum)',
+            ),
+            _TrendLegendChip(
+              color: _cleanColor,
+              label: 'Clean ($cleanSum)',
+            ),
+            _TrendLegendChip(
+              color: _crackedColor,
+              label: 'Cracked ($crackedSum)',
+            ),
+            _TrendLegendChip(
+              color: _dirtyColor,
+              label: 'Dirty ($dirtySum)',
+            ),
+          ],
         ),
-      ),
+      ],
     );
   }
 }
 
-class _ReportsChangeChip extends StatelessWidget {
-  const _ReportsChangeChip({required this.change});
+class _TrendLegendChip extends StatelessWidget {
+  const _TrendLegendChip({required this.color, required this.label});
 
-  final double change;
+  final Color color;
+  final String label;
 
   @override
   Widget build(BuildContext context) {
-    final bool positive = change > 0;
-    final Color color = positive
-        ? _DashboardPalette.success
-        : _DashboardPalette.danger;
-
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
+        color: const Color(0xFF221A16),
         borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: const Color(0xFF3A302A)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Icon(
-            positive ? Icons.trending_up_rounded : Icons.trending_down_rounded,
-            size: 14,
-            color: color,
-          ),
-          const SizedBox(width: 4),
-          Text(
-            '${change.abs()}%',
-            style: TextStyle(
+          Container(
+            width: 10,
+            height: 10,
+            decoration: BoxDecoration(
               color: color,
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            label,
+            style: const TextStyle(
+              color: _DashboardPalette.foreground,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
             ),
           ),
         ],
@@ -4897,13 +4757,304 @@ class _ReportsChangeChip extends StatelessWidget {
   }
 }
 
-class _ReportsBreakdownChart extends StatelessWidget {
+class _ClassificationLineChart extends StatelessWidget {
+  const _ClassificationLineChart({required this.points});
+
+  final List<ReportTrendPoint> points;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      painter: _ClassificationLineChartPainter(points: points),
+      child: const SizedBox.expand(),
+    );
+  }
+}
+
+class _ClassificationLineChartPainter extends CustomPainter {
+  _ClassificationLineChartPainter({required this.points});
+
+  final List<ReportTrendPoint> points;
+
+  static const Color _totalColor = Color(0xFFEFB73E);
+  static const Color _cleanColor = Color(0xFF3DBA6A);
+  static const Color _crackedColor = Color(0xFFE1645A);
+  static const Color _dirtyColor = Color(0xFFE8AA34);
+  static const Color _gridColor = Color(0x33F6F1E7);
+  static const Color _axisLabel = Color(0xFFB4A79A);
+
+  int _dayTotal(ReportTrendPoint p) =>
+      p.totalClassified > 0 ? p.totalClassified : p.production;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (points.isEmpty) {
+      return;
+    }
+
+    const double leftPad = 42;
+    const double rightPad = 12;
+    const double topPad = 28;
+    const double bottomPad = 28;
+    final Rect plot = Rect.fromLTRB(
+      leftPad,
+      topPad,
+      size.width - rightPad,
+      size.height - bottomPad,
+    );
+
+    final int rawMax = points
+        .map(
+          (ReportTrendPoint p) => <int>[
+            _dayTotal(p),
+            p.clean,
+            p.cracked,
+            p.dirty,
+          ].reduce((int a, int b) => a > b ? a : b),
+        )
+        .reduce((int a, int b) => a > b ? a : b);
+    final int niceMax = _niceMax(rawMax <= 0 ? 10 : rawMax);
+    final int tickCount = 8;
+    final double tickStep = niceMax / tickCount;
+
+    final TextPainter axisTitle = TextPainter(
+      text: const TextSpan(
+        text: 'Egg Count',
+        style: TextStyle(
+          color: _axisLabel,
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    canvas.save();
+    canvas.translate(14, plot.center.dy + axisTitle.width / 2);
+    canvas.rotate(-1.57079632679);
+    axisTitle.paint(canvas, Offset.zero);
+    canvas.restore();
+
+    final Paint gridPaint = Paint()
+      ..color = _gridColor
+      ..strokeWidth = 1;
+
+    for (int i = 0; i <= tickCount; i++) {
+      final double value = i * tickStep;
+      final double y = plot.bottom - (value / niceMax) * plot.height;
+      canvas.drawLine(
+        Offset(plot.left, y),
+        Offset(plot.right, y),
+        gridPaint,
+      );
+      final TextPainter label = TextPainter(
+        text: TextSpan(
+          text: value.round().toString(),
+          style: const TextStyle(color: _axisLabel, fontSize: 10),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      label.paint(
+        canvas,
+        Offset(plot.left - label.width - 6, y - label.height / 2),
+      );
+    }
+
+    final int n = points.length;
+    final double dx = n <= 1 ? 0 : plot.width / (n - 1);
+
+    Offset pointAt(int index, num value) {
+      final double x = n <= 1 ? plot.center.dx : plot.left + index * dx;
+      final double y = plot.bottom - (value / niceMax) * plot.height;
+      return Offset(x, y);
+    }
+
+    List<Offset> seriesOf(int Function(ReportTrendPoint) pick) {
+      return List<Offset>.generate(
+        n,
+        (int i) => pointAt(i, pick(points[i])),
+      );
+    }
+
+    final List<Offset> totalPts = seriesOf(_dayTotal);
+    final List<Offset> cleanPts = seriesOf((ReportTrendPoint p) => p.clean);
+    final List<Offset> crackedPts =
+        seriesOf((ReportTrendPoint p) => p.cracked);
+    final List<Offset> dirtyPts = seriesOf((ReportTrendPoint p) => p.dirty);
+
+    void drawArea(List<Offset> pts, Color color) {
+      if (pts.isEmpty) {
+        return;
+      }
+      final Path fill = Path()..moveTo(pts.first.dx, plot.bottom);
+      for (final Offset p in pts) {
+        fill.lineTo(p.dx, p.dy);
+      }
+      fill
+        ..lineTo(pts.last.dx, plot.bottom)
+        ..close();
+      canvas.drawPath(
+        fill,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: <Color>[
+              color.withValues(alpha: 0.28),
+              color.withValues(alpha: 0.02),
+            ],
+          ).createShader(plot),
+      );
+    }
+
+    void drawLine(List<Offset> pts, Color color, {double width = 2.4}) {
+      if (pts.length < 2) {
+        return;
+      }
+      final Path path = Path()..moveTo(pts.first.dx, pts.first.dy);
+      for (int i = 1; i < pts.length; i++) {
+        path.lineTo(pts[i].dx, pts[i].dy);
+      }
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = width
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+    }
+
+    void drawMarkers(List<Offset> pts, Color color) {
+      for (final Offset p in pts) {
+        canvas.drawCircle(p, 5.5, Paint()..color = Colors.white);
+        canvas.drawCircle(p, 3.6, Paint()..color = color);
+      }
+    }
+
+    // Draw softer series first, total on top.
+    drawArea(dirtyPts, _dirtyColor);
+    drawLine(dirtyPts, _dirtyColor, width: 1.8);
+    drawArea(crackedPts, _crackedColor);
+    drawLine(crackedPts, _crackedColor, width: 1.8);
+    drawArea(cleanPts, _cleanColor);
+    drawLine(cleanPts, _cleanColor, width: 2.0);
+    drawArea(totalPts, _totalColor);
+    drawLine(totalPts, _totalColor, width: 2.6);
+
+    drawMarkers(dirtyPts, _dirtyColor);
+    drawMarkers(crackedPts, _crackedColor);
+    drawMarkers(cleanPts, _cleanColor);
+    drawMarkers(totalPts, _totalColor);
+
+    for (int i = 0; i < n; i++) {
+      final Offset tip = totalPts[i];
+      final String text = _dayTotal(points[i]).toString();
+      final TextPainter bubble = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: const TextStyle(
+            color: Color(0xFF271C15),
+            fontSize: 10,
+            fontWeight: FontWeight.w800,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final double bw = bubble.width + 10;
+      final double bh = bubble.height + 6;
+      final RRect rr = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: Offset(tip.dx, tip.dy - 16),
+          width: bw,
+          height: bh,
+        ),
+        const Radius.circular(6),
+      );
+      canvas.drawRRect(rr, Paint()..color = _totalColor);
+      final Path tail = Path()
+        ..moveTo(tip.dx - 4, tip.dy - 16 + bh / 2 - 1)
+        ..lineTo(tip.dx, tip.dy - 7)
+        ..lineTo(tip.dx + 4, tip.dy - 16 + bh / 2 - 1)
+        ..close();
+      canvas.drawPath(tail, Paint()..color = _totalColor);
+      bubble.paint(
+        canvas,
+        Offset(tip.dx - bubble.width / 2, tip.dy - 16 - bubble.height / 2),
+      );
+    }
+
+    for (int i = 0; i < n; i++) {
+      final Offset xPoint = pointAt(i, 0);
+      final TextPainter label = TextPainter(
+        text: TextSpan(
+          text: points[i].label,
+          style: const TextStyle(
+            color: Color(0xFFF6F1E7),
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      label.paint(
+        canvas,
+        Offset(xPoint.dx - label.width / 2, plot.bottom + 8),
+      );
+    }
+  }
+
+  int _niceMax(int raw) {
+    if (raw <= 10) {
+      return 10;
+    }
+    final double step = raw / 8;
+    final double mag = step <= 1
+        ? 1
+        : step <= 2
+            ? 2
+            : step <= 5
+                ? 5
+                : step <= 10
+                    ? 10
+                    : (step / 10).ceil() * 10.0;
+    return (mag * 8).ceil();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ClassificationLineChartPainter oldDelegate) {
+    return oldDelegate.points != points;
+  }
+}
+
+class _ReportsBreakdownChart extends StatefulWidget {
   const _ReportsBreakdownChart({required this.rows});
 
   final List<ReportBreakdownRow> rows;
 
+  static const Color _goodColor = Color(0xFF3DBA6A);
+  static const Color _dirtyColor = Color(0xFFE8AA34);
+  static const Color _crackedColor = Color(0xFFE1645A);
+
+  @override
+  State<_ReportsBreakdownChart> createState() => _ReportsBreakdownChartState();
+}
+
+class _ReportsBreakdownChartState extends State<_ReportsBreakdownChart> {
+  int? _selectedIndex;
+
+  @override
+  void didUpdateWidget(covariant _ReportsBreakdownChart oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rows.length != widget.rows.length ||
+        (_selectedIndex != null && _selectedIndex! >= widget.rows.length)) {
+      _selectedIndex = null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final List<ReportBreakdownRow> rows = widget.rows;
     if (rows.isEmpty) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 24),
@@ -4917,245 +5068,315 @@ class _ReportsBreakdownChart extends StatelessWidget {
     final int rawMax = rows
         .map(
           (ReportBreakdownRow row) => <int>[
-            row.production,
-            row.sales,
-            row.losses,
+            row.good,
+            row.dirty,
+            row.cracked,
           ].reduce((int a, int b) => a > b ? a : b),
         )
         .reduce((int a, int b) => a > b ? a : b);
     final int maxValue = rawMax <= 0 ? 1 : rawMax;
+    final bool scroll = rows.length > 8;
+    final double fixedGroupWidth = scroll ? 56.0 : 0;
+    final int? selectedIndex = _selectedIndex;
+    final ReportBreakdownRow? selected =
+        selectedIndex == null ? null : rows[selectedIndex];
+    final double tipWidth =
+        MediaQuery.sizeOf(context).width < EggBreakpoints.compact
+            ? 200.0
+            : 250.0;
+    const double tipHeight = 196;
+    const double axisWidth = 44;
 
     return Column(
-      children: rows
-          .map(
-            (ReportBreakdownRow row) => Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    row.label,
-                    style: const TextStyle(
-                      color: _DashboardPalette.foreground,
-                      fontWeight: FontWeight.w700,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 10,
+          runSpacing: 8,
+          children: const <Widget>[
+            _TrendLegendChip(
+              color: _ReportsBreakdownChart._goodColor,
+              label: 'Good Eggs',
+            ),
+            _TrendLegendChip(
+              color: _ReportsBreakdownChart._dirtyColor,
+              label: 'Dirty Eggs',
+            ),
+            _TrendLegendChip(
+              color: _ReportsBreakdownChart._crackedColor,
+              label: 'Cracked Eggs',
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        SizedBox(
+          height: 300,
+          child: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final Widget dayGroups = Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: List<Widget>.generate(rows.length, (int index) {
+                  final Widget group = _BreakdownDayGroup(
+                    row: rows[index],
+                    maxValue: maxValue,
+                    selected: selectedIndex == index,
+                    onTap: () {
+                      setState(() {
+                        _selectedIndex =
+                            _selectedIndex == index ? null : index;
+                      });
+                    },
+                  );
+                  if (scroll) {
+                    return SizedBox(width: fixedGroupWidth, child: group);
+                  }
+                  return Expanded(child: group);
+                }),
+              );
+
+              Widget? floatingTip;
+              if (selected != null && selectedIndex != null) {
+                final double plotWidth = (constraints.maxWidth - axisWidth)
+                    .clamp(1.0, double.infinity);
+                final double groupWidth =
+                    scroll ? fixedGroupWidth : plotWidth / rows.length;
+                double tipLeft =
+                    axisWidth + selectedIndex * groupWidth + groupWidth + 8;
+                if (tipLeft + tipWidth > constraints.maxWidth - 2) {
+                  tipLeft =
+                      axisWidth + selectedIndex * groupWidth - tipWidth - 8;
+                }
+                if (tipLeft < axisWidth) {
+                  tipLeft = axisWidth;
+                }
+                double tipTop = 12;
+                if (tipTop + tipHeight > constraints.maxHeight - 30) {
+                  tipTop = (constraints.maxHeight - tipHeight - 30)
+                      .clamp(2.0, constraints.maxHeight)
+                      .toDouble();
+                }
+                floatingTip = Positioned(
+                  left: tipLeft,
+                  top: tipTop,
+                  child: IgnorePointer(
+                    child: Container(
+                      width: tipWidth,
+                      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xF21A1410),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0x66EFB73E)),
+                      ),
+                      child: _DayHarvestCallout(
+                        day: selected.title,
+                        total: selected.total,
+                        good: selected.good,
+                        dirty: selected.dirty,
+                        cracked: selected.cracked,
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 8),
-                  _ReportsBreakdownBar(
-                    label: 'Production',
-                    value: row.production,
-                    maxValue: maxValue,
-                    color: _DashboardPalette.primary,
+                );
+              }
+
+              return Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      _BreakdownYAxis(maxValue: maxValue),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: scroll
+                            ? SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: SizedBox(
+                                  width: fixedGroupWidth * rows.length,
+                                  child: dayGroups,
+                                ),
+                              )
+                            : dayGroups,
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 6),
-                  _ReportsBreakdownBar(
-                    label: 'Sales',
-                    value: row.sales,
-                    maxValue: maxValue,
-                    color: _DashboardPalette.success,
-                  ),
-                  const SizedBox(height: 6),
-                  _ReportsBreakdownBar(
-                    label: 'Losses',
-                    value: row.losses,
-                    maxValue: maxValue,
-                    color: _DashboardPalette.danger,
-                  ),
+                  if (floatingTip != null) floatingTip,
                 ],
-              ),
-            ),
-          )
-          .toList(),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }
 
-class _ReportsBreakdownBar extends StatelessWidget {
-  const _ReportsBreakdownBar({
-    required this.label,
-    required this.value,
-    required this.maxValue,
-    required this.color,
-  });
+class _BreakdownYAxis extends StatelessWidget {
+  const _BreakdownYAxis({required this.maxValue});
 
-  final String label;
-  final int value;
   final int maxValue;
-  final Color color;
 
   @override
   Widget build(BuildContext context) {
-    final double progress = maxValue == 0 ? 0 : value / maxValue;
-    return Row(
-      children: <Widget>[
-        SizedBox(
-          width: 78,
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: _DashboardPalette.mutedForeground,
-              fontSize: 12,
+    final List<int> ticks = <int>[
+      maxValue,
+      (maxValue * 0.5).round(),
+      0,
+    ];
+    return SizedBox(
+      width: 36,
+      child: Column(
+        children: <Widget>[
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: ticks
+                  .map(
+                    (int tick) => Text(
+                      '$tick',
+                      style: const TextStyle(
+                        color: _DashboardPalette.mutedForeground,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  )
+                  .toList(),
             ),
           ),
-        ),
-        Expanded(
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              value: progress.clamp(0, 1).toDouble(),
-              minHeight: 10,
-              color: color,
-              backgroundColor: _DashboardPalette.border,
-            ),
-          ),
-        ),
-        const SizedBox(width: 10),
-        SizedBox(
-          width: 54,
-          child: Text(
-            value.toString(),
-            textAlign: TextAlign.right,
-            style: const TextStyle(
-              color: _DashboardPalette.foreground,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
-      ],
+          const SizedBox(height: 28),
+        ],
+      ),
     );
   }
 }
 
-class _ReportsExportPreview extends StatelessWidget {
-  const _ReportsExportPreview({
-    required this.fileName,
-    required this.csvPreview,
+class _BreakdownDayGroup extends StatelessWidget {
+  const _BreakdownDayGroup({
+    required this.row,
+    required this.maxValue,
+    required this.selected,
+    required this.onTap,
   });
 
-  final String fileName;
-  final String csvPreview;
+  final ReportBreakdownRow row;
+  final int maxValue;
+  final bool selected;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Text(
-          fileName,
-          style: const TextStyle(
-            color: _DashboardPalette.primary,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 10),
-        Text(
-          'Local preview generated from the active reporting period.',
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-            color: _DashboardPalette.mutedForeground,
-            height: 1.5,
-          ),
-        ),
-        const SizedBox(height: 14),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: _DashboardPalette.tabBackground,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: _DashboardPalette.glassBorder),
-          ),
-          child: SelectableText(
-            csvPreview,
-            style: const TextStyle(
-              color: _DashboardPalette.foreground,
-              fontSize: 12,
-              height: 1.5,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _ReportsInsightsGrid extends StatelessWidget {
-  const _ReportsInsightsGrid({required this.insights});
-
-  final List<InsightNote> insights;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final bool medium = constraints.maxWidth >= 760;
-        final double width = medium
-            ? (constraints.maxWidth - 12) / 2
-            : constraints.maxWidth;
-
-        return Wrap(
-          spacing: 12,
-          runSpacing: 12,
-          children: insights.asMap().entries.map((
-            MapEntry<int, InsightNote> entry,
-          ) {
-            final bool positive = entry.key < 2;
-            return SizedBox(
-              width: width,
-              child: _ReportsInsightTile(note: entry.value, positive: positive),
-            );
-          }).toList(),
-        );
-      },
-    );
-  }
-}
-
-class _ReportsInsightTile extends StatelessWidget {
-  const _ReportsInsightTile({required this.note, required this.positive});
-
-  final InsightNote note;
-  final bool positive;
-
-  @override
-  Widget build(BuildContext context) {
-    final Color color = positive
-        ? _DashboardPalette.success
-        : _DashboardPalette.warning;
-    final IconData icon = positive
-        ? Icons.trending_up_rounded
-        : Icons.warning_amber_rounded;
-
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: color.withValues(alpha: 0.28)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Column(
             children: <Widget>[
-              Icon(icon, color: color, size: 18),
-              const SizedBox(width: 8),
               Expanded(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: selected
+                        ? _DashboardPalette.primary.withValues(alpha: 0.08)
+                        : null,
+                    border: const Border(
+                      bottom: BorderSide(color: _DashboardPalette.border),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      _VerticalBreakdownBar(
+                        value: row.good,
+                        maxValue: maxValue,
+                        color: _ReportsBreakdownChart._goodColor,
+                        tooltip: 'Good Eggs: ${row.good}',
+                      ),
+                      _VerticalBreakdownBar(
+                        value: row.dirty,
+                        maxValue: maxValue,
+                        color: _ReportsBreakdownChart._dirtyColor,
+                        tooltip: 'Dirty Eggs: ${row.dirty}',
+                      ),
+                      _VerticalBreakdownBar(
+                        value: row.cracked,
+                        maxValue: maxValue,
+                        color: _ReportsBreakdownChart._crackedColor,
+                        tooltip: 'Cracked Eggs: ${row.cracked}',
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 20,
                 child: Text(
-                  note.title,
-                  style: TextStyle(color: color, fontWeight: FontWeight.w700),
+                  row.label,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: selected
+                        ? _DashboardPalette.primary
+                        : _DashboardPalette.mutedForeground,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          Text(
-            note.description,
-            style: const TextStyle(
-              color: _DashboardPalette.mutedForeground,
-              height: 1.5,
+        ),
+      ),
+    );
+  }
+}
+
+class _VerticalBreakdownBar extends StatelessWidget {
+  const _VerticalBreakdownBar({
+    required this.value,
+    required this.maxValue,
+    required this.color,
+    required this.tooltip,
+  });
+
+  final int value;
+  final int maxValue;
+  final Color color;
+  final String tooltip;
+
+  @override
+  Widget build(BuildContext context) {
+    final double factor =
+        maxValue <= 0 ? 0 : (value / maxValue).clamp(0.0, 1.0).toDouble();
+    return Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 1.5),
+        child: Tooltip(
+          message: tooltip,
+          child: Align(
+            alignment: Alignment.bottomCenter,
+            child: FractionallySizedBox(
+              heightFactor: value <= 0 ? 0.012 : factor.clamp(0.04, 1.0),
+              widthFactor: 1,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: value <= 0
+                      ? _DashboardPalette.border.withValues(alpha: 0.55)
+                      : color,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(5),
+                  ),
+                ),
+              ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -5170,26 +5391,103 @@ class EggSalesScreen extends StatefulWidget {
   State<EggSalesScreen> createState() => _EggSalesScreenState();
 }
 
+enum _SalesUnitFilter { piece, tray }
+
 class _EggSalesScreenState extends State<EggSalesScreen> {
   static const List<String> _sizes = AppState.sellableEggSizes;
-  static const List<int> _quickAmounts = <int>[1, 2, 5, 10];
 
-  bool _perTray = true;
+  bool _perTray = false; // piece-first so partial stock is sellable
   String _size = 'Medium';
   int _quantity = 1;
   String? _error;
+  final TextEditingController _quantityController = TextEditingController(
+    text: '1',
+  );
   final TextEditingController _priceController = TextEditingController();
   final TextEditingController _buyerController = TextEditingController();
+  final FocusNode _quantityFocus = FocusNode();
 
   @override
   void initState() {
     super.initState();
     widget.appState.addListener(_onAppState);
+    widget.appState.reconcileLinkedEggStock();
+    _pickBestSizeAndMode();
+  }
+
+  void _setQuantity(int value) {
+    final int next = value < 1 ? 1 : value;
+    _quantity = next;
+    final String text = '$next';
+    if (_quantityController.text != text) {
+      _quantityController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+    }
+  }
+
+  void _onQuantityTextChanged(String raw) {
+    final String digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits != raw) {
+      _quantityController.value = TextEditingValue(
+        text: digits,
+        selection: TextSelection.collapsed(offset: digits.length),
+      );
+    }
+    if (digits.isEmpty) {
+      setState(() {
+        _quantity = 0;
+        _error = null;
+      });
+      return;
+    }
+    final int? parsed = int.tryParse(digits);
+    if (parsed == null) {
+      return;
+    }
+    setState(() {
+      _quantity = parsed;
+      _error = null;
+    });
+  }
+
+  void _pickBestSizeAndMode() {
+    String best = _sizes.first;
+    int bestEggs = -1;
+    for (final String size in _sizes) {
+      final int eggs = widget.appState.eggsAvailableForSize(size);
+      if (eggs > bestEggs) {
+        bestEggs = eggs;
+        best = size;
+      }
+    }
+    _size = best;
+    // Only force tray mode when at least one full tray exists for that size.
+    _perTray = widget.appState.traysAvailableForSize(_size) > 0;
+    if (_quantity < 1) {
+      _setQuantity(1);
+    }
+  }
+
+  void _selectSize(String size) {
+    setState(() {
+      _size = size;
+      final int trays = widget.appState.traysAvailableForSize(size);
+      final int eggs = widget.appState.eggsAvailableForSize(size);
+      // Auto piece mode when eggs exist but tray is not full yet.
+      if (trays <= 0 && eggs > 0) {
+        _perTray = false;
+      }
+      _error = null;
+    });
   }
 
   @override
   void dispose() {
     widget.appState.removeListener(_onAppState);
+    _quantityController.dispose();
+    _quantityFocus.dispose();
     _priceController.dispose();
     _buyerController.dispose();
     super.dispose();
@@ -5224,7 +5522,8 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
 
   int get _sizeTraysLeft => widget.appState.traysAvailableForSize(_size);
 
-  void _recordSale() {
+  Future<void> _recordSale() async {
+    widget.appState.reconcileLinkedEggStock();
     final double? price = _unitPrice;
     if (_quantity < 1) {
       setState(
@@ -5237,10 +5536,19 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
       setState(() => _error = 'Enter the price.');
       return;
     }
+    if (_sizeEggsLeft <= 0) {
+      setState(() {
+        _error =
+            'No $_size stock yet. Wait for SmartSort to weigh Good eggs into $_size, '
+            'or ask Admin to confirm grading.';
+      });
+      return;
+    }
     if (_perTray && _quantity > _sizeTraysLeft) {
       setState(() {
         _error =
-            'Only $_sizeTraysLeft full $_size tray(s) ready (need 30 eggs each).';
+            'Only $_sizeTraysLeft full $_size tray(s) ready (need 30 eggs each). '
+            'Or sell by piece — $_sizeEggsLeft egg(s) left.';
       });
       return;
     }
@@ -5251,8 +5559,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
       return;
     }
     final DemoUser? user = widget.appState.currentUser;
-    final int before = widget.appState.eggSales.length;
-    widget.appState.addEggSale(
+    final bool saved = await widget.appState.addEggSale(
       EggSale(
         id: 'sale-${DateTime.now().microsecondsSinceEpoch}',
         createdAt: DateTime.now().toUtc().toIso8601String(),
@@ -5266,14 +5573,17 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
         sellerEmail: user?.email ?? '',
       ),
     );
-    if (widget.appState.eggSales.length == before) {
+    if (!mounted) {
+      return;
+    }
+    if (!saved) {
       setState(() => _error = 'Could not record sale — stock may have changed.');
       return;
     }
     _priceController.clear();
     _buyerController.clear();
     setState(() {
-      _quantity = 1;
+      _setQuantity(1);
       _error = null;
     });
   }
@@ -5303,7 +5613,6 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
       appState: widget.appState,
       title: 'Egg Monitoring System',
       selectedRoute: AppPaths.sales,
-      useLoginBackground: true,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -5316,17 +5625,9 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
               letterSpacing: 0.8,
             ),
           ),
-          const SizedBox(height: 4),
-          const Text(
-            '1 tray = 30 eggs. Stock fills automatically from grading.',
-            style: TextStyle(
-              color: _DashboardPalette.mutedForeground,
-              height: 1.35,
-            ),
-          ),
           const SizedBox(height: 18),
           _GlassSection(
-            title: 'Available stock',
+            title: 'Stocks available',
             titleIcon: Icons.inventory_2_outlined,
             child: LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
@@ -5349,7 +5650,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                           eggs: widget.appState.eggsAvailableForSize(size),
                           trays: widget.appState.traysAvailableForSize(size),
                           selected: _size == size,
-                          onTap: () => setState(() => _size = size),
+                          onTap: () => _selectSize(size),
                         ),
                       ),
                   ],
@@ -5402,10 +5703,19 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Text(
-                  'Selling $_size  ·  $_sizeTraysLeft tray(s) / $_sizeEggsLeft egg(s) left',
-                  style: const TextStyle(
-                    color: _DashboardPalette.mutedForeground,
+                  _sizeEggsLeft <= 0
+                      ? 'No $_size eggs in stock yet — wait for SmartSort weigh or Admin grading.'
+                      : _perTray
+                          ? 'Selling $_size by tray · $_sizeTraysLeft tray(s) ready '
+                              '(${_sizeEggsLeft} eggs total).'
+                          : 'Selling $_size by piece · $_sizeEggsLeft egg(s) left'
+                              '${_sizeTraysLeft > 0 ? ' · $_sizeTraysLeft tray(s) also ready' : ' · tray unlocks at 30 eggs'}.',
+                  style: TextStyle(
+                    color: _sizeEggsLeft <= 0
+                        ? _DashboardPalette.warning
+                        : _DashboardPalette.mutedForeground,
                     height: 1.35,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -5416,16 +5726,26 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                     final Widget tray = _SaleModeCard(
                       icon: Icons.inventory_2_outlined,
                       title: 'Per Tray',
-                      subtitle: '30 eggs each',
+                      subtitle: _sizeTraysLeft > 0
+                          ? '$_sizeTraysLeft ready (30 eggs)'
+                          : 'Need 30 eggs',
                       selected: _perTray,
-                      onTap: () => setState(() => _perTray = true),
+                      onTap: () => setState(() {
+                        _perTray = true;
+                        _error = null;
+                      }),
                     );
                     final Widget piece = _SaleModeCard(
                       icon: Icons.egg_alt_outlined,
                       title: 'Per Piece',
-                      subtitle: 'Loose eggs',
+                      subtitle: _sizeEggsLeft > 0
+                          ? '$_sizeEggsLeft eggs ready'
+                          : 'No eggs',
                       selected: !_perTray,
-                      onTap: () => setState(() => _perTray = false),
+                      onTap: () => setState(() {
+                        _perTray = false;
+                        _error = null;
+                      }),
                     );
                     if (stacked) {
                       return Column(
@@ -5452,47 +5772,56 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                         constraints.maxWidth < EggBreakpoints.compact;
                     final Widget amount = _SalesField(
                       label: _perTray ? 'Trays' : 'Pieces',
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      child: Row(
                         children: <Widget>[
-                          Row(
-                            children: <Widget>[
-                              _QtyButton(
-                                icon: Icons.remove,
-                                onTap: _quantity > 1
-                                    ? () => setState(() => _quantity -= 1)
-                                    : null,
+                          _QtyButton(
+                            icon: Icons.remove,
+                            onTap: _quantity > 1
+                                ? () => setState(() => _setQuantity(_quantity - 1))
+                                : null,
+                          ),
+                          Expanded(
+                            child: TextField(
+                              controller: _quantityController,
+                              focusNode: _quantityFocus,
+                              textAlign: TextAlign.center,
+                              keyboardType: TextInputType.number,
+                              style: const TextStyle(
+                                color: _DashboardPalette.foreground,
+                                fontSize: 22,
+                                fontWeight: FontWeight.w800,
                               ),
-                              Expanded(
-                                child: Text(
-                                  '$_quantity',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    color: _DashboardPalette.foreground,
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w800,
-                                  ),
+                              cursorColor: _DashboardPalette.primary,
+                              onChanged: _onQuantityTextChanged,
+                              onTap: () {
+                                _quantityController.selection = TextSelection(
+                                  baseOffset: 0,
+                                  extentOffset:
+                                      _quantityController.text.length,
+                                );
+                              },
+                              onEditingComplete: () {
+                                if (_quantity < 1) {
+                                  setState(() => _setQuantity(1));
+                                }
+                                _quantityFocus.unfocus();
+                              },
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                border: InputBorder.none,
+                                hintText: '0',
+                                hintStyle: TextStyle(
+                                  color: _DashboardPalette.mutedForeground,
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.w800,
                                 ),
                               ),
-                              _QtyButton(
-                                icon: Icons.add,
-                                onTap: () => setState(() => _quantity += 1),
-                              ),
-                            ],
+                            ),
                           ),
-                          const SizedBox(height: 8),
-                          Wrap(
-                            spacing: 8,
-                            children: _quickAmounts
-                                .map(
-                                  (int amount) => _SaleChoiceChip(
-                                    label: '$amount',
-                                    selected: _quantity == amount,
-                                    onTap: () =>
-                                        setState(() => _quantity = amount),
-                                  ),
-                                )
-                                .toList(),
+                          _QtyButton(
+                            icon: Icons.add,
+                            onTap: () =>
+                                setState(() => _setQuantity(_quantity + 1)),
                           ),
                         ],
                       ),
@@ -5636,57 +5965,12 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                 : Column(
                     children: <Widget>[
                       for (final EggSale sale in widget.appState.eggSales)
-                        _SaleHistoryRow(
-                          sale: sale,
-                          onDelete: () => _confirmDeleteSale(sale),
-                        ),
+                        _SaleHistoryRow(sale: sale),
                     ],
                   ),
           ),
         ],
       ),
-    );
-  }
-
-  Future<void> _confirmDeleteSale(EggSale sale) async {
-    final bool? confirmed = await showDialog<bool>(
-      context: context,
-      builder: (BuildContext context) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF241C16),
-          title: const Text(
-            'Delete sale permanently?',
-            style: TextStyle(color: _DashboardPalette.foreground),
-          ),
-          content: Text(
-            'This hard-deletes the ${sale.size} sale '
-            '(${sale.perTray ? '${sale.quantity} tray(s)' : '${sale.quantity} piece(s)'}) '
-            'from the app and the farm database. Stock will be restored.',
-            style: const TextStyle(color: _DashboardPalette.mutedForeground),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFFDC2626),
-                foregroundColor: Colors.white,
-              ),
-              child: const Text('Delete'),
-            ),
-          ],
-        );
-      },
-    );
-    if (confirmed != true || !mounted) {
-      return;
-    }
-    widget.appState.deleteEggSale(sale.id);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Sale permanently deleted.')),
     );
   }
 }
@@ -5764,8 +6048,56 @@ class _SalesMetric extends StatelessWidget {
   }
 }
 
-class _SellerSizeStockTile extends StatelessWidget {
-  const _SellerSizeStockTile({
+class _SalesFilterChip extends StatelessWidget {
+  const _SalesFilterChip({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(999),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected
+              ? _DashboardPalette.primary.withValues(alpha: 0.14)
+              : const Color(0xFF241C16),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected
+                ? _DashboardPalette.primary
+                : const Color(0xFF4A4038),
+          ),
+        ),
+        child: AnimatedDefaultTextStyle(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+          style: TextStyle(
+            color: selected
+                ? _DashboardPalette.primary
+                : _DashboardPalette.foreground,
+            fontWeight: FontWeight.w700,
+            fontSize: 13,
+          ),
+          child: Text(label),
+        ),
+      ),
+    );
+  }
+}
+
+class _SalesSizeSoldTile extends StatelessWidget {
+  const _SalesSizeSoldTile({
     required this.size,
     required this.eggs,
     required this.trays,
@@ -5787,6 +6119,89 @@ class _SellerSizeStockTile extends StatelessWidget {
       borderRadius: BorderRadius.circular(14),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+        decoration: BoxDecoration(
+          color: selected
+              ? accent.withValues(alpha: 0.12)
+              : const Color(0xFF1C1612),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected ? accent : accent.withValues(alpha: 0.35),
+            width: selected ? 1.4 : 1,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              size,
+              style: TextStyle(
+                color: accent,
+                fontWeight: FontWeight.w800,
+                fontSize: 13,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              '$eggs',
+              style: const TextStyle(
+                color: _DashboardPalette.foreground,
+                fontWeight: FontWeight.w800,
+                fontSize: 26,
+                height: 1,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'eggs sold',
+              style: TextStyle(
+                color: _DashboardPalette.mutedForeground,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            if (trays > 0) ...<Widget>[
+              const SizedBox(height: 6),
+              Text(
+                trays == 1 ? '1 tray sale' : '$trays tray sales',
+                style: TextStyle(
+                  color: accent.withValues(alpha: 0.9),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SellerSizeStockTile extends StatelessWidget {
+  const _SellerSizeStockTile({
+    required this.size,
+    required this.eggs,
+    required this.trays,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String size;
+  final int eggs;
+  final int trays;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Color accent = _gradingSizeColor(size);
+    final bool hasStock = eggs > 0;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
           color: selected
@@ -5794,7 +6209,11 @@ class _SellerSizeStockTile extends StatelessWidget {
               : const Color(0xFF1C1612),
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: selected ? accent : const Color(0xFF3A322B),
+            color: selected
+                ? accent
+                : hasStock
+                    ? accent.withValues(alpha: 0.35)
+                    : const Color(0xFF3A322B),
             width: selected ? 1.4 : 1,
           ),
         ),
@@ -5810,23 +6229,30 @@ class _SellerSizeStockTile extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             Text(
-              '$trays',
-              style: const TextStyle(
-                color: _DashboardPalette.foreground,
+              '$eggs',
+              style: TextStyle(
+                color: hasStock
+                    ? _DashboardPalette.foreground
+                    : _DashboardPalette.mutedForeground,
                 fontWeight: FontWeight.w800,
                 fontSize: 26,
               ),
             ),
-            const Text(
-              'trays ready',
+            Text(
+              hasStock ? 'eggs in stock' : 'no eggs yet',
               style: TextStyle(
-                color: _DashboardPalette.mutedForeground,
+                color: hasStock ? accent : _DashboardPalette.mutedForeground,
                 fontSize: 12,
+                fontWeight: FontWeight.w600,
               ),
             ),
             const SizedBox(height: 6),
             Text(
-              '$eggs eggs',
+              trays > 0
+                  ? '$trays full tray${trays == 1 ? '' : 's'} ready'
+                  : eggs > 0
+                      ? '${30 - (eggs % 30 == 0 ? 30 : eggs % 30)} more to next tray'
+                      : 'tray needs 30 eggs',
               style: const TextStyle(
                 color: _DashboardPalette.mutedForeground,
                 fontSize: 12,
@@ -5893,43 +6319,6 @@ class _SaleModeCard extends StatelessWidget {
   }
 }
 
-class _SaleChoiceChip extends StatelessWidget {
-  const _SaleChoiceChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(999),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0x332A2118) : const Color(0xFF241C16),
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(
-            color: selected ? _DashboardPalette.primary : const Color(0xFF4A4038),
-          ),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? _DashboardPalette.primary : _DashboardPalette.foreground,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _QtyButton extends StatelessWidget {
   const _QtyButton({required this.icon, required this.onTap});
 
@@ -5976,10 +6365,9 @@ class _SalesField extends StatelessWidget {
 }
 
 class _SaleHistoryRow extends StatelessWidget {
-  const _SaleHistoryRow({required this.sale, required this.onDelete});
+  const _SaleHistoryRow({required this.sale});
 
   final EggSale sale;
-  final VoidCallback onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -6032,13 +6420,6 @@ class _SaleHistoryRow extends StatelessWidget {
               fontWeight: FontWeight.w800,
             ),
           ),
-          const SizedBox(width: 4),
-          IconButton(
-            onPressed: onDelete,
-            tooltip: 'Delete permanently',
-            icon: const Icon(Icons.delete_outline_rounded),
-            color: const Color(0xFFDC2626),
-          ),
         ],
       ),
     );
@@ -6058,6 +6439,7 @@ class _AccountScreenState extends State<AccountScreen> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   final TextEditingController _nameController = TextEditingController();
   final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _phoneController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _confirmController = TextEditingController();
   final TextEditingController _searchController = TextEditingController();
@@ -6083,6 +6465,7 @@ class _AccountScreenState extends State<AccountScreen> {
   void dispose() {
     _nameController.dispose();
     _emailController.dispose();
+    _phoneController.dispose();
     _passwordController.dispose();
     _confirmController.dispose();
     _searchController.dispose();
@@ -6147,23 +6530,26 @@ class _AccountScreenState extends State<AccountScreen> {
       _success = null;
     });
     try {
-      final ({String message, String? verificationCode, bool emailSent})
+      final ({String message, String? verificationCode, bool emailSent, bool smsSent})
           created = _salesAccount
               ? await widget.appState.createSalesAccount(
                   name: _nameController.text.trim(),
                   email: _emailController.text.trim(),
                   password: _passwordController.text,
+                  phone: _phoneController.text.trim(),
                 )
               : await widget.appState.createWorkerAccount(
                   name: _nameController.text.trim(),
                   email: _emailController.text.trim(),
                   password: _passwordController.text,
+                  phone: _phoneController.text.trim(),
                 );
       if (!mounted) {
         return;
       }
       _nameController.clear();
       _emailController.clear();
+      _phoneController.clear();
       _passwordController.clear();
       _confirmController.clear();
       final String emailed = created.emailSent
@@ -6291,7 +6677,9 @@ class _AccountScreenState extends State<AccountScreen> {
         return true;
       }
       return user.name.toLowerCase().contains(query) ||
-          user.email.toLowerCase().contains(query);
+          user.email.toLowerCase().contains(query) ||
+          (user.phone ?? '').contains(query) ||
+          (user.phoneMasked ?? '').toLowerCase().contains(query);
     }).toList();
   }
 
@@ -6460,7 +6848,7 @@ class _AccountScreenState extends State<AccountScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: <Widget>[
                   const Text(
-                    'Creates a Gmail login and sends a verification code. Workers use production and QC; sellers use sales only.',
+                    'Creates a Gmail login with Philippine mobile for PhilSMS OTP. Workers use production; sellers use sales only.',
                     style: TextStyle(
                       color: _DashboardPalette.mutedForeground,
                       height: 1.45,
@@ -6501,7 +6889,28 @@ class _AccountScreenState extends State<AccountScreen> {
                             final String email =
                                 (value ?? '').trim().toLowerCase();
                             if (!AppState.isRealGmail(email)) {
-                              return 'Use a real @gmail.com address';
+                              return 'Only @gmail.com (no Yahoo, Outlook, etc.)';
+                            }
+                            return null;
+                          },
+                        ),
+                        TextFormField(
+                          controller: _phoneController,
+                          keyboardType: TextInputType.phone,
+                          style: const TextStyle(
+                            color: _DashboardPalette.foreground,
+                          ),
+                          decoration: _decoration('Mobile (09XXXXXXXXX)'),
+                          validator: (String? value) {
+                            final String digits =
+                                (value ?? '').replaceAll(RegExp(r'\D'), '');
+                            final bool ok = (digits.length == 11 &&
+                                    digits.startsWith('09')) ||
+                                (digits.length == 12 &&
+                                    digits.startsWith('639')) ||
+                                (digits.length == 10 && digits.startsWith('9'));
+                            if (!ok) {
+                              return 'Use a PH mobile like 09XXXXXXXXX';
                             }
                             return null;
                           },
@@ -6574,6 +6983,8 @@ class _AccountScreenState extends State<AccountScreen> {
                               Expanded(child: fields[3]),
                             ],
                           ),
+                          const SizedBox(height: 12),
+                          fields[4],
                         ],
                       );
                     },
@@ -6735,7 +7146,7 @@ class _AccountRoleToggle extends StatelessWidget {
           Expanded(
             child: _AccountRoleToggleItem(
               label: 'Worker',
-              subtitle: 'Production & QC',
+              subtitle: 'Production',
               selected: !salesSelected,
               onTap: () => onChanged(false),
             ),
@@ -6885,6 +7296,16 @@ class _AccountManageRow extends StatelessWidget {
             fontSize: 12.5,
           ),
         ),
+        if ((user.phoneMasked ?? '').trim().isNotEmpty) ...<Widget>[
+          const SizedBox(height: 3),
+          Text(
+            'SMS ${user.phoneMasked}',
+            style: const TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 12,
+            ),
+          ),
+        ],
         const SizedBox(height: 6),
         Text(
           statusLabel,
@@ -7545,79 +7966,144 @@ class _ProfileInfoRow extends StatelessWidget {
   }
 }
 
+List<_NavItem> _slideMenuItems(AppState appState) {
+  if (appState.isSales) {
+    return const <_NavItem>[
+      _NavItem(
+        label: 'Egg Sales',
+        route: AppPaths.sales,
+        icon: Icons.shopping_cart_outlined,
+      ),
+      _NavItem(
+        label: 'Reports',
+        route: AppPaths.reports,
+        icon: Icons.assessment_outlined,
+      ),
+      _NavItem(
+        label: 'Profile',
+        route: AppPaths.profile,
+        icon: Icons.person_outline,
+      ),
+    ];
+  }
+  return <_NavItem>[
+    const _NavItem(
+      label: 'Home',
+      route: AppPaths.dashboard,
+      icon: Icons.dashboard_outlined,
+    ),
+    const _NavItem(
+      label: 'Production',
+      route: AppPaths.production,
+      icon: Icons.egg_alt_outlined,
+    ),
+    if (appState.isAdmin)
+      const _NavItem(
+        label: 'Inventory',
+        route: AppPaths.inventory,
+        icon: Icons.inventory_2_outlined,
+      ),
+    if (appState.isAdmin)
+      const _NavItem(
+        label: 'Reports',
+        route: AppPaths.reports,
+        icon: Icons.assessment_outlined,
+      ),
+    const _NavItem(
+      label: 'Profile',
+      route: AppPaths.profile,
+      icon: Icons.person_outline,
+    ),
+    if (appState.isAdmin)
+      const _NavItem(
+        label: 'Account Management',
+        route: AppPaths.accounts,
+        icon: Icons.manage_accounts_outlined,
+      ),
+  ];
+}
+
+void _performSignOut(BuildContext context, AppState appState) {
+  appState.signOut();
+  Navigator.of(context).pushNamedAndRemoveUntil(
+    AppPaths.auth,
+    (Route<dynamic> route) => false,
+  );
+}
+
 class _Sidebar extends StatelessWidget {
-  const _Sidebar({required this.selectedRoute, required this.appState});
+  const _Sidebar({
+    required this.selectedRoute,
+    required this.appState,
+    this.inDrawer = false,
+    this.onNavigate,
+    this.onClose,
+  });
 
   final String selectedRoute;
   final AppState appState;
+  final bool inDrawer;
+  final VoidCallback? onNavigate;
+  final VoidCallback? onClose;
+
+  void _go(BuildContext context, String route) {
+    onNavigate?.call();
+    if (inDrawer && onNavigate == null && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
+    if (route != selectedRoute) {
+      Navigator.of(context).pushReplacementNamed(route);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final List<_NavItem> navItems = appState.isSales
-        ? <_NavItem>[
-            const _NavItem(
-              label: 'Egg Sales',
-              route: AppPaths.sales,
-              icon: Icons.shopping_cart_outlined,
-            ),
-            const _NavItem(
-              label: 'Reports',
-              route: AppPaths.reports,
-              icon: Icons.assessment_outlined,
-            ),
-          ]
-        : <_NavItem>[
-      const _NavItem(
-        label: 'Dashboard',
-        route: AppPaths.dashboard,
-        icon: Icons.dashboard_outlined,
-      ),
-      const _NavItem(
-        label: 'Production',
-        route: AppPaths.production,
-        icon: Icons.egg_alt_outlined,
-      ),
-      const _NavItem(
-        label: 'Quality Control',
-        route: AppPaths.grading,
-        icon: Icons.shield_outlined,
-      ),
-      if (appState.isAdmin)
-        const _NavItem(
-          label: 'Inventory',
-          route: AppPaths.inventory,
-          icon: Icons.inventory_2_outlined,
-        ),
-      if (appState.isAdmin)
-        const _NavItem(
-          label: 'Reports',
-          route: AppPaths.reports,
-          icon: Icons.assessment_outlined,
-        ),
-    ];
+    final List<_NavItem> navItems = _slideMenuItems(appState);
 
     return Container(
-      width: 250,
-      color: const Color(0xFF130F0D),
+      width: inDrawer ? null : 268,
+      decoration: BoxDecoration(
+        color: const Color(0xFF130F0D),
+        border: inDrawer
+            ? null
+            : const Border(
+                right: BorderSide(color: Color(0xFF2A211B)),
+              ),
+      ),
       child: SafeArea(
         right: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(16, 16, 6, 14),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: <Color>[
+                    Color(0xFF3A2A18),
+                    Color(0xFF241910),
+                    Color(0xFF1A140F),
+                  ],
+                ),
+                border: Border(
+                  bottom: BorderSide(color: Color(0xFF2A211B)),
+                ),
+              ),
+              child: Row(
                 children: <Widget>[
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    clipBehavior: Clip.antiAlias,
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
                     child: Image.asset(
-                      'assets/app-icon.png',
+                      'assets/egg-logo.png',
+                      width: 40,
+                      height: 40,
                       fit: BoxFit.cover,
+                      errorBuilder: (BuildContext context, Object error, StackTrace? stackTrace) {
+                        return const SizedBox(width: 40, height: 40);
+                      },
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -7627,276 +8113,370 @@ class _Sidebar extends StatelessWidget {
                       children: <Widget>[
                         Text(
                           'EGG SORTING',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: _DashboardPalette.primary,
-                            fontWeight: FontWeight.w900,
-                            fontSize: 16,
-                            letterSpacing: 1.2,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                            letterSpacing: 0.6,
                           ),
                         ),
+                        SizedBox(height: 2),
                         Text(
                           'IOT SYSTEM',
                           style: TextStyle(
                             color: _DashboardPalette.mutedForeground,
-                            fontWeight: FontWeight.w700,
-                            fontSize: 10,
-                            letterSpacing: 1.5,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 11,
+                            letterSpacing: 1.1,
                           ),
                         ),
                       ],
                     ),
                   ),
+                  if (onClose != null)
+                    IconButton(
+                      tooltip: 'Hide menu',
+                      onPressed: onClose,
+                      icon: const Icon(
+                        Icons.chevron_left_rounded,
+                        color: _DashboardPalette.mutedForeground,
+                      ),
+                    ),
                 ],
               ),
-              const SizedBox(height: 32),
-              const Text(
-                'MODULES',
-                style: TextStyle(
-                  color: Color(0xFF8C7E72),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.6,
-                ),
+            ),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
+                children: <Widget>[
+                  for (final _NavItem item in navItems) ...<Widget>[
+                    if (item.route == AppPaths.profile)
+                      const Padding(
+                        padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
+                        child: Text(
+                          'ACCOUNT',
+                          style: TextStyle(
+                            color: Color(0xFF8A7968),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 1.2,
+                          ),
+                        ),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: _SidebarTile(
+                        item: item,
+                        selected: item.route == selectedRoute,
+                        onTap: () => _go(context, item.route),
+                      ),
+                    ),
+                  ],
+                ],
               ),
-              const SizedBox(height: 12),
-              Expanded(
-                child: ListView(
-                  children: <Widget>[
-                    ...navItems.map(
-                      (_NavItem item) => Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: _SidebarTile(
-                          item: item,
-                          selected: item.route == selectedRoute,
-                          onTap: () {
-                            if (item.route != selectedRoute) {
-                              Navigator.of(
-                                context,
-                              ).pushReplacementNamed(item.route);
-                            }
-                          },
+            ),
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 18),
+              child: Divider(color: Color(0xFF332A24), height: 1),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+              child: InkWell(
+                onTap: () {
+                  onNavigate?.call();
+                  if (inDrawer &&
+                      onNavigate == null &&
+                      Navigator.of(context).canPop()) {
+                    Navigator.of(context).pop();
+                  }
+                  _performSignOut(context, appState);
+                },
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 12,
+                  ),
+                  child: const Row(
+                    children: <Widget>[
+                      SizedBox(width: 13),
+                      Icon(
+                        Icons.logout_rounded,
+                        color: _DashboardPalette.danger,
+                        size: 20,
+                      ),
+                      SizedBox(width: 12),
+                      Text(
+                        'Logout',
+                        style: TextStyle(
+                          color: _DashboardPalette.danger,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 14,
                         ),
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    const Text(
-                      'ACCOUNT',
-                      style: TextStyle(
-                        color: Color(0xFF8C7E72),
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.6,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    _SidebarTile(
-                      item: const _NavItem(
-                        label: 'Profile',
-                        route: AppPaths.profile,
-                        icon: Icons.person_outline,
-                      ),
-                      selected: selectedRoute == AppPaths.profile,
-                      onTap: () {
-                        if (selectedRoute != AppPaths.profile) {
-                          Navigator.of(
-                            context,
-                          ).pushReplacementNamed(AppPaths.profile);
-                        }
-                      },
-                    ),
-                    if (appState.isAdmin) ...<Widget>[
-                      const SizedBox(height: 8),
-                      _SidebarTile(
-                        item: const _NavItem(
-                          label: 'Account Management',
-                          route: AppPaths.accounts,
-                          icon: Icons.manage_accounts_outlined,
-                        ),
-                        selected: selectedRoute == AppPaths.accounts,
-                        onTap: () {
-                          if (selectedRoute != AppPaths.accounts) {
-                            Navigator.of(
-                              context,
-                            ).pushReplacementNamed(AppPaths.accounts);
-                          }
-                        },
                       ),
                     ],
-                  ],
+                  ),
                 ),
               ),
-              const Text(
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(18, 0, 18, 14),
+              child: Text(
                 'v1.0 - IoT Egg Monitor',
                 style: TextStyle(color: Color(0xFF63564B), fontSize: 11),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
   }
 }
 
+String _formatNotificationAge(DateTime at) {
+  final Duration d = DateTime.now().difference(at);
+  if (d.inMinutes < 1) {
+    return 'now';
+  }
+  if (d.inHours < 1) {
+    return '${d.inMinutes}m ago';
+  }
+  if (d.inHours < 24) {
+    return '${d.inHours}h ago';
+  }
+  if (d.inDays < 7) {
+    return '${d.inDays}d ago';
+  }
+  return '${(d.inDays / 7).floor()}w ago';
+}
+
 void _showNotificationPanel(BuildContext context, AppState appState) {
   appState.refreshOperationalNotifications();
-  final bool wide = EggBreakpoints.isExpanded(context);
-  final Widget panel = AnimatedBuilder(
-    animation: appState,
-    builder: (BuildContext context, Widget? child) {
-      final List<WorkerNotification> notes = appState.workerNotifications;
-      final Widget list = notes.isEmpty
-          ? const Padding(
-              padding: EdgeInsets.symmetric(vertical: 24),
-              child: Text(
-                'No alerts right now.',
-                style: TextStyle(color: _DashboardPalette.mutedForeground),
-              ),
-            )
-          : ListView.separated(
-              shrinkWrap: true,
-              physics: const ClampingScrollPhysics(),
-              itemCount: notes.length,
-              separatorBuilder: (BuildContext context, int index) =>
-                  const SizedBox(height: 8),
-              itemBuilder: (BuildContext context, int index) {
-                final WorkerNotification note = notes[index];
-                return _WorkerNotificationTile(
-                  notification: note,
-                  onTap: note.read
-                      ? null
-                      : () => appState.markNotificationRead(note.id),
-                );
-              },
-            );
-      final List<Widget> actions = <Widget>[
-        if (appState.workerUnreadCount > 0)
-          TextButton(
-            onPressed: appState.markAllNotificationsRead,
-            child: const Text('Mark all read'),
-          ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Close'),
-        ),
-      ];
-      if (wide) {
-        return AlertDialog(
-          backgroundColor: const Color(0xFF1C1612),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Row(
-            children: <Widget>[
-              const Expanded(
-                child: Text(
-                  'Notifications',
-                  style: TextStyle(color: _DashboardPalette.foreground),
-                ),
-              ),
-              if (appState.workerUnreadCount > 0)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: _DashboardPalette.warning.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    '${appState.workerUnreadCount} new',
-                    style: const TextStyle(
-                      color: _DashboardPalette.warning,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-          content: SizedBox(width: 420, height: 360, child: list),
-          actions: actions,
-        );
-      }
+
+  final RenderBox? button = context.findRenderObject() as RenderBox?;
+  final OverlayState? overlayState = Overlay.maybeOf(context);
+  final RenderBox? overlay =
+      overlayState?.context.findRenderObject() as RenderBox?;
+
+  double top = 72;
+  double right = 16;
+  if (button != null && overlay != null) {
+    final Offset origin = button.localToGlobal(Offset.zero, ancestor: overlay);
+    top = origin.dy + button.size.height + 8;
+    right = overlay.size.width - origin.dx - button.size.width;
+    right = right.clamp(12.0, overlay.size.width - 360);
+  }
+
+  final bool narrow = MediaQuery.sizeOf(context).width < 520;
+
+  showGeneralDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: 'Dismiss notifications',
+    barrierColor: Colors.black.withValues(alpha: 0.35),
+    transitionDuration: const Duration(milliseconds: 160),
+    pageBuilder: (
+      BuildContext dialogContext,
+      Animation<double> animation,
+      Animation<double> secondaryAnimation,
+    ) {
       return SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              Center(
-                child: Container(
-                  width: 42,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 12),
-                  decoration: BoxDecoration(
-                    color: _DashboardPalette.mutedForeground.withValues(alpha: 0.4),
-                    borderRadius: BorderRadius.circular(99),
+        child: Stack(
+          children: <Widget>[
+            Positioned(
+              top: narrow ? 12 : top,
+              right: narrow ? 12 : right,
+              left: narrow ? 12 : null,
+              child: FadeTransition(
+                opacity: CurvedAnimation(
+                  parent: animation,
+                  curve: Curves.easeOutCubic,
+                ),
+                child: Material(
+                  color: Colors.transparent,
+                  child: AnimatedBuilder(
+                    animation: appState,
+                    builder: (BuildContext context, Widget? child) {
+                      return _NotificationDropdownPanel(appState: appState);
+                    },
                   ),
                 ),
               ),
-              Row(
-                children: <Widget>[
-                  const Expanded(
-                    child: Text(
-                      'Notifications',
-                      style: TextStyle(
-                        color: _DashboardPalette.foreground,
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  ...actions,
-                ],
-              ),
-              const SizedBox(height: 12),
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.sizeOf(context).height * 0.55,
-                ),
-                child: list,
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       );
     },
   );
+}
 
-  if (wide) {
-    showDialog<void>(context: context, builder: (_) => panel);
-  } else {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF1C1612),
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+class _NotificationDropdownPanel extends StatelessWidget {
+  const _NotificationDropdownPanel({required this.appState});
+
+  final AppState appState;
+
+  @override
+  Widget build(BuildContext context) {
+    final List<WorkerNotification> notes = appState.workerNotifications;
+    final int unread = appState.workerUnreadCount;
+    final double maxH = MediaQuery.sizeOf(context).height * 0.62;
+
+    // Header stays pinned; only the notification list scrolls underneath.
+    const double headerBlock = 56;
+    final double listMaxH = (maxH - headerBlock).clamp(160.0, maxH);
+
+    return Container(
+      width: 380,
+      constraints: const BoxConstraints(maxWidth: 420),
+      decoration: BoxDecoration(
+        color: const Color(0xFF1A1512),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0xFF3A302A)),
+        boxShadow: const <BoxShadow>[
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 28,
+            offset: Offset(0, 12),
+          ),
+        ],
       ),
-      builder: (_) => panel,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
+            child: Row(
+              children: <Widget>[
+                const Text(
+                  'Notifications',
+                  style: TextStyle(
+                    color: _DashboardPalette.foreground,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (unread > 0)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _DashboardPalette.primary.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      '$unread new',
+                      style: const TextStyle(
+                        color: _DashboardPalette.primary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                const Spacer(),
+                TextButton(
+                  onPressed: unread == 0
+                      ? null
+                      : appState.markAllNotificationsRead,
+                  style: TextButton.styleFrom(
+                    foregroundColor: _DashboardPalette.primary,
+                    disabledForegroundColor: _DashboardPalette.mutedForeground,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text(
+                    'Clear all',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1, color: Color(0xFF332A24)),
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: listMaxH),
+            child: notes.isEmpty
+                ? const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 36, horizontal: 16),
+                    child: Text(
+                      'No alerts right now.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: _DashboardPalette.mutedForeground,
+                      ),
+                    ),
+                  )
+                : ListView.separated(
+                    shrinkWrap: true,
+                    physics: const ClampingScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 14),
+                    itemCount: notes.length,
+                    separatorBuilder: (BuildContext context, int index) =>
+                        const SizedBox(height: 8),
+                    itemBuilder: (BuildContext context, int index) {
+                      final WorkerNotification note = notes[index];
+                      return _WorkerNotificationTile(
+                        notification: note,
+                        onTap: () {
+                          if (!note.read) {
+                            appState.markNotificationRead(note.id);
+                          }
+                        },
+                        onDismiss: () =>
+                            appState.markNotificationRead(note.id),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }
 
 Widget _notificationBellButton(BuildContext context, AppState appState) {
   final int unread = appState.workerUnreadCount;
-  return IconButton(
-    tooltip: 'Notifications',
-    onPressed: () => _showNotificationPanel(context, appState),
-    style: IconButton.styleFrom(
-      backgroundColor: _DashboardPalette.tabBackground,
-    ),
-    icon: Badge(
-      isLabelVisible: unread > 0,
-      label: Text(
-        unread > 9 ? '9+' : '$unread',
-        style: const TextStyle(fontSize: 9),
-      ),
-      backgroundColor: _DashboardPalette.warning,
-      child: Icon(
-        unread > 0
-            ? Icons.notifications_active_outlined
-            : Icons.notifications_none_outlined,
-        color: _DashboardPalette.foreground,
-      ),
-    ),
+  return Builder(
+    builder: (BuildContext bellContext) {
+      return IconButton(
+        tooltip: 'Notifications',
+        onPressed: () => _showNotificationPanel(bellContext, appState),
+        style: IconButton.styleFrom(
+          backgroundColor: Colors.transparent,
+          foregroundColor: _DashboardPalette.foreground,
+          hoverColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+          shadowColor: Colors.transparent,
+          overlayColor: Colors.transparent,
+          padding: const EdgeInsets.all(8),
+          minimumSize: const Size(40, 40),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        icon: Badge(
+          isLabelVisible: unread > 0,
+          label: Text(
+            unread > 9 ? '9+' : '$unread',
+            style: const TextStyle(fontSize: 9, color: Colors.white),
+          ),
+          backgroundColor: const Color(0xFFE53935),
+          child: Icon(
+            unread > 0
+                ? Icons.notifications_active_outlined
+                : Icons.notifications_none_outlined,
+            color: _DashboardPalette.foreground,
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -8021,6 +8601,9 @@ class _ConnectionBanner extends StatelessWidget {
   }
 }
 
+/// Null until the user toggles it. Wide screens start open.
+bool? _eggSlideMenuOpen;
+
 class EggScaffold extends StatefulWidget {
   const EggScaffold({
     super.key,
@@ -8028,24 +8611,36 @@ class EggScaffold extends StatefulWidget {
     required this.title,
     required this.selectedRoute,
     required this.body,
-    this.useLoginBackground = false,
   });
 
   final AppState appState;
   final String title;
   final String selectedRoute;
   final Widget body;
-  final bool useLoginBackground;
 
   @override
   State<EggScaffold> createState() => _EggScaffoldState();
 }
 
 class _EggScaffoldState extends State<EggScaffold> {
+  /// Wide screens start with the sidebar open beside the page.
+  bool _slideMenuOpen = true;
+  bool _menuSynced = false;
+
   @override
   void initState() {
     super.initState();
     widget.appState.addListener(_onAppState);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_menuSynced) {
+      return;
+    }
+    _slideMenuOpen = _eggSlideMenuOpen ?? EggBreakpoints.isExpanded(context);
+    _menuSynced = true;
   }
 
   @override
@@ -8054,6 +8649,12 @@ class _EggScaffoldState extends State<EggScaffold> {
     if (oldWidget.appState != widget.appState) {
       oldWidget.appState.removeListener(_onAppState);
       widget.appState.addListener(_onAppState);
+    }
+    if (oldWidget.selectedRoute != widget.selectedRoute &&
+        _slideMenuOpen &&
+        !EggBreakpoints.isExpanded(context)) {
+      _slideMenuOpen = false;
+      _eggSlideMenuOpen = false;
     }
   }
 
@@ -8069,6 +8670,14 @@ class _EggScaffoldState extends State<EggScaffold> {
     }
   }
 
+  void _setSlideMenuOpen(bool open) {
+    if (_slideMenuOpen == open) {
+      return;
+    }
+    _eggSlideMenuOpen = open;
+    setState(() => _slideMenuOpen = open);
+  }
+
   // Mobile bottom-nav — workers and admins (drawer still has full list).
   static const List<_NavItem> _workerBottomItems = <_NavItem>[
     _NavItem(
@@ -8080,11 +8689,6 @@ class _EggScaffoldState extends State<EggScaffold> {
       label: 'Production',
       route: AppPaths.production,
       icon: Icons.egg_alt_outlined,
-    ),
-    _NavItem(
-      label: 'QC',
-      route: AppPaths.grading,
-      icon: Icons.fact_check_outlined,
     ),
     _NavItem(
       label: 'Profile',
@@ -8103,11 +8707,6 @@ class _EggScaffoldState extends State<EggScaffold> {
       label: 'Production',
       route: AppPaths.production,
       icon: Icons.egg_alt_outlined,
-    ),
-    _NavItem(
-      label: 'QC',
-      route: AppPaths.grading,
-      icon: Icons.fact_check_outlined,
     ),
     _NavItem(
       label: 'Inventory',
@@ -8145,89 +8744,66 @@ class _EggScaffoldState extends State<EggScaffold> {
     final String selectedRoute = widget.selectedRoute;
     final String title = widget.title;
     final Widget body = widget.body;
-    final DemoUser? user = appState.currentUser;
     final String dateLabel = _formatDashboardDate();
     final bool wide = EggBreakpoints.isExpanded(context);
 
-    final List<_NavItem> navItems = appState.isSales
-        ? <_NavItem>[
-            const _NavItem(
-              label: 'Egg Sales',
-              route: AppPaths.sales,
-              icon: Icons.shopping_cart_outlined,
-            ),
-            const _NavItem(
-              label: 'Reports',
-              route: AppPaths.reports,
-              icon: Icons.assessment_outlined,
-            ),
-            const _NavItem(
-              label: 'Profile',
-              route: AppPaths.profile,
-              icon: Icons.person_outline,
-            ),
-          ]
-        : <_NavItem>[
-      const _NavItem(
-        label: 'Dashboard',
-        route: AppPaths.dashboard,
-        icon: Icons.dashboard_outlined,
-      ),
-      const _NavItem(
-        label: 'Production',
-        route: AppPaths.production,
-        icon: Icons.egg_alt_outlined,
-      ),
-      const _NavItem(
-        label: 'Quality Control',
-        route: AppPaths.grading,
-        icon: Icons.fact_check_outlined,
-      ),
-      if (appState.isAdmin)
-        const _NavItem(
-          label: 'Inventory',
-          route: AppPaths.inventory,
-          icon: Icons.inventory_2_outlined,
-        ),
-      if (appState.isAdmin)
-        const _NavItem(
-          label: 'Reports',
-          route: AppPaths.reports,
-          icon: Icons.assessment_outlined,
-        ),
-      const _NavItem(
-        label: 'Profile',
-        route: AppPaths.profile,
-        icon: Icons.person_outline,
-      ),
-    ];
+    final DemoUser? headerUser = appState.currentUser;
+    final String headerInitial = () {
+      final String n = (headerUser?.name ?? 'A').trim();
+      return n.isEmpty ? 'A' : n.substring(0, 1).toUpperCase();
+    }();
 
     Widget header = Row(
       children: <Widget>[
-        if (!wide) ...<Widget>[
-          Builder(
-            builder: (BuildContext context) {
-              return IconButton(
-                onPressed: () => Scaffold.of(context).openDrawer(),
-                icon: const Icon(
-                  Icons.menu_rounded,
-                  color: _DashboardPalette.foreground,
-                ),
-                style: IconButton.styleFrom(
-                  backgroundColor: _DashboardPalette.tabBackground,
-                ),
-              );
-            },
-          ),
-          const SizedBox(width: 12),
-        ] else ...<Widget>[
-          const Icon(
-            Icons.developer_board,
+        IconButton(
+          tooltip: _slideMenuOpen ? 'Hide menu' : 'Show menu',
+          onPressed: () => _setSlideMenuOpen(!_slideMenuOpen),
+          icon: Icon(
+            _slideMenuOpen ? Icons.menu_open_rounded : Icons.menu_rounded,
             color: _DashboardPalette.primary,
-            size: 22,
           ),
-          const SizedBox(width: 10),
-        ],
+          style: IconButton.styleFrom(
+            backgroundColor: const Color(0xFF2A211B),
+            fixedSize: const Size(44, 44),
+            side: BorderSide(
+              color: _DashboardPalette.primary.withValues(alpha: 0.45),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Tooltip(
+          message: headerUser?.name ?? 'Profile',
+          child: InkWell(
+            onTap: () {
+              if (selectedRoute != AppPaths.profile) {
+                Navigator.of(context).pushReplacementNamed(AppPaths.profile);
+              }
+            },
+            customBorder: const CircleBorder(),
+            child: Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: const Color(0xFF2A211B),
+                border: Border.all(
+                  color: _DashboardPalette.primary.withValues(alpha: 0.55),
+                  width: 1.5,
+                ),
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                headerInitial,
+                style: const TextStyle(
+                  color: _DashboardPalette.primary,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 16,
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 12),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -8235,8 +8811,8 @@ class _EggScaffoldState extends State<EggScaffold> {
               Text(
                 (appState.isSales
                     ? 'EGG MONITORING SYSTEM'
-                    : (selectedRoute == AppPaths.dashboard && wide)
-                    ? 'Farm dashboard'
+                    : selectedRoute == AppPaths.dashboard
+                    ? 'Home'
                     : title.toUpperCase()),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -8267,30 +8843,24 @@ class _EggScaffoldState extends State<EggScaffold> {
 
     Widget content = Column(
       children: <Widget>[
-        if (wide)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 14, 24, 0),
-            child: header,
-          )
-        else
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(24),
-              child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 14,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _DashboardPalette.glassBackground,
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(color: _DashboardPalette.glassBorder),
-                  ),
-                  child: header,
-                ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(wide ? 24 : 16, 12, wide ? 24 : 16, 0),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(24),
+            child: Container(
+              padding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 14,
+              ),
+              decoration: BoxDecoration(
+                color: _DashboardPalette.glassBackground,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(color: _DashboardPalette.glassBorder),
+              ),
+              child: header,
             ),
           ),
+        ),
         Expanded(
           child: Align(
             alignment: Alignment.topCenter,
@@ -8331,10 +8901,41 @@ class _EggScaffoldState extends State<EggScaffold> {
               .clamp(0, bottomItems.length - 1)
         : 0;
 
+    const double slideMenuWidth = 268;
+    // Wide screens dock the menu so the page stays visible beside it.
+    // Narrow screens keep a slide-over menu so the page can go full width.
+    final bool dockSidebar = wide;
+
+    final Widget sidebar = _Sidebar(
+      selectedRoute: selectedRoute,
+      appState: appState,
+      inDrawer: !dockSidebar,
+      onNavigate: dockSidebar ? null : () => _setSlideMenuOpen(false),
+      onClose: () => _setSlideMenuOpen(false),
+    );
+
+    final Widget page = SafeArea(child: content);
+
+    final Widget dockedSidebar = ClipRect(
+      key: const ValueKey<String>('docked-sidebar'),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+        width: _slideMenuOpen ? slideMenuWidth : 0,
+        child: IgnorePointer(
+          ignoring: !_slideMenuOpen,
+          child: OverflowBox(
+            alignment: Alignment.centerLeft,
+            minWidth: slideMenuWidth,
+            maxWidth: slideMenuWidth,
+            child: sidebar,
+          ),
+        ),
+      ),
+    );
+
     return Scaffold(
-      backgroundColor: widget.useLoginBackground
-          ? const Color(0xFF1A120C)
-          : const Color(0xFF100C0A),
+      backgroundColor: const Color(0xFF1A120C),
       bottomNavigationBar: showBottomNav
           ? Theme(
               data: Theme.of(context).copyWith(
@@ -8375,11 +8976,9 @@ class _EggScaffoldState extends State<EggScaffold> {
                             item.route == selectedRoute,
                             appState,
                           ),
-                          label: item.label == 'Quality Control'
-                              ? 'QC'
-                              : item.label == 'Account Management'
-                                  ? 'Accounts'
-                                  : item.label,
+                          label: item.label == 'Account Management'
+                              ? 'Accounts'
+                              : item.label,
                         ),
                       )
                       .toList(),
@@ -8387,188 +8986,51 @@ class _EggScaffoldState extends State<EggScaffold> {
               ),
             )
           : null,
-      drawer: wide
-          ? null
-          : Drawer(
-              backgroundColor: const Color(0xFF211914),
-              child: SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(22),
-                        child: Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(18),
-                            decoration: BoxDecoration(
-                              color: _DashboardPalette.glassBackground,
-                              borderRadius: BorderRadius.circular(22),
-                              border: Border.all(
-                                color: _DashboardPalette.glassBorder,
-                              ),
-                            ),
-                            child: Row(
-                              children: <Widget>[
-                                Container(
-                                  width: 54,
-                                  height: 54,
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
-                                  clipBehavior: Clip.antiAlias,
-                                  child: Image.asset(
-                                    'assets/app-icon.png',
-                                    fit: BoxFit.cover,
-                                  ),
-                                ),
-                                const SizedBox(width: 14),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: <Widget>[
-                                      Text(
-                                        user?.name ?? 'Guest',
-                                        style: const TextStyle(
-                                          color: _DashboardPalette.foreground,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        user?.email ?? 'Not signed in',
-                                        style: const TextStyle(
-                                          color:
-                                              _DashboardPalette.mutedForeground,
-                                          fontSize: 12,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                      ),
-                      const SizedBox(height: 18),
-                      Text(
-                        'NAVIGATION',
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                          color: _DashboardPalette.mutedForeground,
-                          letterSpacing: 1.6,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Expanded(
-                        child: ListView(
-                          children: <Widget>[
-                            ...navItems.map(
-                              (_NavItem item) => Padding(
-                                padding: const EdgeInsets.only(bottom: 8),
-                                child: _DrawerNavTile(
-                                  item: item,
-                                  selected: item.route == selectedRoute,
-                                  onTap: () {
-                                    Navigator.of(context).pop();
-                                    if (item.route != selectedRoute) {
-                                      Navigator.of(
-                                        context,
-                                      ).pushReplacementNamed(item.route);
-                                    }
-                                  },
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      FilledButton.tonalIcon(
-                        onPressed: () {
-                          appState.signOut();
-                          Navigator.of(context).pushNamedAndRemoveUntil(
-                            AppPaths.auth,
-                            (Route<dynamic> route) => false,
-                          );
-                        },
-                        style: FilledButton.styleFrom(
-                          backgroundColor: _DashboardPalette.tabBackground,
-                          foregroundColor: _DashboardPalette.foreground,
-                          minimumSize: const Size.fromHeight(50),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                        ),
-                        icon: const Icon(Icons.logout),
-                        label: const Text('Sign Out'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
       body: Stack(
         children: <Widget>[
-          if (widget.useLoginBackground) ...<Widget>[
-            const Positioned.fill(
-              child: ColoredBox(color: Color(0xFF1A120C)),
-            ),
-            Positioned.fill(
-              child: Image.asset(
-                'assets/egg-factory-bg.jpg',
-                fit: BoxFit.cover,
-              ),
-            ),
-            const Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: <Color>[
-                      Color(0xCC3A2A12),
-                      Color(0xB31A120C),
-                      Color(0xE6140E0A),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ] else ...<Widget>[
-            const Positioned.fill(
-              child: ColoredBox(
-                color: Color(0xFF140F0C),
-              ),
-            ),
-            Positioned.fill(
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: <Color>[
-                      _DashboardPalette.overlayTop,
-                      _DashboardPalette.overlayBottom,
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-          SafeArea(
-            child: wide
+          const Positioned.fill(child: _FactoryBackdrop()),
+          Positioned.fill(
+            child: dockSidebar
                 ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      _Sidebar(
-                        selectedRoute: selectedRoute,
-                        appState: appState,
-                      ),
-                      Expanded(child: content),
+                      dockedSidebar,
+                      Expanded(child: page),
                     ],
                   )
-                : content,
+                : Stack(
+                    children: <Widget>[
+                      page,
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          ignoring: !_slideMenuOpen,
+                          child: AnimatedOpacity(
+                            opacity: _slideMenuOpen ? 1 : 0,
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            child: GestureDetector(
+                              onTap: () => _setSlideMenuOpen(false),
+                              behavior: HitTestBehavior.opaque,
+                              child: const ColoredBox(color: Color(0x66000000)),
+                            ),
+                          ),
+                        ),
+                      ),
+                      AnimatedPositioned(
+                        duration: const Duration(milliseconds: 260),
+                        curve: Curves.easeOutCubic,
+                        left: _slideMenuOpen ? 0 : -slideMenuWidth - 8,
+                        top: 0,
+                        bottom: 0,
+                        width: slideMenuWidth,
+                        child: Material(
+                          elevation: _slideMenuOpen ? 12 : 0,
+                          color: const Color(0xFF130F0D),
+                          child: sidebar,
+                        ),
+                      ),
+                    ],
+                  ),
           ),
         ],
       ),
@@ -8609,24 +9071,31 @@ class _StatusScaffold extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                const CircularProgressIndicator(),
-                const SizedBox(height: 20),
-                Text(title, style: Theme.of(context).textTheme.headlineSmall),
-                const SizedBox(height: 8),
-                Text(message, textAlign: TextAlign.center),
-                const SizedBox(height: 20),
-                FilledButton(onPressed: onPressed, child: Text(actionLabel)),
-              ],
+      backgroundColor: const Color(0xFF1A120C),
+      body: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          const _FactoryBackdrop(),
+          SafeArea(
+            child: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 20),
+                    Text(title, style: Theme.of(context).textTheme.headlineSmall),
+                    const SizedBox(height: 8),
+                    Text(message, textAlign: TextAlign.center),
+                    const SizedBox(height: 20),
+                    FilledButton(onPressed: onPressed, child: Text(actionLabel)),
+                  ],
+                ),
+              ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -8670,11 +9139,11 @@ class _DashboardStatGrid extends StatelessWidget {
             : 2;
         final double width = columns == 1
             ? constraints.maxWidth
-            : (constraints.maxWidth - 12 * (columns - 1)) / columns;
+            : (constraints.maxWidth - 8 * (columns - 1)) / columns;
 
         return Wrap(
-          spacing: 12,
-          runSpacing: 12,
+          spacing: 8,
+          runSpacing: 8,
           children: stats
               .map(
                 (_DashboardStat stat) => SizedBox(
@@ -8698,17 +9167,17 @@ class _DashboardStatCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Material(
       color: const Color(0xFF1C1613),
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: BorderRadius.circular(14),
       child: InkWell(
         onTap: stat.onTap ??
             () => Navigator.of(context).pushReplacementNamed(stat.route),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         child: Ink(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(14),
             border: Border.all(
               color: stat.selected ? stat.accent : const Color(0xFF3A302A),
-              width: stat.selected ? 1.6 : 1,
+              width: stat.selected ? 1.4 : 1,
             ),
           ),
           child: IntrinsicHeight(
@@ -8716,66 +9185,66 @@ class _DashboardStatCard extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 Container(
-                  width: 4,
+                  width: 3,
                   decoration: BoxDecoration(
                     color: stat.accent,
                     borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(16),
-                      bottomLeft: Radius.circular(16),
+                      topLeft: Radius.circular(14),
+                      bottomLeft: Radius.circular(14),
                     ),
                   ),
                 ),
                 Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+                    padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Row(
                           children: <Widget>[
                             Container(
-                              width: 32,
-                              height: 32,
+                              width: 26,
+                              height: 26,
                               decoration: BoxDecoration(
                                 color: stat.accent.withValues(alpha: 0.14),
-                                borderRadius: BorderRadius.circular(9),
+                                borderRadius: BorderRadius.circular(7),
                               ),
                               child: Icon(
                                 stat.icon,
                                 color: stat.accent,
-                                size: 18,
+                                size: 14,
                               ),
                             ),
-                            const SizedBox(width: 10),
+                            const SizedBox(width: 8),
                             Expanded(
                               child: Text(
                                 stat.label,
                                 style: const TextStyle(
                                   color: Color(0xFFD4B48A),
-                                  fontSize: 12,
+                                  fontSize: 11,
                                   fontWeight: FontWeight.w700,
-                                  letterSpacing: 0.2,
+                                  letterSpacing: 0.15,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 12),
+                        const SizedBox(height: 8),
                         Text(
                           stat.value,
                           style: TextStyle(
                             color: stat.accent,
-                            fontSize: 28,
+                            fontSize: 22,
                             fontWeight: FontWeight.w800,
                             height: 1.05,
                           ),
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 1),
                         Text(
                           stat.unit,
                           style: const TextStyle(
                             color: _DashboardPalette.mutedForeground,
-                            fontSize: 12,
+                            fontSize: 10,
                             fontWeight: FontWeight.w500,
                           ),
                         ),
@@ -8887,9 +9356,9 @@ class _DashboardHeading extends StatelessWidget {
         label,
         style: const TextStyle(
           color: _DashboardPalette.mutedForeground,
-          fontSize: 12,
+          fontSize: 11,
           fontWeight: FontWeight.w800,
-          letterSpacing: 1.2,
+          letterSpacing: 1.0,
         ),
       ),
     );
@@ -9009,7 +9478,23 @@ class _EggAnalyticsBoard extends StatelessWidget {
               (IotEggReading reading) => Padding(
                 padding: const EdgeInsets.only(bottom: 6),
                 child: Text(
-                  '${reading.displayGrade} · ${reading.sizeClass.isEmpty ? 'size n/a' : reading.sizeClass} · ${reading.weightGrams.toStringAsFixed(1)} g',
+                  () {
+                    final String q = reading.displayGrade;
+                    final bool rej = q == 'Cracked' || q == 'Dirty';
+                    final String w = rej
+                        ? 'Reject'
+                        : (reading.weightGrams >= 5.0
+                            ? '${reading.weightGrams.toStringAsFixed(1)} g'
+                            : (reading.sizeClass.toLowerCase() == 'pending'
+                                ? 'weight pending'
+                                : 'no weight'));
+                    final String sz = (!rej &&
+                            reading.weightGrams >= 5.0 &&
+                            reading.sizeClass.isNotEmpty)
+                        ? reading.sizeClass
+                        : 'size n/a';
+                    return '$q · $sz · $w';
+                  }(),
                   style: const TextStyle(
                     color: _DashboardPalette.mutedForeground,
                   ),
@@ -9143,7 +9628,8 @@ _PeriodGradeCounts _gradesBetween(
 }) {
   int good = 0;
   int cracked = 0;
-  // 1) Live Egg Records board (camera Clean/Crack) — primary for the week chart.
+  int dirty = 0;
+  // 1) Live Egg Records board (camera Clean/Crack/Dirty).
   for (final DetectionRecord record in appState.detectionRecords) {
     final DateTime? parsed = DateTime.tryParse(record.timestamp);
     if (parsed == null) {
@@ -9158,6 +9644,11 @@ _PeriodGradeCounts _gradesBetween(
     if (cat == 'crackedeggs' ||
         (lab.contains('crack') && !lab.contains('no crack'))) {
       cracked += 1;
+    } else if (cat == 'dirtyeggs' ||
+        lab.contains('dirty') ||
+        lab.contains('soil') ||
+        lab.contains('stain')) {
+      dirty += 1;
     } else {
       good += 1;
     }
@@ -9171,9 +9662,11 @@ _PeriodGradeCounts _gradesBetween(
     final String grade = reading.displayGrade.toLowerCase();
     if (grade.contains('crack')) {
       cracked += 1;
-    } else if (grade.contains('good') ||
-        grade.contains('dirt') ||
-        grade.contains('clean')) {
+    } else if (grade.contains('dirt') ||
+        grade.contains('soil') ||
+        grade.contains('stain')) {
+      dirty += 1;
+    } else if (grade.contains('good') || grade.contains('clean')) {
       good += 1;
     }
   }
@@ -9185,9 +9678,13 @@ _PeriodGradeCounts _gradesBetween(
     if (appState.liveCrackedEggs > cracked) {
       cracked = appState.liveCrackedEggs;
     }
+    if (appState.liveDirtyEggs > dirty) {
+      dirty = appState.liveDirtyEggs;
+    }
   }
   final int produced = _productionBetween(appState, start, end);
-  final int inspected = good + cracked;
+  // Dirty is reject quality — count in produced, never fold into Good.
+  final int inspected = good + cracked + dirty;
   return _PeriodGradeCounts(
     good: good,
     cracked: cracked,
@@ -9228,7 +9725,9 @@ int _eggsOnDay(AppState appState, DateTime day) {
   }
   int live = 0;
   if (date == _dashboardDay(DateTime.now())) {
-    live = appState.liveGoodEggs + appState.liveCrackedEggs;
+    live = appState.liveGoodEggs +
+        appState.liveCrackedEggs +
+        appState.liveDirtyEggs;
   }
   int best = produced;
   if (detected > best) {
@@ -9352,9 +9851,21 @@ String _shortMonthDay(DateTime date) {
 }
 
 class _WeeklyProductionOverview extends StatefulWidget {
-  const _WeeklyProductionOverview({required this.appState});
+  const _WeeklyProductionOverview({
+    required this.appState,
+    this.selectedDay,
+    this.onDaySelected,
+    this.showDayQualityStrip = false,
+    this.showCalendar = true,
+  });
 
   final AppState appState;
+
+  /// When set, selection is controlled by the parent (e.g. Production page).
+  final DateTime? selectedDay;
+  final ValueChanged<DateTime>? onDaySelected;
+  final bool showDayQualityStrip;
+  final bool showCalendar;
 
   @override
   State<_WeeklyProductionOverview> createState() =>
@@ -9362,19 +9873,57 @@ class _WeeklyProductionOverview extends StatefulWidget {
 }
 
 class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
-  late int _selectedIndex;
+  late DateTime _internalFocus;
 
   @override
   void initState() {
     super.initState();
-    _selectedIndex = _dashboardDay(DateTime.now()).weekday - DateTime.monday;
+    _internalFocus = _dashboardDay(widget.selectedDay ?? DateTime.now());
+  }
+
+  @override
+  void didUpdateWidget(covariant _WeeklyProductionOverview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.selectedDay != null) {
+      final DateTime next = _dashboardDay(widget.selectedDay!);
+      if (next != _internalFocus) {
+        _internalFocus = next;
+      }
+    }
+  }
+
+  DateTime get _focusDay => widget.selectedDay != null
+      ? _dashboardDay(widget.selectedDay!)
+      : _internalFocus;
+
+  int get _selectedIndex => _focusDay.weekday - DateTime.monday;
+
+  void _setFocus(DateTime day) {
+    final DateTime next = _dashboardDay(day);
+    if (widget.onDaySelected != null) {
+      widget.onDaySelected!(next);
+      return;
+    }
+    setState(() => _internalFocus = next);
+  }
+
+  Future<void> _pickOverviewDay() async {
+    final DateTime? picked = await _showFloatingEggCalendar(
+      context: context,
+      appState: widget.appState,
+      selected: _focusDay,
+    );
+    if (picked == null || !mounted) {
+      return;
+    }
+    _setFocus(picked);
   }
 
   @override
   Widget build(BuildContext context) {
     final AppState appState = widget.appState;
     final DateTime today = _dashboardDay(DateTime.now());
-    final DateTime start = _weekStart(today);
+    final DateTime start = _weekStart(_focusDay);
     final List<_SeriesPoint> points = List<_SeriesPoint>.generate(7, (int index) {
       final DateTime day = start.add(Duration(days: index));
       return _SeriesPoint(_weekDayLabels[index], _eggsOnDay(appState, day).toDouble());
@@ -9384,8 +9933,13 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
       (int sum, _SeriesPoint point) => sum + point.value.round(),
     );
     final DateTime end = start.add(const Duration(days: 6));
-    final DateTime selected = start.add(Duration(days: _selectedIndex));
+    final DateTime selected = _focusDay;
     final _DayHarvest harvest = _harvestOnDay(appState, selected);
+    final bool viewingToday = selected == today;
+    final int selectedTotal = appState.productionTotalForDate(selected);
+    final int calloutTotal = harvest.harvested > selectedTotal
+        ? harvest.harvested
+        : selectedTotal;
 
     return _GlassSection(
       title: 'Production Overview',
@@ -9393,9 +9947,36 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Text(
-            'This week · ${_shortMonthDay(start)} – ${_shortMonthDay(end)} · $weekTotal eggs',
-            style: const TextStyle(color: _DashboardPalette.mutedForeground),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  viewingToday
+                      ? 'This week · ${_shortMonthDay(start)} – ${_shortMonthDay(end)} · $weekTotal eggs'
+                      : 'Week of ${_shortMonthDay(start)} · viewing ${_shortMonthDay(selected)} · $selectedTotal eggs',
+                  style: const TextStyle(
+                    color: _DashboardPalette.mutedForeground,
+                  ),
+                ),
+              ),
+              if (widget.showCalendar) ...<Widget>[
+                TextButton.icon(
+                  onPressed: _pickOverviewDay,
+                  icon: const Icon(Icons.calendar_month_outlined, size: 18),
+                  label: Text(
+                    viewingToday ? 'Calendar' : _shortMonthDay(selected),
+                  ),
+                  style: TextButton.styleFrom(
+                    foregroundColor: _DashboardPalette.primary,
+                  ),
+                ),
+                if (!viewingToday)
+                  TextButton(
+                    onPressed: () => _setFocus(DateTime.now()),
+                    child: const Text('Today'),
+                  ),
+              ],
+            ],
           ),
           const SizedBox(height: 8),
           _SimpleLineChart(
@@ -9404,13 +9985,112 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
             showAxis: true,
             showPointValues: false,
             callout: _DayHarvestCallout(
-              day: _fullWeekDayLabels[selected.weekday - DateTime.monday],
-              total: harvest.harvested,
+              day: '${_fullWeekDayLabels[selected.weekday - DateTime.monday]} · ${_shortMonthDay(selected)}',
+              total: calloutTotal,
               good: harvest.good,
               dirty: harvest.rejected,
               cracked: harvest.crack,
             ),
-            onSelect: (int index) => setState(() => _selectedIndex = index),
+            onSelect: widget.showCalendar
+                ? (int index) => _setFocus(start.add(Duration(days: index)))
+                : null,
+          ),
+          if (widget.showDayQualityStrip) ...<Widget>[
+            const SizedBox(height: 14),
+            _ProductionDayQualityStrip(
+              dayLabel: viewingToday
+                  ? 'Today'
+                  : _shortMonthDay(selected),
+              total: calloutTotal,
+              good: harvest.good,
+              dirty: harvest.rejected,
+              cracked: harvest.crack,
+              previousTotal: _eggsOnDay(
+                appState,
+                selected.subtract(const Duration(days: 1)),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ProductionDayQualityStrip extends StatelessWidget {
+  const _ProductionDayQualityStrip({
+    required this.dayLabel,
+    required this.total,
+    required this.good,
+    required this.dirty,
+    required this.cracked,
+    required this.previousTotal,
+  });
+
+  final String dayLabel;
+  final int total;
+  final int good;
+  final int dirty;
+  final int cracked;
+  final int previousTotal;
+
+  @override
+  Widget build(BuildContext context) {
+    final int delta = total - previousTotal;
+    final String vsText;
+    if (previousTotal <= 0) {
+      vsText = total == 0 ? 'vs yesterday —' : 'vs yesterday +$total';
+    } else {
+      final int pct = ((delta / previousTotal) * 100).round();
+      final String sign = pct > 0 ? '+' : '';
+      vsText = 'vs yesterday $sign$pct%';
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: _DashboardPalette.tabBackground,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _DashboardPalette.glassBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '$dayLabel · $total eggs',
+                  style: const TextStyle(
+                    color: _DashboardPalette.foreground,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              Text(
+                vsText,
+                style: TextStyle(
+                  color: delta < 0
+                      ? _DashboardPalette.danger
+                      : delta > 0
+                          ? _DashboardPalette.success
+                          : _DashboardPalette.mutedForeground,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 12,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              _AnalyticsPill(label: 'Good', value: '$good'),
+              _AnalyticsPill(label: 'Dirty', value: '$dirty'),
+              _AnalyticsPill(label: 'Cracked', value: '$cracked'),
+            ],
           ),
         ],
       ),
@@ -9418,26 +10098,50 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
   }
 }
 
-class _InventoryStatusCard extends StatefulWidget {
-  const _InventoryStatusCard({required this.appState});
-
-  final AppState appState;
-
-  @override
-  State<_InventoryStatusCard> createState() => _InventoryStatusCardState();
+Future<DateTime?> _showFloatingEggCalendar({
+  required BuildContext context,
+  required AppState appState,
+  required DateTime selected,
+}) {
+  return showDialog<DateTime>(
+    context: context,
+    barrierColor: Colors.black.withValues(alpha: 0.55),
+    builder: (BuildContext dialogContext) {
+      return Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        child: _FloatingEggCalendarCard(
+          appState: appState,
+          initialSelected: selected,
+        ),
+      );
+    },
+  );
 }
 
-class _InventoryStatusCardState extends State<_InventoryStatusCard> {
+class _FloatingEggCalendarCard extends StatefulWidget {
+  const _FloatingEggCalendarCard({
+    required this.appState,
+    required this.initialSelected,
+  });
+
+  final AppState appState;
+  final DateTime initialSelected;
+
+  @override
+  State<_FloatingEggCalendarCard> createState() =>
+      _FloatingEggCalendarCardState();
+}
+
+class _FloatingEggCalendarCardState extends State<_FloatingEggCalendarCard> {
   late DateTime _visibleMonth;
   late DateTime _selected;
-  bool _showCalendar = false;
 
   @override
   void initState() {
     super.initState();
-    final DateTime today = _dashboardDay(DateTime.now());
-    _selected = today;
-    _visibleMonth = DateTime(today.year, today.month);
+    _selected = _dashboardDay(widget.initialSelected);
+    _visibleMonth = DateTime(_selected.year, _selected.month);
   }
 
   void _shiftMonth(int delta) {
@@ -9449,25 +10153,11 @@ class _InventoryStatusCardState extends State<_InventoryStatusCard> {
   @override
   Widget build(BuildContext context) {
     final DateTime today = _dashboardDay(DateTime.now());
-    final DateTime selected = _dashboardDay(_selected);
-    final int selectedCount = _eggsOnDay(widget.appState, selected);
-    final _PeriodGradeCounts grades = _gradesBetween(
-      widget.appState,
-      selected,
-      selected,
-      useLiveFallback: selected == today,
-    );
-    final int daysInMonth = DateTime(
-      _visibleMonth.year,
-      _visibleMonth.month + 1,
-      0,
-    ).day;
-    final int leading = DateTime(
-          _visibleMonth.year,
-          _visibleMonth.month,
-          1,
-        ).weekday -
-        DateTime.monday;
+    final int daysInMonth =
+        DateTime(_visibleMonth.year, _visibleMonth.month + 1, 0).day;
+    final int leading =
+        DateTime(_visibleMonth.year, _visibleMonth.month, 1).weekday -
+            DateTime.monday;
     final List<DateTime?> cells = <DateTime?>[
       ...List<DateTime?>.filled(leading, null),
       for (int day = 1; day <= daysInMonth; day++)
@@ -9476,122 +10166,139 @@ class _InventoryStatusCardState extends State<_InventoryStatusCard> {
     while (cells.length % 7 != 0) {
       cells.add(null);
     }
+    final String monthTitle =
+        '${_shortMonthDay(DateTime(_visibleMonth.year, _visibleMonth.month, 1)).split(' ').first} ${_visibleMonth.year}';
 
-    return _GlassSection(
-      title: 'Inventory Status',
-      titleIcon: Icons.inventory_2_outlined,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text(
-            '${_weekDayLabels[selected.weekday - DateTime.monday]}, ${_shortMonthDay(selected)}',
-            style: const TextStyle(
-              color: _DashboardPalette.foreground,
-              fontWeight: FontWeight.w800,
-            ),
+    return Material(
+      color: const Color(0xFF1A1511),
+      elevation: 18,
+      shadowColor: Colors.black.withValues(alpha: 0.65),
+      borderRadius: BorderRadius.circular(22),
+      child: Container(
+        width: 340,
+        padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(color: const Color(0xFF4A4038)),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: <Color>[Color(0xFF221C17), Color(0xFF15110E)],
           ),
-          Align(
-            alignment: Alignment.centerRight,
-            child: IconButton(
-              onPressed: () => setState(() => _showCalendar = !_showCalendar),
-              tooltip: _showCalendar ? 'Hide calendar' : 'Show calendar',
-              visualDensity: VisualDensity.compact,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 28),
-              icon: Icon(
-                _showCalendar
-                    ? Icons.keyboard_arrow_up_rounded
-                    : Icons.keyboard_arrow_down_rounded,
-                color: _DashboardPalette.primary,
-              ),
-            ),
-          ),
-          _InventoryStatusRow(
-            label: 'Eggs produced',
-            value: '$selectedCount',
-            color: _DashboardPalette.success,
-          ),
-          if (grades.inspected > 0) ...<Widget>[
-            const SizedBox(height: 8),
-            _InventoryStatusRow(
-              label: 'Good',
-              value: '${grades.good}',
-              color: _DashboardPalette.success,
-            ),
-            const SizedBox(height: 8),
-            _InventoryStatusRow(
-              label: 'Cracked',
-              value: '${grades.cracked}',
-              color: _DashboardPalette.warning,
-            ),
-          ],
-          if (_showCalendar) ...<Widget>[
-            const SizedBox(height: 12),
-          Row(
-            children: <Widget>[
-              IconButton(
-                onPressed: () => _shiftMonth(-1),
-                icon: const Icon(Icons.chevron_left_rounded),
-                color: _DashboardPalette.foreground,
-                tooltip: 'Previous month',
-              ),
-              Expanded(
-                child: Text(
-                  '${_shortMonthDay(DateTime(_visibleMonth.year, _visibleMonth.month, 1)).split(' ').first} ${_visibleMonth.year}',
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    color: _DashboardPalette.foreground,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-              IconButton(
-                onPressed: () => _shiftMonth(1),
-                icon: const Icon(Icons.chevron_right_rounded),
-                color: _DashboardPalette.foreground,
-                tooltip: 'Next month',
-              ),
-            ],
-          ),
-          Row(
-            children: _weekDayLabels
-                .map(
-                  (String label) => Expanded(
-                    child: Text(
-                      label,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: _DashboardPalette.mutedForeground,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                )
-                .toList(),
-          ),
-          const SizedBox(height: 6),
-          for (int row = 0; row < cells.length ~/ 7; row++)
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
             Row(
               children: <Widget>[
-                for (int column = 0; column < 7; column++)
-                  Expanded(
-                    child: _DayCell(
-                      day: cells[row * 7 + column],
-                      selected: cells[row * 7 + column] == selected,
-                      today: cells[row * 7 + column] == today,
-                      eggs: cells[row * 7 + column] == null
-                          ? 0
-                          : _eggsOnDay(widget.appState, cells[row * 7 + column]!),
-                      onTap: cells[row * 7 + column] == null
-                          ? null
-                          : () => setState(() => _selected = cells[row * 7 + column]!),
+                const Icon(
+                  Icons.calendar_month_outlined,
+                  color: _DashboardPalette.primary,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Pick a day',
+                    style: TextStyle(
+                      color: _DashboardPalette.foreground,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 16,
                     ),
                   ),
+                ),
+                IconButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  tooltip: 'Close',
+                  icon: const Icon(
+                    Icons.close_rounded,
+                    color: _DashboardPalette.mutedForeground,
+                  ),
+                ),
               ],
             ),
+            const SizedBox(height: 4),
+            Row(
+              children: <Widget>[
+                IconButton(
+                  onPressed: () => _shiftMonth(-1),
+                  icon: const Icon(Icons.chevron_left_rounded),
+                  color: _DashboardPalette.foreground,
+                ),
+                Expanded(
+                  child: Text(
+                    monthTitle,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: _DashboardPalette.foreground,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: () => _shiftMonth(1),
+                  icon: const Icon(Icons.chevron_right_rounded),
+                  color: _DashboardPalette.foreground,
+                ),
+              ],
+            ),
+            Row(
+              children: _weekDayLabels
+                  .map(
+                    (String label) => Expanded(
+                      child: Text(
+                        label,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: _DashboardPalette.mutedForeground,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+            const SizedBox(height: 6),
+            for (int row = 0; row < cells.length ~/ 7; row++)
+              Row(
+                children: <Widget>[
+                  for (int column = 0; column < 7; column++)
+                    Expanded(
+                      child: _DayCell(
+                        day: cells[row * 7 + column],
+                        selected: cells[row * 7 + column] == _selected,
+                        today: cells[row * 7 + column] == today,
+                        eggs: cells[row * 7 + column] == null
+                            ? 0
+                            : _eggsOnDay(
+                                widget.appState,
+                                cells[row * 7 + column]!,
+                              ),
+                        onTap: cells[row * 7 + column] == null
+                            ? null
+                            : () {
+                                final DateTime day = cells[row * 7 + column]!;
+                                if (day.isAfter(today)) {
+                                  return;
+                                }
+                                Navigator.of(context).pop(_dashboardDay(day));
+                              },
+                      ),
+                    ),
+                ],
+              ),
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () =>
+                    Navigator.of(context).pop(_dashboardDay(DateTime.now())),
+                child: const Text('Today'),
+              ),
+            ),
           ],
-        ],
+        ),
       ),
     );
   }
@@ -9684,7 +10391,7 @@ String _friendlyInspectionStatus(String raw, bool ok) {
     return raw;
   }
   if (lower.contains('404')) {
-    return 'Farm PC is on port 8000. Waiting for ESP32-CAM heartbeat.';
+    return 'Waiting for ESP32-CAM via Cloudflare tunnel.';
   }
   if (lower.contains('connection') ||
       lower.contains('timeout') ||
@@ -9694,11 +10401,12 @@ String _friendlyInspectionStatus(String raw, bool ok) {
   return raw;
 }
 
-/// Small live farm-camera picture at the bottom of the admin and worker dashboards.
+/// Live farm camera embedded inside Live Inspection (full width for demo/UI).
 class _LiveCameraStream extends StatelessWidget {
   const _LiveCameraStream({
     required this.appState,
     this.pollSnapshots = false,
+    this.expandWidth = false,
   });
 
   final AppState appState;
@@ -9706,36 +10414,38 @@ class _LiveCameraStream extends StatelessWidget {
   /// Prefer true on hosted web — Cloudflare/QUIC cancels long /stream MJPEG.
   final bool pollSnapshots;
 
+  /// When true, fill the Live Inspection card width (adviser/demo layout).
+  final bool expandWidth;
+
   @override
   Widget build(BuildContext context) {
     final bool live = appState.liveInspectionConnected;
-    // Prefer relative paths on workers.dev so the camera never hits LAN http
-    // (mixed-content block). liveInspectionBackendUrl is already same-origin
-    // when hosted; keep absolute for native / LAN builds.
     final String base = appState.liveInspectionBackendUrl;
-    // Hosted tunnel cannot keep multipart /stream open — poll still JPEGs.
-    // Prefer the farm tunnel for snapshots: workers.dev returns 429 when the
-    // dashboard polls /live.jpg too often through the Worker proxy.
-    // LAN: continuous /stream MJPEG (low lag). Hosted: poll /live.jpg (tunnel-safe).
-    // Hosted: always poll the farm tunnel for /live.jpg (Worker proxy times out
-    // under live detect load and left the tile on "Waiting for internet camera").
-    final bool usePoll = ApiConfig.isHostedHttpsWeb || pollSnapshots;
-    final String camBase =
-        usePoll ? ApiConfig.farmTunnelUrl : base;
-    final String streamUrl = usePoll ? '$camBase/live.jpg' : '$camBase/stream';
+    // Live video uses named tunnel direct — Worker 429 was blacking the feed.
+    final String camBase = ApiConfig.isHostedHttpsWeb
+        ? ApiConfig.liveCamBaseUrl
+        : (base.isNotEmpty ? base : ApiConfig.liveCamBaseUrl);
+    final String streamUrl = '$camBase/live.mjpeg';
+    // Prefer continuous MJPEG (faster hand motion). JPG poll only when asked —
+    // LiveCam falls back to /live.jpg automatically if MJPEG stalls.
+    final bool usePoll = pollSnapshots;
 
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
-        final double camWidth = constraints.maxWidth.isFinite
-            ? constraints.maxWidth.clamp(0, 420).toDouble()
-            : 280;
-        final double camHeight = camWidth < EggBreakpoints.compact ? 180 : 140;
+        final double maxW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 640;
+        final double camWidth = expandWidth
+            ? maxW.clamp(280.0, 1200.0).toDouble()
+            : maxW.clamp(240.0, 640.0).toDouble();
+        // Keep a real 4:3 frame — fixed short heights looked "collapsed".
+        final double camHeight = (camWidth * 0.75).clamp(220.0, 480.0);
         return SizedBox(
-          width: camWidth,
+          width: expandWidth ? double.infinity : camWidth,
           child: Container(
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: const Color(0xFF171210),
+              color: const Color(0xFF211A16),
               borderRadius: BorderRadius.circular(14),
               border: Border.all(color: const Color(0xFF3A302A)),
             ),
@@ -9761,7 +10471,13 @@ class _LiveCameraStream extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      live ? 'LIVE' : 'OPEN',
+                      live
+                          ? 'LIVE'
+                          : (appState.liveInspectionStatus
+                                  .toLowerCase()
+                                  .contains('devkit')
+                              ? 'CAM OFF'
+                              : 'OPEN'),
                       style: TextStyle(
                         color: live
                             ? _DashboardPalette.success
@@ -9774,15 +10490,20 @@ class _LiveCameraStream extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 8),
+                // Clip + fixed size keeps HtmlElementView INSIDE the Flutter card
+                // (web platform views otherwise paint outside / collapse to 0).
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
+                  clipBehavior: Clip.hardEdge,
                   child: SizedBox(
                     height: camHeight,
                     width: double.infinity,
                     child: ColoredBox(
                       color: const Color(0xFF211A16),
                       child: LiveCamMjpeg(
-                        key: ValueKey<String>('$streamUrl|$usePoll'),
+                        key: ValueKey<String>(
+                          '$streamUrl|${usePoll ? 'jpg' : 'mjpeg'}',
+                        ),
                         streamUrl: streamUrl,
                         pollSnapshots: usePoll,
                       ),
@@ -9799,8 +10520,8 @@ class _LiveCameraStream extends StatelessWidget {
 }
 
 /// Main live-inspection panel on the dashboard.
-/// Shows: system status bar, last quality result, last size classification,
-/// and the three egg-count totals — all updating every 2 s from the backend.
+/// Shows: system status bar, last result (Clean → pending weight → full
+/// quality+grams+size), and the three egg-count totals.
 class _LiveInspectionLedger extends StatelessWidget {
   const _LiveInspectionLedger({required this.appState});
 
@@ -9817,10 +10538,11 @@ class _LiveInspectionLedger extends StatelessWidget {
         final String lab = appState.liveLastLabel.trim();
         final String low = lab.toLowerCase();
         final bool hasResult = appState.liveAwaitingWeight ||
+            appState.liveScanning ||
+            low.startsWith('scanning') ||
             (lab.isNotEmpty &&
                 lab != 'N/A' &&
                 low != 'empty model' &&
-                low != 'scanning' &&
                 low != 'egg' &&
                 low != 'detecting') ||
             appState.detectionRecords.isNotEmpty;
@@ -9905,6 +10627,13 @@ class _LiveInspectionLedger extends StatelessWidget {
               const SizedBox(height: 12),
               _InspectionSystemStatus(appState: appState),
               const SizedBox(height: 12),
+              // Capstone demo: live stream must sit INSIDE this UI panel.
+              _LiveCameraStream(
+                appState: appState,
+                pollSnapshots: false,
+                expandWidth: true,
+              ),
+              const SizedBox(height: 12),
               _EggCountRow(appState: appState),
               const SizedBox(height: 12),
               _EggResultCard(appState: appState, hasResult: hasResult),
@@ -9928,15 +10657,19 @@ class _InspectionSystemStatus extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bool live = appState.liveInspectionConnected;
-    final bool waiting = !live && appState.backendReachable;
+    final bool farmUp = appState.backendReachable;
+    final bool awaitingScale = appState.liveAwaitingWeight;
     final Color dot = live
         ? _DashboardPalette.success
         : _DashboardPalette.warning;
+    // "IoT offline" was misleading — farm/metrics can be up while CAM frames lag.
     final String title = live
         ? 'Inspection System Running'
-        : waiting
-        ? 'System open — IoT offline'
-        : 'System open — farm PC and IoT offline';
+        : awaitingScale && farmUp
+            ? 'System open — waiting for scale weight'
+            : farmUp
+                ? 'System open — waiting for camera frames'
+                : 'System open — farm PC offline';
     final String badge = live
         ? 'LIVE'
         : 'OPEN';
@@ -9950,7 +10683,7 @@ class _InspectionSystemStatus extends StatelessWidget {
       ),
       child: Row(
         children: <Widget>[
-          _PulsingDot(color: dot, active: live || waiting),
+                  _PulsingDot(color: dot, active: live || farmUp),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -10003,11 +10736,10 @@ class _InspectionSystemStatus extends StatelessWidget {
   }
 }
 
-// ── Combined quality + size result card ────────────────────────────────────
+// ── Camera → quality → weighing → full result card ─────────────────────────
 
-/// Shows the most recent egg's quality (Good / Cracked) side-by-side
-/// with its weight class (Small → Jumbo).  When no egg has been seen yet the
-/// card shows a neutral waiting state.
+/// Clean path: quality first (weight pending), then grams+size after /weight.
+/// Reject path: quality only (no scale).
 class _EggResultCard extends StatelessWidget {
   const _EggResultCard({required this.appState, required this.hasResult});
 
@@ -10016,6 +10748,9 @@ class _EggResultCard extends StatelessWidget {
 
   Color _qualityColor(String label) {
     final String s = label.toLowerCase();
+    if (s.startsWith('scanning') || s.contains('detect')) {
+      return const Color(0xFF64B5F6);
+    }
     if (s.contains('crack') || s.contains('broken')) {
       return _DashboardPalette.warning;
     }
@@ -10033,6 +10768,15 @@ class _EggResultCard extends StatelessWidget {
 
   String _qualityShort(String label) {
     final String s = label.toLowerCase();
+    if (s.startsWith('scanning') || s.contains('detect')) {
+      if (appState.liveScanning && appState.liveScanTotal > 0) {
+        final double done = (appState.liveScanTotal - appState.liveScanLeft)
+            .clamp(0.0, appState.liveScanTotal)
+            .toDouble();
+        return 'Scanning ${done.toStringAsFixed(1)}/${appState.liveScanTotal.toStringAsFixed(0)}s';
+      }
+      return 'Scanning…';
+    }
     if (s.contains('crack') || s.contains('broken')) return 'Cracked';
     if (s.contains('dirty') || s.contains('soil') || s.contains('stain')) {
       return 'Dirty';
@@ -10041,23 +10785,14 @@ class _EggResultCard extends StatelessWidget {
         s.contains('clean') ||
         s.contains('good') ||
         s.contains('ok')) {
-      return 'Good';
+      return 'Clean';
     }
     return label;
   }
 
-  // Each size class gets a distinct accent colour for its badge.
-  static const Map<EggSizeClass, Color> _sizeColors = <EggSizeClass, Color>{
-    EggSizeClass.small: Color(0xFF64B5F6),
-    EggSizeClass.medium: Color(0xFF4DB6AC),
-    EggSizeClass.large: Color(0xFF81C784),
-    EggSizeClass.jumbo: Color(0xFFBA68C8),
-  };
-
   @override
   Widget build(BuildContext context) {
     if (!hasResult) {
-      // ── Waiting / idle state ─────────────────────────────────────────────
       return Container(
         width: double.infinity,
         padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
@@ -10088,7 +10823,7 @@ class _EggResultCard extends StatelessWidget {
                   ),
                   SizedBox(height: 2),
                   Text(
-                    'Start the live inspection server, then point the camera at an egg.',
+                    'Camera → Clean → weigh → full result in UI.',
                     style: TextStyle(
                       color: _DashboardPalette.mutedForeground,
                       fontSize: 12,
@@ -10112,18 +10847,62 @@ class _EggResultCard extends StatelessWidget {
     }
     final Color qColor = _qualityColor(displayLabel);
     final String qShort = _qualityShort(displayLabel);
-    final EggSizeClass sz = appState.liveLastSizeClass.canonical;
-    final Color szColor = _sizeColors[sz] ?? _DashboardPalette.primary;
-    final double weight = appState.liveLastWeightGrams;
+    final bool scanningNow = appState.liveScanning ||
+        qShort.toLowerCase().startsWith('scanning');
     final double conf = appState.liveLastConfidence;
-    final String meas = appState.liveLastMeasurementStatus;
-    final bool pendingWeight = appState.liveAwaitingWeight ||
-        ((qShort == 'Good' || qShort == 'Cracked' || qShort == 'Dirty') &&
-            weight < 5.0) ||
-        (appState.detectionRecords.isNotEmpty &&
-            appState.detectionRecords.first.isPendingWeight);
-    final bool measWarn =
-        weight >= 5.0 && (meas == 'simulated' || meas == 'uncalibrated');
+    final double grams = appState.liveLastWeightGrams;
+    // Grams win over a sticky awaiting flag so FULL RESULT always shows.
+    final bool hasWeight = !scanningNow && grams >= 5.0;
+    final bool awaiting =
+        !scanningNow && !hasWeight && appState.liveAwaitingWeight;
+    final bool isReject = !scanningNow &&
+        !hasWeight &&
+        (qShort == 'Cracked' ||
+            qShort == 'Dirty' ||
+            ((appState.liveLastIsReject ||
+                    appState.liveLastMeasurementStatus == 'reject') &&
+                qShort != 'Clean' &&
+                !qShort.toLowerCase().startsWith('scanning') &&
+                displayLabel != 'N/A' &&
+                displayLabel.isNotEmpty));
+    // Clean only waits for pad grams — never Crack/Dirty.
+    final bool waitingClean =
+        !scanningNow && !hasWeight && !isReject && awaiting;
+    final String sizeLabel = appState.liveLastSizeClass.label;
+    final String title = scanningNow
+        ? 'Camera quality scan'
+        : waitingClean
+            ? 'Clean recorded — weighing'
+            : hasWeight
+                ? 'Full egg result'
+                : isReject
+                    ? 'Reject result'
+                    : 'Last quality result';
+    final String weightMain = scanningNow
+        ? '—'
+        : waitingClean
+            ? 'Pending'
+            : hasWeight
+                ? '${grams.toStringAsFixed(1)} g'
+                : isReject
+                    ? 'Reject'
+                    : 'No weight';
+    final String weightSub = scanningNow
+        ? 'Scan in progress'
+        : waitingClean
+            ? 'Waiting for load cell'
+            : hasWeight
+                ? sizeLabel
+                : isReject
+                    ? 'Dirty/Crack — no weighing'
+                    : 'Incomplete — scale never reported';
+    final Color wColor = waitingClean
+        ? const Color(0xFFC4A574)
+        : hasWeight
+            ? _DashboardPalette.success
+            : isReject
+                ? _DashboardPalette.danger
+                : _DashboardPalette.mutedForeground;
 
     return Container(
       width: double.infinity,
@@ -10135,47 +10914,6 @@ class _EggResultCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          if (pendingWeight)
-            Container(
-              width: double.infinity,
-              margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: const Color(0x332E7D32),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0x664CAF50)),
-              ),
-              child: const Text(
-                'RECORDED — pending weight (egg on pad / scale next)',
-                style: TextStyle(
-                  color: Color(0xFF81C784),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            )
-          else if (measWarn)
-            Container(
-              width: double.infinity,
-              margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: const Color(0x33E8A838),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0x66E8A838)),
-              ),
-              child: Text(
-                meas == 'simulated'
-                    ? 'SIMULATED weight — integration test only (not production)'
-                    : 'UNCALIBRATED weight — load-cell accuracy pending (Priority 6)',
-                style: const TextStyle(
-                  color: Color(0xFFE8A838),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          // ── Card header ──────────────────────────────────────────────────
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 16, 18, 0),
             child: Row(
@@ -10188,9 +10926,7 @@ class _EggResultCard extends StatelessWidget {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    pendingWeight
-                        ? 'Last Inspection — pending weight'
-                        : 'Last Inspection Result',
+                    title,
                     style: const TextStyle(
                       color: _DashboardPalette.foreground,
                       fontWeight: FontWeight.w700,
@@ -10198,7 +10934,6 @@ class _EggResultCard extends StatelessWidget {
                     ),
                   ),
                 ),
-                // Confidence pill
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 9,
@@ -10212,7 +10947,7 @@ class _EggResultCard extends StatelessWidget {
                   child: Text(
                     conf >= 1.0
                         ? '${conf.toStringAsFixed(1)}% conf.'
-                        : 'RECORDED',
+                        : (hasWeight ? 'COMPLETE' : 'RECORDED'),
                     style: TextStyle(
                       color: qColor,
                       fontSize: 11,
@@ -10223,17 +10958,14 @@ class _EggResultCard extends StatelessWidget {
               ],
             ),
           ),
-
           const SizedBox(height: 14),
           const Divider(height: 1, color: _DashboardPalette.glassBorder),
           const SizedBox(height: 14),
-
-          // ── Quality | Size  side-by-side ─────────────────────────────────
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18),
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
             child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                // Quality half
                 Expanded(
                   child: _ResultHalf(
                     topLabel: 'QUALITY',
@@ -10241,58 +10973,41 @@ class _EggResultCard extends StatelessWidget {
                     subText: displayLabel,
                     accentColor: qColor,
                     badgeText: qShort.toUpperCase(),
-                    icon: qShort == 'Good'
+                    icon: qShort == 'Clean'
                         ? Icons.check_circle_rounded
                         : qShort == 'Cracked'
-                        ? Icons.warning_rounded
-                        : Icons.do_not_disturb_on_rounded,
+                            ? Icons.warning_rounded
+                            : qShort.toLowerCase().startsWith('scanning')
+                                ? Icons.radar_rounded
+                                : Icons.do_not_disturb_on_rounded,
                   ),
                 ),
-
-                // Vertical divider
-                Container(
-                  width: 1,
-                  height: 72,
-                  margin: const EdgeInsets.symmetric(horizontal: 16),
-                  color: _DashboardPalette.glassBorder,
-                ),
-
-                // Size half
+                const SizedBox(width: 12),
                 Expanded(
-                  child: pendingWeight
-                      ? const _ResultHalf(
-                          topLabel: 'SIZE CLASS',
-                          mainText: 'Pending',
-                          subText: 'No weight yet — waiting on scale',
-                          accentColor: Color(0xFFC4A574),
-                          badgeText: 'WAIT',
-                          icon: Icons.hourglass_top_rounded,
-                        )
-                      : _ResultHalf(
-                          topLabel: 'SIZE CLASS',
-                          mainText: sz.label,
-                          subText:
-                              '${weight > 0 ? weight.toStringAsFixed(1) : '—'} g'
-                              '  ·  ${sz.rangeLabel}',
-                          accentColor: szColor,
-                          badgeText: sz.code,
-                          icon: Icons.straighten_rounded,
-                        ),
+                  child: _ResultHalf(
+                    topLabel: 'WEIGHT',
+                    mainText: weightMain,
+                    subText: weightSub,
+                    accentColor: wColor,
+                    badgeText: waitingClean
+                        ? 'PENDING'
+                        : hasWeight
+                            ? sizeLabel.toUpperCase()
+                            : isReject
+                                ? 'REJECT'
+                                : '—',
+                    icon: waitingClean
+                        ? Icons.hourglass_top_rounded
+                        : hasWeight
+                            ? Icons.scale_rounded
+                            : isReject
+                                ? Icons.block_rounded
+                                : Icons.remove_circle_outline_rounded,
+                  ),
                 ),
               ],
             ),
           ),
-
-          const SizedBox(height: 16),
-
-          // ── Size class scale bar ─────────────────────────────────────────
-          if (!pendingWeight)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
-              child: _SizeScaleBar(current: sz),
-            )
-          else
-            const SizedBox(height: 2),
         ],
       ),
     );
@@ -10385,88 +11100,6 @@ class _ResultHalf extends StatelessWidget {
   }
 }
 
-/// Horizontal scale bar showing Small / Medium / Large / Jumbo with the
-/// current class highlighted.
-class _SizeScaleBar extends StatelessWidget {
-  const _SizeScaleBar({required this.current});
-
-  final EggSizeClass current;
-
-  static const List<EggSizeClass> _order = <EggSizeClass>[
-    EggSizeClass.small,
-    EggSizeClass.medium,
-    EggSizeClass.large,
-    EggSizeClass.jumbo,
-  ];
-
-  static const Map<EggSizeClass, Color> _colors = <EggSizeClass, Color>{
-    EggSizeClass.small: Color(0xFF64B5F6),
-    EggSizeClass.medium: Color(0xFF4DB6AC),
-    EggSizeClass.large: Color(0xFF81C784),
-    EggSizeClass.jumbo: Color(0xFFBA68C8),
-  };
-
-  @override
-  Widget build(BuildContext context) {
-    final EggSizeClass activeClass = current.canonical;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        const Text(
-          'SIZE SCALE',
-          style: TextStyle(
-            color: _DashboardPalette.mutedForeground,
-            fontSize: 10,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 1.1,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: _order.map((EggSizeClass sc) {
-            final bool active = sc == activeClass;
-            final Color c = _colors[sc] ?? _DashboardPalette.primary;
-            return Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 2),
-                child: Column(
-                  children: <Widget>[
-                    // Coloured segment bar
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 300),
-                      curve: Curves.easeOut,
-                      height: active ? 8 : 4,
-                      decoration: BoxDecoration(
-                        color: active ? c : c.withValues(alpha: 0.25),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    // Label below each segment
-                    Text(
-                      sc.code,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: active
-                            ? c
-                            : _DashboardPalette.mutedForeground.withValues(
-                                alpha: 0.55,
-                              ),
-                        fontSize: active ? 10 : 9,
-                        fontWeight: active ? FontWeight.w800 : FontWeight.w500,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }).toList(),
-        ),
-      ],
-    );
-  }
-}
-
 // ── Egg count totals row ───────────────────────────────────────────────────
 
 class _EggCountRow extends StatelessWidget {
@@ -10476,15 +11109,27 @@ class _EggCountRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Prefer live metrics, but never show 0 when the board list has eggs
-    // (farm /metrics can reset on backend restart while cached rows remain).
+    // Prefer live metrics, but never show 0 when TODAY's board has eggs.
+    // Multi-day history must not inflate Good/Dirty/Cracked.
     int good = appState.liveGoodEggs;
     int cracked = appState.liveCrackedEggs;
     int dirty = appState.liveDirtyEggs;
+    final String today = _dashboardDay(DateTime.now())
+        .toIso8601String()
+        .substring(0, 10);
     int boardGood = 0;
     int boardCrack = 0;
     int boardDirty = 0;
     for (final DetectionRecord row in appState.detectionRecords) {
+      final DateTime? parsed = DateTime.tryParse(row.timestamp);
+      if (parsed == null) {
+        continue;
+      }
+      final String day =
+          _dashboardDay(parsed).toIso8601String().substring(0, 10);
+      if (day != today) {
+        continue;
+      }
       final String cat = row.category.toLowerCase();
       final String lab = row.label.toLowerCase();
       final bool isCrack = cat == 'crackedeggs' ||
@@ -10599,7 +11244,21 @@ class _IotReadingsPanel extends StatelessWidget {
                 (DetectionRecord rec) {
                   final String quality = _farmRecordQuality(rec);
                   final Color accent = _iotQualityColor(quality);
+                  // Clean: pending until grams. Reject: quality-only.
+                  // Finalized Clean without grams: incomplete (never fake full).
                   final bool pending = rec.isPendingWeight;
+                  final bool rejectDone =
+                      rec.isRejectQuality && !pending && rec.weightGrams < 5.0;
+                  final bool incomplete = rec.isIncompleteClean;
+                  final bool showSize =
+                      !pending && rec.weightGrams >= 5.0 && rec.hasSellableSize;
+                  final String sizeText = showSize
+                      ? AppState.normalizeSellableSize(
+                          rec.sizeClassRaw.isNotEmpty
+                              ? rec.sizeClassRaw
+                              : rec.sizeClass.label,
+                        )
+                      : '';
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Row(
@@ -10623,8 +11282,12 @@ class _IotReadingsPanel extends StatelessWidget {
                                     ),
                                     TextSpan(
                                       text: pending
-                                          ? '  •  pending weight'
-                                          : '  •  ${rec.weightGrams.toStringAsFixed(1)} g',
+                                          ? '  •  weight pending'
+                                          : rejectDone
+                                              ? '  •  Reject'
+                                              : incomplete
+                                                  ? '  •  no weight'
+                                                  : '  •  ${rec.weightGrams.toStringAsFixed(1)} g',
                                       style: TextStyle(
                                         color: pending
                                             ? const Color(0xFFC4A574)
@@ -10632,9 +11295,9 @@ class _IotReadingsPanel extends StatelessWidget {
                                         fontWeight: FontWeight.w700,
                                       ),
                                     ),
-                                    if (!pending)
+                                    if (showSize)
                                       TextSpan(
-                                        text: '  •  ${rec.sizeClass.label}',
+                                        text: '  •  $sizeText',
                                         style: const TextStyle(
                                           color:
                                               _DashboardPalette.mutedForeground,
@@ -10645,8 +11308,12 @@ class _IotReadingsPanel extends StatelessWidget {
                               ),
                               Text(
                                 pending
-                                    ? 'Camera recorded — waiting for scale'
-                                    : 'Farm record',
+                                    ? 'Clean recorded — waiting for weight'
+                                    : rejectDone
+                                        ? 'Reject — Dirty/Crack (no weighing)'
+                                        : incomplete
+                                            ? 'Incomplete — scale never reported'
+                                            : 'Full result',
                                 style: TextStyle(
                                   color: pending
                                       ? const Color(0xFF81C784)
@@ -10679,9 +11346,21 @@ class _IotReadingsPanel extends StatelessWidget {
                 (IotEggReading reading) {
                   final String quality = reading.displayGrade;
                   final Color accent = _iotQualityColor(quality);
-                  final bool pending = reading.weightGrams < 5.0 &&
-                      (reading.sizeClass.toLowerCase() == 'pending' ||
-                          reading.sizeClass.isEmpty);
+                  final String qLow = quality.toLowerCase();
+                  final bool isReject = qLow.contains('crack') ||
+                      qLow.contains('dirt') ||
+                      qLow.contains('soil') ||
+                      qLow.contains('stain');
+                  final bool noGrams = reading.weightGrams < 5.0;
+                  final bool pending = noGrams &&
+                      !isReject &&
+                      reading.sizeClass.toLowerCase() == 'pending';
+                  final bool rejectDone = noGrams && isReject;
+                  final bool incomplete = noGrams && !pending && !rejectDone;
+                  final bool showSize = !noGrams &&
+                      reading.sizeClass.isNotEmpty &&
+                      reading.sizeClass.toLowerCase() != 'pending' &&
+                      reading.sizeClass.toLowerCase() != 'n/a';
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Row(
@@ -10705,8 +11384,12 @@ class _IotReadingsPanel extends StatelessWidget {
                                     ),
                                     TextSpan(
                                       text: pending
-                                          ? '  •  pending weight'
-                                          : '  •  ${reading.weightGrams.toStringAsFixed(1)} g',
+                                          ? '  •  weight pending'
+                                          : rejectDone
+                                              ? '  •  Reject'
+                                              : incomplete
+                                                  ? '  •  no weight'
+                                                  : '  •  ${reading.weightGrams.toStringAsFixed(1)} g',
                                       style: TextStyle(
                                         color: pending
                                             ? const Color(0xFFC4A574)
@@ -10714,7 +11397,7 @@ class _IotReadingsPanel extends StatelessWidget {
                                         fontWeight: FontWeight.w700,
                                       ),
                                     ),
-                                    if (!pending && reading.sizeClass.isNotEmpty)
+                                    if (showSize)
                                       TextSpan(
                                         text: '  •  ${reading.sizeClass}',
                                         style: const TextStyle(
@@ -10919,23 +11602,16 @@ class _WorkerNotificationTile extends StatelessWidget {
   const _WorkerNotificationTile({
     required this.notification,
     this.onTap,
+    this.onDismiss,
   });
 
   final WorkerNotification notification;
   final VoidCallback? onTap;
-
-  Color get _accentColor {
-    switch (notification.type) {
-      case WorkerNotificationType.warning:
-        return _DashboardPalette.warning;
-      case WorkerNotificationType.success:
-        return _DashboardPalette.success;
-      case WorkerNotificationType.info:
-        return _DashboardPalette.primary;
-    }
-  }
+  final VoidCallback? onDismiss;
 
   IconData get _icon {
+    // Use icons already referenced elsewhere so Flutter web icon
+    // tree-shaking does not strip the glyphs (blank colored squares).
     switch (notification.type) {
       case WorkerNotificationType.warning:
         return Icons.warning_amber_rounded;
@@ -10946,9 +11622,31 @@ class _WorkerNotificationTile extends StatelessWidget {
     }
   }
 
+  Color get _cardFill {
+    switch (notification.type) {
+      case WorkerNotificationType.warning:
+        return const Color(0xFF2A1C12);
+      case WorkerNotificationType.success:
+        return const Color(0xFF14241A);
+      case WorkerNotificationType.info:
+        return const Color(0xFF162028);
+    }
+  }
+
+  Color get _accent {
+    switch (notification.type) {
+      case WorkerNotificationType.warning:
+        return const Color(0xFFE08A2E);
+      case WorkerNotificationType.success:
+        return const Color(0xFF3CB371);
+      case WorkerNotificationType.info:
+        return const Color(0xFF4A90D9);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final Color accent = _accentColor;
+    final Color accent = _accent;
     final bool unread = !notification.read;
     return Material(
       color: Colors.transparent,
@@ -10956,48 +11654,159 @@ class _WorkerNotificationTile extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 250),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          duration: const Duration(milliseconds: 220),
+          padding: const EdgeInsets.fromLTRB(10, 10, 6, 10),
           decoration: BoxDecoration(
-            color: unread
-                ? accent.withValues(alpha: 0.08)
-                : _DashboardPalette.tabBackground,
+            color: unread ? _cardFill : const Color(0xFF201A16),
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
               color: unread
-                  ? accent.withValues(alpha: 0.35)
-                  : _DashboardPalette.glassBorder,
+                  ? accent.withValues(alpha: 0.28)
+                  : const Color(0xFF332A24),
             ),
           ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Icon(_icon, color: accent, size: 18),
-              const SizedBox(width: 12),
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                alignment: Alignment.center,
+                child: Icon(_icon, color: Colors.white, size: 20),
+              ),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  notification.message,
-                  style: TextStyle(
-                    color: unread
-                        ? _DashboardPalette.foreground
-                        : _DashboardPalette.mutedForeground,
-                    fontSize: 13,
-                    fontWeight: unread ? FontWeight.w600 : FontWeight.w400,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        const Flexible(
+                          child: Text(
+                            'System (Auto)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: _DashboardPalette.foreground,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        if (unread) ...<Widget>[
+                          const SizedBox(width: 6),
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              color: _DashboardPalette.primary,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(width: 8),
+                        Text(
+                          _formatNotificationAge(notification.createdAt),
+                          style: const TextStyle(
+                            color: _DashboardPalette.mutedForeground,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      notification.message,
+                      style: TextStyle(
+                        color: unread
+                            ? const Color(0xFFC9B8A2)
+                            : _DashboardPalette.mutedForeground,
+                        fontSize: 12.5,
+                        height: 1.35,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              if (unread)
-                Container(
-                  width: 8,
-                  height: 8,
-                  margin: const EdgeInsets.only(top: 4, left: 6),
-                  decoration:
-                      BoxDecoration(color: accent, shape: BoxShape.circle),
+              IconButton(
+                onPressed: onDismiss,
+                tooltip: 'Dismiss',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                icon: const Icon(
+                  Icons.close_rounded,
+                  size: 16,
+                  color: _DashboardPalette.mutedForeground,
                 ),
+              ),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ModulePageHeader extends StatelessWidget {
+  const _ModulePageHeader({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.actions,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final List<Widget>? actions;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: <Widget>[
+        Container(
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            color: _DashboardPalette.primary.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Icon(icon, color: _DashboardPalette.primary),
+        ),
+        const SizedBox(width: 14),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                title,
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      color: _DashboardPalette.foreground,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.2,
+                    ),
+              ),
+              if (subtitle.trim().isNotEmpty) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: _DashboardPalette.mutedForeground,
+                      ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (actions != null) ...actions!,
+      ],
     );
   }
 }
@@ -11018,10 +11827,10 @@ class _GlassSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: const Color(0xFF16110F),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(color: const Color(0xFF332A24)),
       ),
       child: Column(
@@ -11030,24 +11839,24 @@ class _GlassSection extends StatelessWidget {
           Row(
             children: <Widget>[
               if (titleIcon != null) ...<Widget>[
-                Icon(titleIcon, color: _DashboardPalette.primary, size: 20),
-                const SizedBox(width: 8),
+                Icon(titleIcon, color: _DashboardPalette.primary, size: 16),
+                const SizedBox(width: 6),
               ],
               Expanded(
                 child: Text(
                   title,
                   style: const TextStyle(
                     color: Color(0xFFC59E6C),
-                    fontSize: 16,
+                    fontSize: 13,
                     fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
+                    letterSpacing: 0.6,
                   ),
                 ),
               ),
               ?trailing,
             ],
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 12),
           child,
         ],
       ),
@@ -11571,19 +12380,24 @@ class _MiniBar extends StatelessWidget {
   }
 }
 
-class _CircularScore extends StatelessWidget {
-  const _CircularScore({
-    required this.value,
-    required this.label,
-    required this.color,
+class _BreakdownDonut extends StatelessWidget {
+  const _BreakdownDonut({
+    required this.breakdown,
+    required this.colorForKey,
+    required this.centerLabel,
+    required this.centerColor,
   });
 
-  final double value;
-  final String label;
-  final Color color;
+  final Map<String, int> breakdown;
+  final Color Function(String key) colorForKey;
+  final String centerLabel;
+  final Color centerColor;
 
   @override
   Widget build(BuildContext context) {
+    final List<MapEntry<String, int>> slices = breakdown.entries
+        .where((MapEntry<String, int> e) => e.value > 0)
+        .toList();
     return SizedBox(
       width: 126,
       height: 126,
@@ -11591,17 +12405,23 @@ class _CircularScore extends StatelessWidget {
         fit: StackFit.expand,
         alignment: Alignment.center,
         children: <Widget>[
-          CircularProgressIndicator(
-            value: value,
-            strokeWidth: 10,
-            color: color,
-            backgroundColor: const Color(0xFF2C2420),
+          CustomPaint(
+            painter: _BreakdownDonutPainter(
+              slices: slices
+                  .map(
+                    (MapEntry<String, int> e) => _DonutSlice(
+                      value: e.value.toDouble(),
+                      color: colorForKey(e.key),
+                    ),
+                  )
+                  .toList(),
+            ),
           ),
           Center(
             child: Text(
-              label,
+              centerLabel,
               style: TextStyle(
-                color: color,
+                color: centerColor,
                 fontSize: 24,
                 fontWeight: FontWeight.w800,
               ),
@@ -11610,6 +12430,72 @@ class _CircularScore extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+class _DonutSlice {
+  const _DonutSlice({required this.value, required this.color});
+
+  final double value;
+  final Color color;
+}
+
+class _BreakdownDonutPainter extends CustomPainter {
+  _BreakdownDonutPainter({required this.slices});
+
+  final List<_DonutSlice> slices;
+  static const double _strokeWidth = 12;
+  static const Color _trackColor = Color(0xFF2C2420);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = size.center(Offset.zero);
+    final double radius =
+        (math.min(size.width, size.height) - _strokeWidth) / 2;
+    final Rect arcRect = Rect.fromCircle(center: center, radius: radius);
+    final Paint track = Paint()
+      ..color = _trackColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _strokeWidth
+      ..strokeCap = StrokeCap.butt;
+    canvas.drawCircle(center, radius, track);
+
+    final double total = slices.fold<double>(
+      0,
+      (double sum, _DonutSlice s) => sum + s.value,
+    );
+    if (total <= 0) {
+      return;
+    }
+
+    double start = -math.pi / 2;
+    for (final _DonutSlice slice in slices) {
+      final double sweep = (slice.value / total) * math.pi * 2;
+      if (sweep <= 0) {
+        continue;
+      }
+      final Paint paint = Paint()
+        ..color = slice.color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = _strokeWidth
+        ..strokeCap = StrokeCap.butt;
+      canvas.drawArc(arcRect, start, sweep, false, paint);
+      start += sweep;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BreakdownDonutPainter oldDelegate) {
+    if (oldDelegate.slices.length != slices.length) {
+      return true;
+    }
+    for (int i = 0; i < slices.length; i++) {
+      if (oldDelegate.slices[i].value != slices[i].value ||
+          oldDelegate.slices[i].color != slices[i].color) {
+        return true;
+      }
+    }
+    return false;
   }
 }
 
@@ -11648,41 +12534,6 @@ class _LegendRow extends StatelessWidget {
           style: const TextStyle(
             color: _DashboardPalette.mutedForeground,
             fontWeight: FontWeight.w600,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _InventoryStatusRow extends StatelessWidget {
-  const _InventoryStatusRow({
-    required this.label,
-    required this.value,
-    required this.color,
-  });
-
-  final String label;
-  final String value;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: <Widget>[
-        Icon(Icons.egg_alt_outlined, color: color, size: 18),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            label,
-            style: const TextStyle(color: _DashboardPalette.mutedForeground),
-          ),
-        ),
-        Text(
-          value,
-          style: const TextStyle(
-            color: _DashboardPalette.foreground,
-            fontWeight: FontWeight.w700,
           ),
         ),
       ],

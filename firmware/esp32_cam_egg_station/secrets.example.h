@@ -1,6 +1,6 @@
 #ifndef EGG_STATION_SECRETS_H
 #define EGG_STATION_SECRETS_H
-
+        
 // Used only when ARDUINO_LOCAL is 0 (ESP32-CAM picture build).
 // The DevKit station runs Arduino-only and ignores these.
 const char* WIFI_SSID = "YOUR_WIFI_NAME";

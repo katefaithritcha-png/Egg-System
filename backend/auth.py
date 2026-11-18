@@ -20,6 +20,7 @@ from pathlib import Path
 from flask import Flask, jsonify, request
 
 import farm_store
+import philsms
 from firebase_store import (
     ensure_firebase_email_user,
     firebase_email_is_verified,
@@ -55,13 +56,17 @@ def _load_env_file() -> None:
 
 _load_env_file()
 
-LOGIN_EMAIL_LIMIT = int(os.environ.get('AUTH_LOGIN_EMAIL_LIMIT', '8'))
-_LOGIN_WINDOW_SECONDS = int(os.environ.get('AUTH_LOGIN_WINDOW_SECONDS', '900'))
+# Failed-password lockout only (successful login clears). Soft enough for real farm use.
+LOGIN_EMAIL_LIMIT = int(os.environ.get('AUTH_LOGIN_EMAIL_LIMIT', '20'))
+_LOGIN_WINDOW_SECONDS = int(os.environ.get('AUTH_LOGIN_WINDOW_SECONDS', '600'))
 _PBKDF2_ITERATIONS = int(os.environ.get('AUTH_PBKDF2_ITERATIONS', '120000'))
 _SESSION_TTL = int(os.environ.get('AUTH_SESSION_TTL_SECONDS', '43200'))
 _SESSION_IDLE = int(os.environ.get('AUTH_SESSION_IDLE_SECONDS', '1800'))
 _VERIFY_TTL = int(os.environ.get('AUTH_VERIFY_TTL_SECONDS', '3600'))
 _RESET_TTL = int(os.environ.get('AUTH_RESET_TTL_SECONDS', '3600'))
+# After a successful MFA code, skip OTP on this device for 15 days (default).
+_MFA_TRUST_TTL = int(os.environ.get('AUTH_MFA_TRUST_SECONDS', str(15 * 24 * 3600)))
+_MFA_TRUST_DAYS = max(1, int(round(_MFA_TRUST_TTL / 86400)))
 
 _DATA_DIR = Path(os.environ.get('AUTH_DATA_DIR', str(_ROOT / 'data')))
 _OUTBOX_DIR = Path(os.environ.get('AUTH_OUTBOX_DIR', str(_DATA_DIR / 'outbox')))
@@ -129,15 +134,24 @@ def reset_store_for_tests() -> None:
     farm_store.reset_memory_for_tests()
 
 
-def _rate_limited(email: str) -> bool:
+def _login_fail_count(email: str) -> int:
     now = time.monotonic()
     bucket = [stamp for stamp in _login_hits.get(email, []) if now - stamp < _LOGIN_WINDOW_SECONDS]
-    if len(bucket) >= LOGIN_EMAIL_LIMIT:
-        _login_hits[email] = bucket
-        return True
+    _login_hits[email] = bucket
+    return len(bucket)
+
+
+def _rate_limited(email: str) -> bool:
+    """True when this email already hit the failed-login ceiling (no new stamp)."""
+    return _login_fail_count(email) >= LOGIN_EMAIL_LIMIT
+
+
+def _note_login_failure(email: str) -> None:
+    """Record one failed password attempt for rate limiting."""
+    now = time.monotonic()
+    bucket = [stamp for stamp in _login_hits.get(email, []) if now - stamp < _LOGIN_WINDOW_SECONDS]
     bucket.append(now)
     _login_hits[email] = bucket
-    return False
 
 
 def _clear_rate(email: str) -> None:
@@ -145,23 +159,41 @@ def _clear_rate(email: str) -> None:
 
 
 def _is_real_gmail(email: str) -> bool:
-    """Only real Gmail addresses may use the farm system (reject .local / other hosts)."""
-    normalized = (email or '').strip().lower()
+    """Only real @gmail.com (or googlemail.com) — reject Yahoo, Outlook, etc."""
+    normalized = (email or '').strip().lower().rstrip('.')
     if not normalized or ' ' in normalized or normalized.count('@') != 1:
         return False
     local, _, domain = normalized.partition('@')
+    domain = domain.rstrip('.')
     if not local or local.startswith('.') or local.endswith('.') or '..' in local:
         return False
-    # Accept gmail.com and the legacy googlemail.com alias only.
+    # Exact host only — no subdomains, no yahoo.com / outlook.com / etc.
     return domain in ('gmail.com', 'googlemail.com')
 
 
+def _is_testing_local_email(email: str) -> bool:
+    """AUTH_TESTING may use @eggsystem.local; never allow that in production."""
+    if os.environ.get('AUTH_TESTING') != '1':
+        return False
+    normalized = (email or '').strip().lower()
+    if not normalized or normalized.count('@') != 1:
+        return False
+    local, _, domain = normalized.partition('@')
+    return bool(local) and domain == 'eggsystem.local'
+
+
+def _email_allowed_for_system(email: str) -> bool:
+    """True when this address may use farm auth (real Gmail, or test locals)."""
+    return _is_real_gmail(email) or _is_testing_local_email(email)
+
+
 def _require_gmail(email: str):
-    """Return a Flask error response when email is not a real Gmail address."""
-    if _is_real_gmail(email):
+    """Block every non-Gmail provider (Yahoo, Outlook, iCloud, custom domains…)."""
+    if _email_allowed_for_system(email):
         return None
     return _json_error(
-        'Use a real Gmail account (@gmail.com). Local emails are not allowed.',
+        'Only @gmail.com accounts can access the Egg System. '
+        'Yahoo, Outlook, and other email providers are not allowed.',
         403,
         'gmail_required',
     )
@@ -233,7 +265,7 @@ def _reconcile_account_roles() -> None:
 
 
 def _seed() -> None:
-    seeds = (
+    seeds = [
         (
             os.environ.get('AUTH_ADMIN_EMAIL', ''),
             os.environ.get('AUTH_ADMIN_PASSWORD', ''),
@@ -252,26 +284,58 @@ def _seed() -> None:
             'Farm Seller',
             'sales',
         ),
-    )
+    ]
+    # Unit-test accounts (AUTH_TESTING only) — never used in production.
+    if os.environ.get('AUTH_TESTING') == '1':
+        seeds.extend(
+            (
+                (
+                    'admin@eggsystem.local',
+                    os.environ.get('AUTH_ADMIN_PASSWORD', 'AdminPass1'),
+                    'Farm Admin',
+                    'admin',
+                ),
+                (
+                    'worker@eggsystem.local',
+                    os.environ.get('AUTH_WORKER_PASSWORD', 'WorkerPass1'),
+                    'Farm Worker',
+                    'worker',
+                ),
+            )
+        )
     now = _iso(_utcnow())
+    phone_by_role = {
+        'admin': philsms.normalize_ph_mobile(os.environ.get('AUTH_ADMIN_PHONE', '')),
+        'worker': philsms.normalize_ph_mobile(os.environ.get('AUTH_WORKER_PHONE', '')),
+        'sales': philsms.normalize_ph_mobile(os.environ.get('AUTH_SALES_PHONE', '')),
+    }
     for email, password, name, role in seeds:
         normalized = (email or '').strip().lower()
         if not normalized or not password:
             continue
-        if not _is_real_gmail(normalized):
+        if os.environ.get('AUTH_TESTING') != '1' and not _is_real_gmail(normalized):
             print(f'[auth] Skip seed {normalized!r}: not a real Gmail address')
             continue
-        if role == 'admin' and not _is_sole_admin_email(normalized):
+        if (
+            os.environ.get('AUTH_TESTING') != '1'
+            and role == 'admin'
+            and not _is_sole_admin_email(normalized)
+        ):
             print(f'[auth] Skip admin seed {normalized!r}: not the sole admin Gmail')
             continue
         if role != 'admin' and _is_sole_admin_email(normalized):
             role = 'admin'
+        seed_phone = phone_by_role.get(role)
+        if os.environ.get('AUTH_TESTING') == '1' and seed_phone is None:
+            # Deterministic test mobiles so MFA SMS path is covered.
+            seed_phone = '639171000001' if role == 'admin' else '639171000002'
         existing = farm_store.get_user_by_email(normalized)
         if existing is not None:
             _apply_effective_role(existing)
             # Keep sole admin login in sync with AUTH_ADMIN_PASSWORD in .env.
             if _is_sole_admin_email(normalized) and password:
                 stored = str(existing.get('password_hash') or '')
+                touched = False
                 if not _password_ok(password, stored):
                     existing['password_hash'] = _hash_password(password)
                     existing['pending_password_hash'] = ''
@@ -279,15 +343,25 @@ def _seed() -> None:
                     existing['disabled'] = False
                     existing['role'] = 'admin'
                     existing['password_changed_at'] = now
-                    farm_store.save_user(existing)
+                    touched = True
                     print(f'[auth] Synced sole admin password for {normalized}')
+                if seed_phone and _user_phone(existing) != seed_phone:
+                    existing['phone'] = seed_phone
+                    touched = True
+                    print(f'[auth] Synced sole admin phone for {normalized}')
+                if touched:
+                    farm_store.save_user(existing)
                 ensure_firebase_email_user(normalized, password)
+            elif seed_phone and _user_phone(existing) != seed_phone and not _user_phone(existing):
+                existing['phone'] = seed_phone
+                farm_store.save_user(existing)
             continue
         farm_store.save_user({
             'id': farm_store.stable_user_id(normalized),
             'email': normalized,
             'name': name,
             'role': _effective_role(normalized, role),
+            'phone': seed_phone or '',
             'password_hash': _hash_password(password),
             'pending_password_hash': '',
             'email_verified': True,
@@ -314,12 +388,23 @@ def _user_by_email(email: str) -> dict | None:
     return farm_store.get_user_by_email(email)
 
 
+def _user_phone(row: dict | None) -> str | None:
+    if not row:
+        return None
+    return philsms.normalize_ph_mobile(
+        str(row.get('phone') or row.get('mobile') or ''),
+    )
+
+
 def _public_user(row: dict) -> dict:
     email = str(row.get('email') or '').strip().lower()
+    phone = _user_phone(row)
     return {
         'id': int(row['id']),
         'name': row['name'],
         'email': email or row.get('email'),
+        'phone': phone,
+        'phoneMasked': philsms.mask_ph_mobile(phone),
         'role': _effective_role(email, str(row.get('role') or 'worker')),
         'assignedZone': row.get('assigned_zone') or row.get('assignedZone') or 'Farm',
         'emailVerified': bool(row.get('email_verified')),
@@ -359,6 +444,95 @@ def _issue_session(user_id: int) -> dict:
     }
 
 
+def _issue_device_trust(user_id: int, email: str) -> dict:
+    """Mint a 15-day device trust so the next logins skip MFA on this device."""
+    token = secrets.token_urlsafe(32)
+    now = _utcnow()
+    expires = _iso(now + timedelta(seconds=_MFA_TRUST_TTL))
+    seen = _iso(now)
+    try:
+        farm_store.save_device_trust({
+            'token_hash': hash_token(token),
+            'user_id': int(user_id),
+            'email': str(email or '').strip().lower(),
+            'created_at': seen,
+            'expires_at': expires,
+            'last_seen_at': seen,
+        })
+    except Exception as exc:  # noqa: BLE001
+        # Never turn a successful MFA into HTTP 500.
+        print(f'[auth] _issue_device_trust soft-fail: {exc}', flush=True)
+    return {
+        'token': token,
+        'expiresAt': expires,
+        'intervalDays': _MFA_TRUST_DAYS,
+    }
+
+
+def _device_trust_row(raw_token: str | None) -> dict | None:
+    token = str(raw_token or '').strip()
+    if not token:
+        return None
+    row = farm_store.get_device_trust(hash_token(token))
+    if row is None:
+        return None
+    try:
+        if _parse_iso(str(row.get('expires_at') or '')) <= _utcnow():
+            farm_store.delete_device_trust(hash_token(token))
+            return None
+    except Exception:
+        farm_store.delete_device_trust(hash_token(token))
+        return None
+    return row
+
+
+def _request_device_trust_token(body: dict | None = None) -> str:
+    payload = body if isinstance(body, dict) else {}
+    header = (
+        request.headers.get('X-Device-Trust')
+        or request.headers.get('X-Mfa-Trust')
+        or ''
+    ).strip()
+    return str(
+        payload.get('deviceTrustToken')
+        or payload.get('device_trust_token')
+        or payload.get('mfaTrustToken')
+        or header
+        or ''
+    ).strip()
+
+
+def _login_with_optional_trust(row: dict, *, trust_token: str = '') -> tuple | None:
+    """If a valid 15-day trust token is present, issue a session (no OTP)."""
+    trust = _device_trust_row(trust_token)
+    if trust is None:
+        return None
+    if int(trust.get('user_id') or 0) != int(row.get('id') or -1):
+        return None
+    trust_email = str(trust.get('email') or '').strip().lower()
+    user_email = str(row.get('email') or '').strip().lower()
+    if trust_email and user_email and trust_email != user_email:
+        return None
+    trust['last_seen_at'] = _iso(_utcnow())
+    try:
+        farm_store.save_device_trust(trust)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[auth] save_device_trust skipped: {exc}', flush=True)
+    session = _issue_session(int(row['id']))
+    return jsonify({
+        'message': 'Signed in.',
+        'user': _public_user(row),
+        'session': session,
+        'deviceTrust': {
+            'token': trust_token,
+            'expiresAt': trust.get('expires_at'),
+            'intervalDays': _MFA_TRUST_DAYS,
+        },
+        'mfaIntervalDays': _MFA_TRUST_DAYS,
+        'mfaSkipped': True,
+    })
+
+
 def _session_user_from_token(token: str) -> dict | None:
     if not token:
         return None
@@ -376,8 +550,16 @@ def _session_user_from_token(token: str) -> dict | None:
     user = farm_store.get_user_by_id(int(session['user_id']))
     if user is None:
         return None
+    # Drop sessions for non-Gmail accounts (Yahoo/Outlook/etc. cannot stay signed in).
+    if not _email_allowed_for_system(str(user.get('email') or '')):
+        farm_store.delete_session(hash_token(token))
+        return None
     session['last_seen_at'] = _iso(now)
-    farm_store.save_session(session)
+    try:
+        farm_store.save_session(session)
+    except Exception as exc:  # noqa: BLE001
+        # Never fail /auth/me because Firestore blipped on last_seen.
+        print(f'[auth] save_session skipped: {exc}', flush=True)
     user = _apply_effective_role(user)
     if bool(user.get('disabled')):
         farm_store.delete_session(hash_token(token))
@@ -411,6 +593,8 @@ def get_user_from_authorization(authorization: str | None):
 
 def _revoke_sessions(user_id: int) -> None:
     farm_store.delete_sessions_for_user(user_id)
+    # Password / admin changes also drop 15-day MFA device trusts.
+    farm_store.delete_device_trusts_for_user(user_id)
 
 
 def _smtp_send(host: str, user: str, password: str, message: EmailMessage) -> None:
@@ -453,11 +637,15 @@ def _deliver_code(email: str, purpose: str, code: str) -> bool:
     safe = email.replace('@', '_at_').replace('.', '_')
     stamp = _utcnow().strftime('%Y%m%d%H%M%S%f')
     path = _OUTBOX_DIR / f'{stamp}-{safe}-{purpose}.txt'
-    subject = (
-        'Egg System verification code'
-        if purpose != 'reset'
-        else 'Egg System password reset'
-    )
+    if purpose == 'reset':
+        subject = 'Egg System password reset'
+        action = 'reset your password'
+    elif purpose == 'login':
+        subject = 'Egg System sign-in code'
+        action = 'finish signing in (2-step verification)'
+    else:
+        subject = 'Egg System verification code'
+        action = 'finish registration'
     body = (
         f'To: {email}\n'
         f'Subject: {subject}\n\n'
@@ -482,9 +670,9 @@ def _deliver_code(email: str, purpose: str, code: str) -> bool:
     message.set_content(
         'Egg System\n\n'
         f'Your verification code is: {code}\n\n'
-        'Enter this 6-digit code in the app to finish registration.\n'
+        f'Enter this 6-digit code in the app to {action}.\n'
         'It expires in one hour.\n\n'
-        'If you did not create an Egg System account, ignore this email.\n'
+        'If you did not request this, ignore this email.\n'
     )
     message.add_alternative(
         (
@@ -492,9 +680,9 @@ def _deliver_code(email: str, purpose: str, code: str) -> bool:
             '<p>Egg System</p>'
             f'<p>Your verification code is:</p>'
             f'<p style="font-size:28px;letter-spacing:6px;font-weight:bold">{code}</p>'
-            '<p>Enter this code in the app to finish registration. '
+            f'<p>Enter this code in the app to {action}. '
             'It expires in one hour.</p>'
-            '<p style="color:#666">If you did not create an Egg System account, '
+            '<p style="color:#666">If you did not request this, '
             'ignore this email.</p>'
             '</body></html>'
         ),
@@ -523,8 +711,9 @@ def _issue_code(
     *,
     replace: bool = True,
     account_password: str | None = None,
-) -> tuple[str, bool]:
-    """Create a code, email it to Gmail (SMTP + Firebase link). Returns (code, emailed)."""
+    phone: str | None = None,
+) -> tuple[str, bool, dict]:
+    """Create a code, deliver via PhilSMS and/or Gmail. Returns (code, delivered, meta)."""
     code = f'{secrets.randbelow(1_000_000):06d}'
     ttl = _RESET_TTL if purpose == 'reset' else _VERIFY_TTL
     expires = _iso(_utcnow() + timedelta(seconds=ttl))
@@ -539,29 +728,125 @@ def _issue_code(
         'user_email': email.strip().lower(),
     })
     write_verification_record(email, code_hash=hash_token(code), expires_at=expires, purpose=purpose)
+
+    sms_phone = philsms.normalize_ph_mobile(phone)
+    sms_ok = False
+    if sms_phone:
+        sms_ok, _sms_detail = philsms.send_otp(sms_phone, code, purpose=purpose)
+
     smtp_ok = _deliver_code(email, purpose, code)
     firebase_ok = False
+    # Firebase verification links are for first-time signup only — not login MFA.
     if purpose == 'verify' and account_password:
-        # Firebase emails a verification link to the real Gmail over HTTPS
-        # (works even when Gmail SMTP app passwords are rejected).
         firebase_ok = send_firebase_email_verification(
             email,
             account_password,
         )
     emailed = smtp_ok or firebase_ok
-    if not emailed and purpose == 'verify':
+    delivered = sms_ok or emailed
+    meta = {
+        'emailSent': emailed,
+        'smsSent': sms_ok,
+        'phoneMasked': philsms.mask_ph_mobile(sms_phone),
+    }
+    if not delivered and purpose in ('verify', 'login'):
         print(
-            f'[auth] WARNING: no email reached {email} '
-            f'(SMTP={smtp_ok}, Firebase={firebase_ok})',
+            f'[auth] WARNING: no OTP reached {email} '
+            f'(SMS={sms_ok}, SMTP={smtp_ok}, Firebase={firebase_ok}, purpose={purpose})',
         )
-    return code, emailed
+    return code, delivered, meta
 
 
-def _signup_mail_payload(message: str, code: str, emailed: bool) -> dict:
-    """Codes go to Gmail. Only echo them back for tests / explicit debug."""
+def _start_login_mfa(row: dict, *, account_password: str | None = None) -> tuple:
+    """Password/Google step OK — require SMS + Gmail OTP before session."""
+    email = str(row.get('email') or '').strip().lower()
+    phone = _user_phone(row)
+    code, _delivered, meta = _issue_code(
+        int(row['id']),
+        email,
+        'login',
+        account_password=None,  # never send Firebase signup link for login MFA
+        phone=phone,
+    )
+    extra = {
+        **meta,
+        'mfaRequired': True,
+        'email': email,
+    }
+    if (
+        os.environ.get('AUTH_TESTING') == '1'
+        or os.environ.get('AUTH_EXPOSE_CODES', '').strip() == '1'
+    ):
+        extra['verificationCode'] = code
+
+    sms_ok = bool(meta.get('smsSent'))
+    email_ok = bool(meta.get('emailSent'))
+    if os.environ.get('AUTH_TESTING') != '1':
+        # Prefer dual-channel OTP. If SMS is down but Gmail arrived, still allow MFA
+        # (PhilSMS sender-id approval often blocks SMS while SMTP works).
+        if phone is None:
+            return _json_error(
+                'Password OK, but this account has no Philippine mobile for SMS OTP. '
+                'Add a 09XXXXXXXXX number (Account Management or AUTH_ADMIN_PHONE), then try again.',
+                503,
+                'phone_required',
+                **extra,
+            )
+        if not sms_ok and not email_ok:
+            return _json_error(
+                'Password OK, but OTP delivery failed for SMS (PhilSMS) and Gmail (SMTP). '
+                'Fix PhilSMS sender ID / SMTP, then try again.',
+                503,
+                'otp_delivery_failed',
+                **extra,
+            )
+        if not sms_ok and email_ok:
+            return _json_error(
+                f'SMS OTP failed (check PhilSMS Sender ID). Enter the 6-digit code sent to {email} (Gmail). '
+                f'This device will stay trusted for {_MFA_TRUST_DAYS} days.',
+                403,
+                'mfa_required',
+                mfaIntervalDays=_MFA_TRUST_DAYS,
+                smsWarning=True,
+                **extra,
+            )
+        if sms_ok and not email_ok:
+            dest = meta.get('phoneMasked') or 'your phone'
+            return _json_error(
+                f'Gmail OTP failed. Enter the 6-digit code sent by SMS to {dest}. '
+                f'This device will stay trusted for {_MFA_TRUST_DAYS} days.',
+                403,
+                'mfa_required',
+                mfaIntervalDays=_MFA_TRUST_DAYS,
+                emailWarning=True,
+                **extra,
+            )
+
+    dest = meta.get('phoneMasked') or 'your phone'
+    return _json_error(
+        f'Enter the 6-digit code sent to {dest} (SMS) and {email} (Gmail). '
+        f'This device will stay trusted for {_MFA_TRUST_DAYS} days.',
+        403,
+        'mfa_required',
+        mfaIntervalDays=_MFA_TRUST_DAYS,
+        **extra,
+    )
+
+
+def _signup_mail_payload(
+    message: str,
+    code: str,
+    emailed: bool,
+    *,
+    sms_sent: bool = False,
+    phone_masked: str | None = None,
+) -> dict:
+    """OTP delivery receipt. Codes only echoed for tests / explicit debug."""
     payload: dict = {
         'message': message,
         'emailSent': emailed,
+        'smsSent': sms_sent,
+        'phoneMasked': phone_masked,
     }
     expose = (
         os.environ.get('AUTH_TESTING') == '1'
@@ -688,13 +973,19 @@ def _find_token(token: str, purpose: str | None):
 
 
 def _consume_code(token: str, *, apply_pending: bool, sign_in: bool = False):
-    found = _find_token(token, None if sign_in else 'verify')
-    if found is None and not sign_in:
+    # Login MFA uses purpose=login; signup uses verify. sign_in accepts both.
+    found = None
+    if sign_in:
+        found = _find_token(token, 'login') or _find_token(token, 'verify')
+    else:
         found = _find_token(token, 'verify')
     if found is None:
         return _json_error('That code is invalid or expired.', 400, 'invalid_token')
     token_row, user = found
-    if token_row.get('purpose') == 'reset' and not sign_in:
+    purpose = str(token_row.get('purpose') or '')
+    if purpose == 'reset':
+        return _json_error('That code is invalid or expired.', 400, 'invalid_token')
+    if sign_in and purpose not in ('login', 'verify'):
         return _json_error('That code is invalid or expired.', 400, 'invalid_token')
     now = _iso(_utcnow())
     pending = user.get('pending_password_hash') if apply_pending else None
@@ -708,15 +999,39 @@ def _consume_code(token: str, *, apply_pending: bool, sign_in: bool = False):
     farm_store.delete_email_token(str(token_row['token_hash']))
     fresh = _user_by_email(user['email'])
     assert fresh is not None
+    if not _email_allowed_for_system(str(fresh.get('email') or '')):
+        return _json_error(
+            'Only @gmail.com accounts can access the Egg System. '
+            'Yahoo, Outlook, and other email providers are not allowed.',
+            403,
+            'gmail_required',
+        )
     mark_email_verified(fresh['email'])
     _sync_profile(fresh)
     if sign_in:
+        _clear_rate(str(fresh.get('email') or ''))
         session = _issue_session(int(fresh['id']))
-        return jsonify({
-            'message': 'Email verified.',
+        payload = {
+            'message': (
+                'Signed in.'
+                if purpose == 'login'
+                else 'Email verified.'
+            ),
             'user': _public_user(fresh),
             'session': session,
-        })
+            'mfaIntervalDays': _MFA_TRUST_DAYS,
+        }
+        # Login MFA success trusts this device for 15 days (no OTP until then).
+        if purpose == 'login':
+            try:
+                payload['deviceTrust'] = _issue_device_trust(
+                    int(fresh['id']),
+                    str(fresh.get('email') or ''),
+                )
+            except Exception as exc:  # noqa: BLE001
+                # Never block sign-in if Firestore trust write fails.
+                print(f'[auth] device trust skipped: {exc}', flush=True)
+        return jsonify(payload)
     return jsonify({'message': 'Email verified.'})
 
 
@@ -753,12 +1068,26 @@ def init_auth(app: Flask) -> None:
 
     @app.get('/auth/health')
     def auth_health():
+        smtp_ready = bool(
+            os.environ.get('SMTP_HOST', '').strip()
+            and os.environ.get('SMTP_USER', '').strip()
+            and os.environ.get('SMTP_PASSWORD', '').replace(' ', '')
+        )
+        sms_ping = philsms.ping()
         return jsonify({
             'ok': True,
             'service': 'egg-system-auth',
             'storage': 'firestore' if farm_store.firestore_enabled() else 'memory',
             'sqlite': False,
             'soleAdmin': _sole_admin_email(),
+            'otp': {
+                'gmailSmtpConfigured': smtp_ready,
+                'philsmsConfigured': philsms.is_configured(),
+                'philsmsReachable': bool(sms_ping.get('ok')),
+                'philsmsDetail': sms_ping.get('detail'),
+                'philsmsBase': sms_ping.get('base') or philsms._configured_base(),
+                'dualChannel': True,
+            },
         })
 
     @app.post('/auth/signup')
@@ -791,22 +1120,29 @@ def init_auth(app: Flask) -> None:
                 'created_at': now,
                 'password_changed_at': '',
             })
-            code, emailed = _issue_code(
-                int(row['id']), email, 'verify', account_password=password,
+            code, delivered, meta = _issue_code(
+                int(row['id']),
+                email,
+                'verify',
+                account_password=password,
+                phone=_user_phone(row),
             )
             ensure_firebase_email_user(email, password)
             _sync_profile(row)
-            if not emailed:
+            if not delivered:
                 return _json_error(
-                    'Account saved, but we could not email your Gmail. '
-                    'Fix SMTP_PASSWORD (Gmail App Password) on the farm server, then tap Resend.',
+                    'Account saved, but we could not send your SMS / email code. '
+                    'Fix PhilSMS or SMTP, then tap Resend.',
                     503,
-                    'email_delivery_failed',
+                    'otp_delivery_failed',
+                    **meta,
                 )
             return jsonify(_signup_mail_payload(
-                'Account created. Enter the 6-digit code we sent to your Gmail.',
+                'Account created. Enter the 6-digit code we sent by SMS / Gmail.',
                 code,
-                emailed,
+                bool(meta.get('emailSent')),
+                sms_sent=bool(meta.get('smsSent')),
+                phone_masked=meta.get('phoneMasked'),
             )), 201
         if not existing.get('email_verified'):
             updated = dict(existing)
@@ -825,55 +1161,72 @@ def init_auth(app: Flask) -> None:
             ensure_firebase_email_user(email, password)
             # Same password as admin-created account → keep existing codes valid
             # (admin may have already shared the authentication code).
-            code, emailed = _issue_code(
+            code, delivered, meta = _issue_code(
                 int(existing['id']),
                 email,
                 'verify',
                 replace=not password_matches,
                 account_password=password,
+                phone=_user_phone(updated),
             )
-            if not emailed:
+            if not delivered:
                 return _json_error(
-                    'Could not email your Gmail. Fix the farm SMTP App Password, then tap Resend.',
+                    'Could not send your SMS / email code. Fix PhilSMS or SMTP, then tap Resend.',
                     503,
-                    'email_delivery_failed',
+                    'otp_delivery_failed',
                     verificationCode=code if (
                         os.environ.get('AUTH_TESTING') == '1'
                         or os.environ.get('AUTH_EXPOSE_CODES', '').strip() == '1'
                     ) else None,
+                    **meta,
                 )
             return jsonify(_signup_mail_payload(
-                'Enter the 6-digit authentication code from your Gmail to finish registering.',
+                'Enter the 6-digit authentication code from SMS / Gmail to finish registering.',
                 code,
-                emailed,
+                bool(meta.get('emailSent')),
+                sms_sent=bool(meta.get('smsSent')),
+                phone_masked=meta.get('phoneMasked'),
             )), 200
         if _password_ok(password, str(existing.get('password_hash') or '')):
-            # Never let signup escalate/demote away from assigned roles except
-            # the sole admin Gmail (always admin).
+            # Same password on signup = sign-in attempt — MFA unless device trusted.
             existing = _apply_effective_role(existing)
             assert existing is not None
-            session = _issue_session(int(existing['id']))
-            return jsonify({
-                'message': 'Signed in.',
-                'user': _public_user(existing),
-                'session': session,
-            }), 200
+            if bool(existing.get('disabled')):
+                return _json_error(
+                    'This account has been disabled. Contact the farm admin.',
+                    403,
+                    'account_disabled',
+                )
+            trusted = _login_with_optional_trust(
+                existing,
+                trust_token=_request_device_trust_token(body),
+            )
+            if trusted is not None:
+                return trusted
+            return _start_login_mfa(existing, account_password=password)
         updated = dict(existing)
         updated['pending_password_hash'] = _hash_password(password)
         farm_store.save_user(updated)
-        code, emailed = _issue_code(
-            int(existing['id']), email, 'verify', account_password=password,
+        code, delivered, meta = _issue_code(
+            int(existing['id']),
+            email,
+            'verify',
+            account_password=password,
+            phone=_user_phone(updated),
         )
-        if not emailed:
+        if not delivered:
             return _json_error(
-                'Could not email your Gmail. Fix the farm SMTP App Password, then tap Resend.',
+                'Could not send your SMS / email code. Fix PhilSMS or SMTP, then tap Resend.',
                 503,
-                'email_delivery_failed',
+                'otp_delivery_failed',
+                **meta,
             )
         return jsonify(_signup_mail_payload(
-            'Confirm the code we sent to your Gmail to update this account.',
+            'Confirm the code we sent by SMS / Gmail to update this account.',
             code,
-            emailed,
+            bool(meta.get('emailSent')),
+            sms_sent=bool(meta.get('smsSent')),
+            phone_masked=meta.get('phoneMasked'),
         )), 200
 
     @app.post('/auth/login')
@@ -884,6 +1237,7 @@ def init_auth(app: Flask) -> None:
         blocked = _require_gmail(email)
         if blocked is not None:
             return blocked
+        # Only failed passwords count toward 429 — not every click / restart blip.
         if _rate_limited(email):
             return _json_error('Too many sign-in attempts. Try again later.', 429, 'rate_limited')
         row = _user_by_email(email)
@@ -909,6 +1263,13 @@ def init_auth(app: Flask) -> None:
                 row['password_changed_at'] = _iso(_utcnow())
                 farm_store.save_user(row)
             else:
+                _note_login_failure(email)
+                if _rate_limited(email):
+                    return _json_error(
+                        'Too many sign-in attempts. Try again later.',
+                        429,
+                        'rate_limited',
+                    )
                 return _json_error('Wrong email or password.', 401, 'invalid_credentials')
         row = _apply_effective_role(row)
         if bool(row.get('disabled')):
@@ -918,28 +1279,35 @@ def init_auth(app: Flask) -> None:
                 'account_disabled',
             )
         if not row.get('email_verified'):
-            code, emailed = _issue_code(
+            code, _delivered, meta = _issue_code(
                 int(row['id']),
                 email,
                 'verify',
                 replace=False,
                 account_password=password,
+                phone=_user_phone(row),
             )
-            extra = {'emailSent': emailed}
+            extra = dict(meta)
             if (
                 os.environ.get('AUTH_TESTING') == '1'
                 or os.environ.get('AUTH_EXPOSE_CODES', '').strip() == '1'
             ):
                 extra['verificationCode'] = code
             return _json_error(
-                'Verify your email before signing in. Check your Gmail for the code.',
+                'Verify your account before signing in. Check SMS / Gmail for the code.',
                 403,
                 'unverified_email',
                 **extra,
             )
+        # Step 2 of 2: SMS / Gmail MFA — skipped when this device is trusted (15 days).
         _clear_rate(email)
-        session = _issue_session(int(row['id']))
-        return jsonify({'user': _public_user(row), 'session': session})
+        trusted = _login_with_optional_trust(
+            row,
+            trust_token=_request_device_trust_token(body if isinstance(body, dict) else {}),
+        )
+        if trusted is not None:
+            return trusted
+        return _start_login_mfa(row, account_password=password)
 
     @app.post('/auth/verify-email')
     def verify_email():
@@ -962,28 +1330,50 @@ def init_auth(app: Flask) -> None:
         if blocked is not None:
             return blocked
         row = _user_by_email(email)
-        if row is not None and not row.get('email_verified'):
-            code, emailed = _issue_code(
-                int(row['id']),
-                email,
-                'verify',
-                account_password=password or None,
+        if row is None:
+            return jsonify({
+                'message': 'If the account exists, a new code was sent to Gmail.',
+                'emailSent': True,
+            })
+        # Unverified signup → verify code. Verified account → login MFA code.
+        purpose = 'verify' if not row.get('email_verified') else 'login'
+        code, delivered, meta = _issue_code(
+            int(row['id']),
+            email,
+            purpose,
+            account_password=(password or None) if purpose == 'verify' else None,
+            phone=_user_phone(row),
+        )
+        if not delivered:
+            return _json_error(
+                'Could not send your SMS / email code. Try again in a minute.',
+                503,
+                'otp_delivery_failed',
+                **meta,
             )
-            if not emailed:
-                return _json_error(
-                    'Could not email your Gmail inbox. Try again in a minute.',
-                    503,
-                    'email_delivery_failed',
-                )
-            return jsonify(_signup_mail_payload(
-                'A new verification code was sent to your Gmail.',
-                code,
-                emailed,
-            ))
-        return jsonify({
-            'message': 'If the account is unverified, a new code was sent to Gmail.',
-            'emailSent': True,
-        })
+        if meta.get('smsSent'):
+            dest = meta.get('phoneMasked') or 'your phone'
+            msg = (
+                f'A new verification code was sent by SMS to {dest}.'
+                if purpose == 'verify'
+                else f'A new sign-in code was sent by SMS to {dest}.'
+            )
+        else:
+            msg = (
+                'A new verification code was sent to your Gmail.'
+                if purpose == 'verify'
+                else 'A new sign-in code was sent to your Gmail.'
+            )
+        payload = _signup_mail_payload(
+            msg,
+            code,
+            bool(meta.get('emailSent')),
+            sms_sent=bool(meta.get('smsSent')),
+            phone_masked=meta.get('phoneMasked'),
+        )
+        if purpose == 'login':
+            payload['mfaRequired'] = True
+        return jsonify(payload)
 
     @app.post('/auth/confirm-firebase-email')
     def confirm_firebase_email():
@@ -1000,12 +1390,14 @@ def init_auth(app: Flask) -> None:
         if row is None:
             return _json_error('Account not found.', 404, 'not_found')
         if row.get('email_verified'):
-            session = _issue_session(int(row['id']))
-            return jsonify({
-                'message': 'Email already verified.',
-                'user': _public_user(row),
-                'session': session,
-            })
+            # Already verified — treat as login; MFA unless this device is trusted.
+            trusted = _login_with_optional_trust(
+                row,
+                trust_token=_request_device_trust_token(body),
+            )
+            if trusted is not None:
+                return trusted
+            return _start_login_mfa(row, account_password=password)
         if not firebase_email_is_verified(email, password):
             return _json_error(
                 'Open the verification link in your Gmail first, then try again.',
@@ -1024,12 +1416,8 @@ def init_auth(app: Flask) -> None:
         mark_email_verified(email)
         fresh = _user_by_email(email)
         assert fresh is not None
-        session = _issue_session(int(fresh['id']))
-        return jsonify({
-            'message': 'Gmail verified.',
-            'user': _public_user(fresh),
-            'session': session,
-        })
+        # First-time Firebase verify still needs login MFA before a session.
+        return _start_login_mfa(fresh, account_password=password)
 
     @app.get('/auth/code-hint')
     def code_hint():
@@ -1062,7 +1450,12 @@ def init_auth(app: Flask) -> None:
             return blocked
         row = _user_by_email(email)
         if row is not None:
-            _issue_code(int(row['id']), email, 'reset')
+            _issue_code(
+                int(row['id']),
+                email,
+                'reset',
+                phone=_user_phone(row),
+            )
         return jsonify({'message': _FORGOT_MESSAGE})
 
     @app.post('/auth/reset-password')
@@ -1125,6 +1518,32 @@ def init_auth(app: Flask) -> None:
             },
         })
 
+    @app.post('/auth/update-phone')
+    def update_phone():
+        """Signed-in user (incl. sole admin) sets Philippine mobile for SMS OTP."""
+        row = _session_user()
+        if row is None:
+            return _json_error('Sign in again.', 401, 'unauthorized')
+        body = request.get_json(silent=True) or {}
+        phone = philsms.normalize_ph_mobile(
+            str(body.get('phone') or body.get('mobile') or ''),
+        )
+        if phone is None:
+            return _json_error(
+                'Enter a valid Philippine mobile (09XXXXXXXXX).',
+                400,
+                'invalid_phone',
+            )
+        updated = dict(row)
+        updated['phone'] = phone
+        farm_store.save_user(updated)
+        fresh = _user_by_email(str(row.get('email') or '')) or updated
+        _sync_profile(fresh)
+        return jsonify({
+            'message': f'SMS OTP phone updated to {philsms.mask_ph_mobile(phone)}.',
+            'user': _public_user(fresh),
+        })
+
     @app.get('/auth/users')
     def list_accounts():
         """Admin-only directory of real Gmail farm accounts."""
@@ -1161,6 +1580,9 @@ def init_auth(app: Flask) -> None:
         name = str(body.get('name') or '').strip()
         email = str(body.get('email') or '').strip().lower()
         password = str(body.get('password') or '')
+        phone = philsms.normalize_ph_mobile(
+            str(body.get('phone') or body.get('mobile') or ''),
+        )
         role = _role_from_request(body, default='worker')
         if role not in ('worker', 'sales'):
             role = 'worker'
@@ -1172,6 +1594,12 @@ def init_auth(app: Flask) -> None:
             )
         if not name or '@' not in email:
             return _json_error('Enter a name and Gmail.', 400, 'invalid_request')
+        if phone is None:
+            return _json_error(
+                'Enter a Philippine mobile number (09XXXXXXXXX) for SMS OTP.',
+                400,
+                'phone_required',
+            )
         blocked = _require_gmail(email)
         if blocked is not None:
             return blocked
@@ -1182,11 +1610,19 @@ def init_auth(app: Flask) -> None:
         existing = _user_by_email(email)
         now = _iso(_utcnow())
         if existing is not None and existing.get('email_verified'):
-            # Keep role aligned if admin re-creates a verified seller/worker.
+            # Keep role / phone aligned if admin re-creates a verified seller/worker.
+            updated = dict(existing)
+            changed = False
             if str(existing.get('role') or '') != role:
-                updated = dict(existing)
                 updated['role'] = role
-                updated['name'] = name or updated.get('name') or name
+                changed = True
+            if name and name != str(existing.get('name') or ''):
+                updated['name'] = name
+                changed = True
+            if phone != _user_phone(existing):
+                updated['phone'] = phone
+                changed = True
+            if changed:
                 farm_store.save_user(updated)
                 existing = _user_by_email(email)
             return jsonify({
@@ -1195,6 +1631,7 @@ def init_auth(app: Flask) -> None:
                     'They can sign in with their password.'
                 ),
                 'emailSent': False,
+                'smsSent': False,
                 'alreadyRegistered': True,
                 'user': _public_user(existing),
             }), 200
@@ -1205,6 +1642,7 @@ def init_auth(app: Flask) -> None:
                 'email': email,
                 'name': name,
                 'role': role,
+                'phone': phone,
                 'password_hash': _hash_password(password),
                 'pending_password_hash': '',
                 'email_verified': False,
@@ -1217,6 +1655,7 @@ def init_auth(app: Flask) -> None:
             row = dict(existing)
             row['name'] = name
             row['role'] = role
+            row['phone'] = phone
             row['password_hash'] = _hash_password(password)
             row['pending_password_hash'] = ''
             row['email_verified'] = False
@@ -1225,11 +1664,21 @@ def init_auth(app: Flask) -> None:
 
         ensure_firebase_email_user(email, password)
         _sync_profile(row)
-        code, emailed = _issue_code(
-            int(row['id']), email, 'verify', account_password=password,
+        code, delivered, meta = _issue_code(
+            int(row['id']),
+            email,
+            'verify',
+            account_password=password,
+            phone=phone,
         )
         role_label = 'seller' if role == 'sales' else 'worker'
-        if emailed:
+        if meta.get('smsSent'):
+            message = (
+                f'{role_label.capitalize()} account created for {email}. '
+                f'A verification code was sent by SMS to {meta.get("phoneMasked")}. '
+                f'They Sign in with this password, then enter the code.'
+            )
+        elif delivered:
             message = (
                 f'{role_label.capitalize()} account created for {email}. '
                 f'A verification code was emailed to that Gmail. '
@@ -1237,13 +1686,15 @@ def init_auth(app: Flask) -> None:
             )
         else:
             message = (
-                f'{role_label.capitalize()} account created for {email}, but the email '
+                f'{role_label.capitalize()} account created for {email}, but SMS / email '
                 f'could not be delivered. Share the authentication code below — they Sign in, '
                 f'then enter it to finish registering.'
             )
         return jsonify({
             'message': message,
-            'emailSent': emailed,
+            'emailSent': bool(meta.get('emailSent')),
+            'smsSent': bool(meta.get('smsSent')),
+            'phoneMasked': meta.get('phoneMasked'),
             'verificationCode': code,
             'alreadyRegistered': False,
             'user': _public_user(row),
@@ -1289,6 +1740,19 @@ def init_auth(app: Flask) -> None:
                 changed = True
                 if disabled:
                     farm_store.delete_sessions_for_user(int(updated['id']))
+        if 'phone' in body or 'mobile' in body:
+            phone = philsms.normalize_ph_mobile(
+                str(body.get('phone') or body.get('mobile') or ''),
+            )
+            if phone is None and str(body.get('phone') or body.get('mobile') or '').strip():
+                return _json_error(
+                    'Enter a valid Philippine mobile (09XXXXXXXXX).',
+                    400,
+                    'invalid_phone',
+                )
+            if phone != _user_phone(updated):
+                updated['phone'] = phone or ''
+                changed = True
         if not changed:
             return jsonify({
                 'message': 'No changes.',
@@ -1302,6 +1766,8 @@ def init_auth(app: Flask) -> None:
             action.append(f"role={fresh.get('role')}")
         if 'disabled' in body:
             action.append('disabled' if fresh.get('disabled') else 'enabled')
+        if 'phone' in body or 'mobile' in body:
+            action.append(f"phone={fresh.get('phone') or 'cleared'}")
         return jsonify({
             'message': f'Updated {email} ({", ".join(action)}).',
             'user': _public_user(fresh),
@@ -1347,8 +1813,20 @@ def init_auth(app: Flask) -> None:
             })
         else:
             row = _apply_effective_role(row)
-        session = _issue_session(int(row['id']))
-        return jsonify({'user': _public_user(row), 'session': session})
+        if bool(row.get('disabled')):
+            return _json_error(
+                'This account has been disabled. Contact the farm admin.',
+                403,
+                'account_disabled',
+            )
+        # Google sign-in still needs MFA unless this device is trusted (15 days).
+        trusted = _login_with_optional_trust(
+            row,
+            trust_token=_request_device_trust_token(body),
+        )
+        if trusted is not None:
+            return trusted
+        return _start_login_mfa(row)
 
     @app.put('/farm/snapshot')
     def save_farm_snapshot():

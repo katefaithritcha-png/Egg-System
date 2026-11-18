@@ -1,0 +1,14 @@
+CAM LIVE — anti-glare egg exposure
+=================================
+
+Flash CAM (EGG_DEVKIT=0):
+  Serial must show: FW 2026-11-04z VGA ANTI-GLARE
+  CAM egg-exposure aec=52 AEC/AGC=off bright=0
+
+Tune glare: Serial aec45 .. aec60 (lower = less LED bloom)
+
+Laptop (models unchanged):
+  LIVE_SPECULAR_ROLL=1  — highlight-only (not full-frame dark)
+  Glare-heavy SCAN → UNCERTAIN (never false Clean)
+
+LED tip: angle 30–45° off-axis or diffuse the LED.

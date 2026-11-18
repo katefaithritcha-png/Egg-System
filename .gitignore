@@ -47,6 +47,10 @@ app.*.map.json
 # Auth secrets and local mailbox (server-side only)
 backend/.env
 backend/data/
+
+# Published Android binaries (version.json may be committed)
+releases/*.apk
+releases/*.APK
 firmware/esp32_cam_egg_station/secrets.h
 
 # Local logs / dumps

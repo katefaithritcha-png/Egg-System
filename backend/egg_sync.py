@@ -94,8 +94,8 @@ def _firestore_headers() -> dict[str, str]:
         return {'Content-Type': 'application/json'}
 
 
-def firestore_put_egg(row: dict) -> bool:
-    """Create egg_readings/{id}. HTTP 409 = already stored (still success)."""
+def firestore_put_egg(row: dict, *, _from_patch: bool = False) -> bool:
+    """Create egg_readings/{id}. HTTP 409 → PATCH weight/size (not fake success)."""
     creds = _project_key()
     if not creds:
         print('[egg-sync] FIREBASE_PROJECT_ID / FIREBASE_WEB_API_KEY missing', flush=True)
@@ -120,7 +120,14 @@ def firestore_put_egg(row: dict) -> bool:
         return True
     except urllib.error.HTTPError as exc:
         if exc.code == 409:
-            return True
+            # Doc already exists — PATCH grams/size (never treat as synced with 0.01 g).
+            print(
+                f'[egg-sync] Firestore create 409 — patching id={row.get("id", "")[:8]}...',
+                flush=True,
+            )
+            if _from_patch:
+                return False
+            return firestore_patch_egg(row, _from_put=True)
         detail = ''
         try:
             detail = exc.read().decode('utf-8', errors='replace')[:240]
@@ -133,7 +140,7 @@ def firestore_put_egg(row: dict) -> bool:
         return False
 
 
-def firestore_patch_egg(row: dict) -> bool:
+def firestore_patch_egg(row: dict, *, _from_put: bool = False) -> bool:
     """Update weight/size on an existing camera egg."""
     creds = _project_key()
     if not creds:
@@ -165,9 +172,9 @@ def firestore_patch_egg(row: dict) -> bool:
             response.read()
         return True
     except urllib.error.HTTPError as exc:
-        # Missing doc — create instead.
-        if exc.code == 404:
-            return firestore_put_egg(row)
+        # Missing doc — create instead (one hop only; avoids put↔patch loops).
+        if exc.code == 404 and not _from_put:
+            return firestore_put_egg(row, _from_patch=True)
         return False
     except urllib.error.URLError:
         return False
@@ -464,6 +471,10 @@ def attach_weight_to_egg(
         ok = False
     if ok:
         store.mark_synced(rid)
+    else:
+        # Keep pending so sync_once retries (put→409 now patches).
+        store.backoff(rid)
+    # Local RAM always holds the new grams; board attach still succeeds.
     return True
 
 

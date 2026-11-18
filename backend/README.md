@@ -1,41 +1,50 @@
-# Live Inspection Backend
+# Farm PC origin (Cloudflare tunnel target)
 
-This backend receives live egg inspection results from a model inference client and exposes them to the Flutter app. It also hosts the authentication API.
+This process runs **on the farm PC only**. It is not the public product API.
+
+Clients (Flutter + ESP32) talk to Cloudflare:
+
+- UI: `https://egg-system.paghasianjustine.workers.dev`
+- API / camera: `https://egg-farm.eggsorting.site`
+
+cloudflared forwards HTTPS to the **threaded front door on `:8000`**. Inner uvicorn
+on `:8001` is a private helper. Do not open FastAPI `/docs` for normal operation.
 
 ## Run
 
-Full inspection + auth:
+From the repo root (only starter bat):
 
-```bash
-python backend/live_inspection_backend.py
+```bat
+start-egg-farm.bat
 ```
 
-Auth only (no TensorFlow / camera stack):
+That runs `backend\safe-restart-farm.ps1` and starts:
+
+1. Threaded HTTP front on `0.0.0.0:8000` — `/live.jpg`, `/api/frame`, `/api/status`,
+   `/api/gate-cue`, `/metrics`, `/records`, `/weight`, `/reset`, `/health`, `/auth/*`
+2. Inner uvicorn on `127.0.0.1:8001` — remaining helper routes
+3. Cloudflare tunnel + watchdog
+
+## Auth-only (no camera stack)
 
 ```bash
 python backend/auth_server.py
 ```
 
-Copy `backend/.env.example` to `backend/.env` and set seed passwords plus SMTP if you have it. Seed passwords never ship in the Flutter client. If they are omitted, random passwords are generated on first boot and written only to `backend/data/bootstrap_credentials.txt` and the server log.
+Copy `backend/.env.example` to `backend/.env` and set seed passwords plus SMTP if you have it.
 
-**Storage:** Farm auth, sessions, and the farm ledger (production / grading / inventory / sales) are saved in **Firebase Firestore** (`farm_users`, `farm_sessions`, `farm_email_tokens`, `farm_shared`). Egg inspection history stays in `egg_readings`. Set `FIREBASE_PROJECT_ID` and `FIREBASE_WEB_API_KEY` in `.env`, then deploy `backend/firestore.rules`. On first boot, existing `data/auth.sqlite` (if present) is migrated once into Firestore. Without Firebase env vars, the auth API uses in-memory storage (tests / local dry-run only).
+**Storage:** Firebase Firestore for auth/sessions/ledger and `egg_readings`. Set
+`FIREBASE_PROJECT_ID` and `FIREBASE_WEB_API_KEY` in `.env`.
 
-Without SMTP, verification and reset emails are written to `backend/data/outbox/`.
+## Inspection endpoints (via tunnel / Worker)
 
-## Auth endpoints
+- `GET /health`, `GET /metrics`, `GET /records`
+- `GET /live.jpg`, `POST /api/frame`
+- `POST /api/status`, `GET /api/gate-cue`
+- `POST /weight`, `POST /reset`
+- Auth under `/auth/*`
 
-- `POST /auth/signup` - create a worker account and send an email verification link
-- `POST /auth/login` - verify credentials and issue an expiring session
-- `POST /auth/logout` - revoke the current session
-- `GET /auth/me` - return the current user if the session is valid
-- `POST /auth/verify-email` / `GET /auth/verify-email?token=` - confirm email
-- `POST /auth/resend-verification` - send a new verification link
-- `POST /auth/forgot-password` - send an expiring reset link
-- `POST /auth/reset-password` - consume a reset token and set a new password
-- `POST /auth/change-password` - change password for the signed-in user
+## What this is not
 
-## Inspection endpoints
-
-- `GET /metrics` - returns the latest egg counts and status
-- `POST /report` - accepts JSON payloads from the inference client
-- `GET /recent` - returns the recent inference results
+- Not a public FastAPI docs site
+- Not a Cloudflare Worker replacement for OpenCV / YOLO / GATE

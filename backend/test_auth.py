@@ -69,13 +69,28 @@ class AuthTests(unittest.TestCase):
         response = self.client.post('/auth/verify-email', json={'token': token})
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
 
-    def test_passwords_are_hashed_and_not_returned(self) -> None:
-        login = self.client.post(
+    def _login_with_mfa(self, email: str, password: str) -> dict:
+        """Password step + Gmail MFA code → session + 15-day device trust."""
+        step1 = self.client.post(
             '/auth/login',
-            json={'email': 'admin@eggsystem.local', 'password': 'AdminPass1'},
+            json={'email': email, 'password': password},
         )
-        self.assertEqual(login.status_code, 200)
-        payload = login.get_json()
+        self.assertEqual(step1.status_code, 403, step1.get_data(as_text=True))
+        body = step1.get_json() or {}
+        self.assertEqual(body.get('code'), 'mfa_required')
+        self.assertNotIn('session', body)
+        code = body.get('verificationCode') or _outbox_token()
+        step2 = self.client.post('/auth/verify-login', json={'token': code, 'code': code})
+        self.assertEqual(step2.status_code, 200, step2.get_data(as_text=True))
+        payload = step2.get_json() or {}
+        self.assertIn('session', payload)
+        self.assertIn('token', payload['session'])
+        self.assertIn('deviceTrust', payload)
+        self.assertTrue(str((payload.get('deviceTrust') or {}).get('token') or ''))
+        return payload
+
+    def test_passwords_are_hashed_and_not_returned(self) -> None:
+        payload = self._login_with_mfa('admin@eggsystem.local', 'AdminPass1')
         dumped = json.dumps(payload)
         self.assertNotIn('AdminPass1', dumped)
         self.assertNotIn('password_hash', dumped)
@@ -86,6 +101,82 @@ class AuthTests(unittest.TestCase):
         self.assertTrue(str(row['password_hash']).startswith('pbkdf2_sha256$'))
         self.assertNotEqual(row['password_hash'], 'AdminPass1')
 
+    def test_only_gmail_allowed_rejects_other_providers(self) -> None:
+        self.assertTrue(auth._is_real_gmail('worker@gmail.com'))
+        self.assertTrue(auth._is_real_gmail('worker@googlemail.com'))
+        for bad in (
+            'user@yahoo.com',
+            'user@outlook.com',
+            'user@hotmail.com',
+            'user@icloud.com',
+            'user@proton.me',
+            'user@company.com',
+            'user@gmail.com.evil.com',
+            'user@notgmail.com',
+            'user@mail.gmail.com',
+            '@gmail.com',
+            'gmail.com',
+        ):
+            self.assertFalse(auth._is_real_gmail(bad), bad)
+        # AUTH_TESTING still rejects Yahoo etc.; only @eggsystem.local is special.
+        for provider in ('yahoo.com', 'outlook.com', 'hotmail.com'):
+            blocked = self.client.post(
+                '/auth/login',
+                json={'email': f'user@{provider}', 'password': 'AnyPass12'},
+            )
+            self.assertEqual(blocked.status_code, 403, provider)
+            self.assertEqual(blocked.get_json()['code'], 'gmail_required')
+            signup = self.client.post(
+                '/auth/signup',
+                json={
+                    'name': 'Blocked',
+                    'email': f'new@{provider}',
+                    'password': 'AnyPass12',
+                },
+            )
+            self.assertEqual(signup.status_code, 403, provider)
+            self.assertEqual(signup.get_json()['code'], 'gmail_required')
+
+    def test_every_login_requires_mfa_code(self) -> None:
+        step1 = self.client.post(
+            '/auth/login',
+            json={'email': 'admin@eggsystem.local', 'password': 'AdminPass1'},
+        )
+        self.assertEqual(step1.status_code, 403)
+        self.assertEqual(step1.get_json()['code'], 'mfa_required')
+        self.assertTrue(step1.get_json().get('mfaRequired'))
+        self.assertNotIn('session', step1.get_json() or {})
+
+    def test_trusted_device_skips_mfa_for_15_days(self) -> None:
+        first = self._login_with_mfa('admin@eggsystem.local', 'AdminPass1')
+        trust = str((first.get('deviceTrust') or {}).get('token') or '')
+        self.assertTrue(trust)
+        self.assertEqual(int(first.get('mfaIntervalDays') or 0), 15)
+        # Same device trust → password login returns a session with no OTP.
+        again = self.client.post(
+            '/auth/login',
+            json={
+                'email': 'admin@eggsystem.local',
+                'password': 'AdminPass1',
+                'deviceTrustToken': trust,
+            },
+        )
+        self.assertEqual(again.status_code, 200, again.get_data(as_text=True))
+        body = again.get_json() or {}
+        self.assertTrue(body.get('mfaSkipped'))
+        self.assertIn('token', (body.get('session') or {}))
+        # Wrong trust still requires MFA.
+        bad = self.client.post(
+            '/auth/login',
+            json={
+                'email': 'admin@eggsystem.local',
+                'password': 'AdminPass1',
+                'deviceTrustToken': 'not-a-real-trust-token',
+            },
+        )
+        self.assertEqual(bad.status_code, 403)
+        self.assertEqual(bad.get_json()['code'], 'mfa_required')
+
     def test_firebase_password_opens_account_missing_from_farm_db(self) -> None:
         email = 'firebase-only@eggsystem.local'
         with patch('auth.firebase_password_ok', return_value=True):
@@ -93,16 +184,15 @@ class AuthTests(unittest.TestCase):
                 '/auth/login',
                 json={'email': email, 'password': 'Firebase12'},
             )
-        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
-        self.assertEqual(response.get_json()['user']['email'], email)
+        self.assertEqual(response.status_code, 403, response.get_data(as_text=True))
+        self.assertEqual(response.get_json()['code'], 'mfa_required')
         row = auth._user_by_email(email)
         assert row is not None
         self.assertTrue(bool(row.get('email_verified')))
-        again = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'Firebase12'},
-        )
-        self.assertEqual(again.status_code, 200, again.get_data(as_text=True))
+        code = response.get_json().get('verificationCode') or _outbox_token()
+        done = self.client.post('/auth/verify-login', json={'token': code})
+        self.assertEqual(done.status_code, 200, done.get_data(as_text=True))
+        self.assertEqual(done.get_json()['user']['email'], email)
 
     def test_login_rejects_wrong_password(self) -> None:
         response = self.client.post(
@@ -123,12 +213,8 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(blocked.get_json()['code'], 'unverified_email')
         self.assertNotIn('token', json.dumps(blocked.get_json()))
         self._verify_latest()
-        allowed = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'NewUser12'},
-        )
-        self.assertEqual(allowed.status_code, 200)
-        self.assertTrue(allowed.get_json()['user']['emailVerified'])
+        allowed = self._login_with_mfa(email, 'NewUser12')
+        self.assertTrue(allowed['user']['emailVerified'])
 
     def test_signup_returns_verification_code_for_the_app(self) -> None:
         response = self.client.post(
@@ -210,10 +296,15 @@ class AuthTests(unittest.TestCase):
                 'role': 'worker',
             },
         )
-        self.assertEqual(again.status_code, 200)
-        payload = again.get_json()
-        self.assertIn('token', payload['session'])
-        self.assertTrue(payload['user']['emailVerified'])
+        self.assertEqual(again.status_code, 403)
+        body = again.get_json()
+        self.assertEqual(body.get('code'), 'mfa_required')
+        self.assertNotIn('session', body)
+        code = body.get('verificationCode') or _outbox_token()
+        done = self.client.post('/auth/verify-login', json={'token': code})
+        self.assertEqual(done.status_code, 200, done.get_data(as_text=True))
+        self.assertTrue(done.get_json()['user']['emailVerified'])
+        self.assertIn('token', done.get_json()['session'])
 
     def test_verified_signup_with_new_password_keeps_old_login_until_code(self) -> None:
         email = 'reclaim@eggsystem.local'
@@ -231,27 +322,26 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(again.status_code, 200)
         code = again.get_json()['verificationCode']
         self.assertRegex(code, r'^\d{6}$')
-        old_login = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'OldPass12'},
-        )
-        self.assertEqual(old_login.status_code, 200)
+        old_login = self._login_with_mfa(email, 'OldPass12')
+        self.assertIn('session', old_login)
         verify = self.client.post('/auth/verify-email', json={'token': code})
         self.assertEqual(verify.status_code, 200)
-        new_login = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'NewPass12'},
-        )
-        self.assertEqual(new_login.status_code, 200)
-        self.assertEqual(new_login.get_json()['user']['role'], 'worker')
+        new_login = self._login_with_mfa(email, 'NewPass12')
+        self.assertEqual(new_login['user']['role'], 'worker')
 
     def test_login_is_rate_limited(self) -> None:
-        for _ in range(auth.LOGIN_EMAIL_LIMIT):
+        auth.reset_rate_limits_for_tests()
+        # First N-1 failures are 401; the Nth failure may return 429 once the
+        # ceiling is hit in the same request after recording the attempt.
+        for i in range(auth.LOGIN_EMAIL_LIMIT):
             response = self.client.post(
                 '/auth/login',
                 json={'email': 'admin@eggsystem.local', 'password': 'WrongPass1'},
             )
-            self.assertEqual(response.status_code, 401)
+            if i < auth.LOGIN_EMAIL_LIMIT - 1:
+                self.assertEqual(response.status_code, 401)
+            else:
+                self.assertIn(response.status_code, (401, 429))
         blocked = self.client.post(
             '/auth/login',
             json={'email': 'admin@eggsystem.local', 'password': 'AdminPass1'},
@@ -260,11 +350,8 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(blocked.get_json()['code'], 'rate_limited')
 
     def test_sessions_expire(self) -> None:
-        login = self.client.post(
-            '/auth/login',
-            json={'email': 'worker@eggsystem.local', 'password': 'WorkerPass1'},
-        )
-        token = login.get_json()['session']['token']
+        login = self._login_with_mfa('worker@eggsystem.local', 'WorkerPass1')
+        token = login['session']['token']
         import farm_store
         session = farm_store.get_session(auth.hash_token(token))
         assert session is not None
@@ -274,11 +361,8 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(me.status_code, 401)
 
     def test_idle_sessions_expire(self) -> None:
-        login = self.client.post(
-            '/auth/login',
-            json={'email': 'worker@eggsystem.local', 'password': 'WorkerPass1'},
-        )
-        token = login.get_json()['session']['token']
+        login = self._login_with_mfa('worker@eggsystem.local', 'WorkerPass1')
+        token = login['session']['token']
         import farm_store
         session = farm_store.get_session(auth.hash_token(token))
         assert session is not None
@@ -311,12 +395,8 @@ class AuthTests(unittest.TestCase):
         email = 'reset-user@eggsystem.local'
         self._signup(email, 'OldPass12')
         self._verify_latest()
-        login = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'OldPass12'},
-        )
-        self.assertEqual(login.status_code, 200)
-        old_token = login.get_json()['session']['token']
+        login = self._login_with_mfa(email, 'OldPass12')
+        old_token = login['session']['token']
         self.client.post('/auth/forgot-password', json={'email': email})
         token = _outbox_token()
         reset = self.client.post(
@@ -327,11 +407,8 @@ class AuthTests(unittest.TestCase):
         stale = self.client.get('/auth/me', headers={'Authorization': f'Bearer {old_token}'})
         self.assertEqual(stale.status_code, 401)
         auth.reset_rate_limits_for_tests()
-        new_login = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'FreshPass9'},
-        )
-        self.assertEqual(new_login.status_code, 200)
+        new_login = self._login_with_mfa(email, 'FreshPass9')
+        self.assertIn('session', new_login)
 
     def test_forgot_password_does_not_reveal_accounts(self) -> None:
         known = self.client.post(
@@ -350,11 +427,8 @@ class AuthTests(unittest.TestCase):
         email = 'change-user@eggsystem.local'
         self._signup(email, 'WorkerPass1')
         self._verify_latest()
-        login = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'WorkerPass1'},
-        )
-        token = login.get_json()['session']['token']
+        login = self._login_with_mfa(email, 'WorkerPass1')
+        token = login['session']['token']
         denied = self.client.post(
             '/auth/change-password',
             json={'currentPassword': 'NopePass1', 'newPassword': 'Changed99'},
@@ -373,11 +447,8 @@ class AuthTests(unittest.TestCase):
             json={'email': email, 'password': 'WorkerPass1'},
         )
         self.assertEqual(old.status_code, 401)
-        fresh = self.client.post(
-            '/auth/login',
-            json={'email': email, 'password': 'Changed99'},
-        )
-        self.assertEqual(fresh.status_code, 200)
+        fresh = self._login_with_mfa(email, 'Changed99')
+        self.assertIn('session', fresh)
 
 
 if __name__ == '__main__':

@@ -3,6 +3,12 @@ import 'package:flutter/foundation.dart';
 import 'offline_store.dart';
 
 /// Cloudflare-only farm API. No localhost / LAN bases for clients.
+///
+/// Public stack:
+///   UI  → https://egg-system.paghasianjustine.workers.dev  (Worker)
+///   API → same-origin Worker proxy and/or
+///         https://egg-farm.eggsorting.site                 (Tunnel)
+/// Farm PC origin stays private behind cloudflared (not a user-facing FastAPI).
 class ApiConfig {
   /// Public Workers UI (same-origin proxies API when FARM_ORIGIN is set).
   static const String workersFarmUrl =
@@ -28,7 +34,9 @@ class ApiConfig {
         (base.host.endsWith('workers.dev') ||
             base.host.endsWith('trycloudflare.com') ||
             base.host.endsWith('eggsorting.com') ||
-            base.host.endsWith('eggsorting.site'))) {
+            base.host.endsWith('eggsorting.site') ||
+            base.host == 'smartsort.site' ||
+            base.host == 'www.smartsort.site')) {
       return '${base.scheme}://${base.host}';
     }
     return null;
@@ -37,16 +45,23 @@ class ApiConfig {
   /// True when the browser page is HTTPS public hosting.
   static bool get isHostedHttpsWeb => hostedOrigin != null;
 
-  /// Auth / metrics / camera API base — Cloudflare only.
+  /// Auth / metrics / camera API base — Cloudflare only (Worker or tunnel).
+  /// Use Worker same-origin when hosted: egg-farm.eggsorting.site DNS may be
+  /// parked/broken (Namecheap whois). Worker proxies to FARM_ORIGIN.
   static String get apiBaseUrl {
-    if (isHostedHttpsWeb) {
-      return hostedOrigin!;
+    final String? hosted = hostedOrigin;
+    if (hosted != null) {
+      return hosted;
     }
     if (sharedFarmUrl.startsWith('https://')) {
       return sharedFarmUrl;
     }
     return farmTunnelUrl;
   }
+
+  /// Live JPEG/MJPEG base — named tunnel direct.
+  /// Worker free-tier 429 was blacking Live even while CAM push stayed healthy.
+  static String get liveCamBaseUrl => farmTunnelUrl;
 
   static bool isInsecureLanUrl(String url) {
     final String u = url.toLowerCase();

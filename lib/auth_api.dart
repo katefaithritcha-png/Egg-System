@@ -3,11 +3,21 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 class AuthException implements Exception {
-  AuthException(this.message, {this.code, this.verificationCode});
+  AuthException(
+    this.message, {
+    this.code,
+    this.verificationCode,
+    this.mfaRequired = false,
+    this.smsSent = false,
+    this.phoneMasked,
+  });
 
   final String message;
   final String? code;
   final String? verificationCode;
+  final bool mfaRequired;
+  final bool smsSent;
+  final String? phoneMasked;
 
   bool get isUnauthorized =>
       code == 'unauthorized' || code == 'invalid_credentials';
@@ -17,7 +27,15 @@ class AuthException implements Exception {
       code == 'unverified' ||
       code == 'unverified_email';
 
-  bool get isMfaRequired => code == 'mfa_required';
+  bool get isMfaRequired {
+    if (mfaRequired || code == 'mfa_required') {
+      return true;
+    }
+    // Fallback when proxies strip `code` but keep the MFA message text.
+    final String lower = message.toLowerCase();
+    return lower.contains('6-digit') &&
+        (lower.contains('sign') || lower.contains('gmail'));
+  }
 
   @override
   String toString() => message;
@@ -45,11 +63,41 @@ class AuthSession {
   final int idleTimeoutSeconds;
 }
 
+class AuthDeviceTrust {
+  const AuthDeviceTrust({
+    required this.token,
+    this.expiresAt,
+    this.intervalDays = 15,
+  });
+
+  factory AuthDeviceTrust.fromJson(Map<String, dynamic> json) {
+    final String? rawExpiry = json['expiresAt'] as String?;
+    return AuthDeviceTrust(
+      token: json['token'] as String? ?? '',
+      expiresAt: DateTime.tryParse(rawExpiry ?? '')?.toUtc(),
+      intervalDays: (json['intervalDays'] as num?)?.toInt() ?? 15,
+    );
+  }
+
+  final String token;
+  final DateTime? expiresAt;
+  final int intervalDays;
+}
+
 class AuthLoginResult {
-  const AuthLoginResult({required this.user, required this.session});
+  const AuthLoginResult({
+    required this.user,
+    required this.session,
+    this.deviceTrust,
+    this.mfaIntervalDays = 15,
+    this.mfaSkipped = false,
+  });
 
   final Map<String, dynamic> user;
   final AuthSession session;
+  final AuthDeviceTrust? deviceTrust;
+  final int mfaIntervalDays;
+  final bool mfaSkipped;
 }
 
 class AuthMailResult {
@@ -59,6 +107,8 @@ class AuthMailResult {
     this.session,
     this.verificationCode,
     this.emailSent = false,
+    this.smsSent = false,
+    this.phoneMasked,
     this.mfaRequired = false,
   });
 
@@ -67,6 +117,8 @@ class AuthMailResult {
   final AuthSession? session;
   final String? verificationCode;
   final bool emailSent;
+  final bool smsSent;
+  final String? phoneMasked;
   final bool mfaRequired;
 
   bool get signedIn =>
@@ -95,11 +147,16 @@ class AuthApi {
         body = Map<String, dynamic>.from(parsed);
       }
     } catch (_) {}
+    final Object? rawCode = body['code'];
+    final Object? rawVerify = body['verificationCode'] ?? body['token'];
     return AuthException(
       body['error'] as String? ?? 'Request failed (${response.statusCode})',
-      code: body['code'] as String?,
-      verificationCode: body['verificationCode'] as String? ??
-          body['token'] as String?,
+      code: rawCode?.toString(),
+      verificationCode: rawVerify?.toString(),
+      mfaRequired: body['mfaRequired'] == true ||
+          rawCode?.toString() == 'mfa_required',
+      smsSent: body['smsSent'] == true,
+      phoneMasked: body['phoneMasked']?.toString(),
     );
   }
 
@@ -126,9 +183,15 @@ class AuthApi {
         code: body['code'] as String?,
       );
     }
+    final Object? trustRaw = body['deviceTrust'];
     return AuthLoginResult(
       user: Map<String, dynamic>.from(user),
       session: AuthSession.fromJson(Map<String, dynamic>.from(session)),
+      deviceTrust: trustRaw is Map
+          ? AuthDeviceTrust.fromJson(Map<String, dynamic>.from(trustRaw))
+          : null,
+      mfaIntervalDays: (body['mfaIntervalDays'] as num?)?.toInt() ?? 15,
+      mfaSkipped: body['mfaSkipped'] == true,
     );
   }
 
@@ -144,6 +207,8 @@ class AuthApi {
       verificationCode: body['verificationCode'] as String? ??
           body['token'] as String?,
       emailSent: body['emailSent'] == true,
+      smsSent: body['smsSent'] == true,
+      phoneMasked: body['phoneMasked'] as String?,
       mfaRequired: body['mfaRequired'] == true || body['code'] == 'mfa_required',
     );
   }
@@ -151,14 +216,18 @@ class AuthApi {
   Future<AuthLoginResult> login({
     required String email,
     required String password,
+    String? deviceTrustToken,
   }) async {
     final http.Response response = await http
         .post(
           _uri('/auth/login'),
           headers: _jsonHeaders(),
-          body: jsonEncode(
-            <String, String>{'email': email, 'password': password},
-          ),
+          body: jsonEncode(<String, String>{
+            'email': email,
+            'password': password,
+            if (deviceTrustToken != null && deviceTrustToken.isNotEmpty)
+              'deviceTrustToken': deviceTrustToken,
+          }),
         )
         .timeout(const Duration(seconds: 45));
     return _loginResult(_object(response));
@@ -235,6 +304,7 @@ class AuthApi {
     required String idToken,
     required String role,
     required bool setRole,
+    String? deviceTrustToken,
   }) async {
     final http.Response response = await http.post(
       _uri('/auth/firebase-login'),
@@ -243,6 +313,8 @@ class AuthApi {
         'idToken': idToken,
         'role': role,
         'setRole': setRole,
+        if (deviceTrustToken != null && deviceTrustToken.isNotEmpty)
+          'deviceTrustToken': deviceTrustToken,
       }),
     );
     return _loginResult(_object(response));
@@ -290,10 +362,18 @@ class AuthApi {
   }
 
   Future<List<Map<String, dynamic>>> listUsers(String token) async {
-    final http.Response response = await http.get(
+    http.Response response = await http.get(
       _uri('/auth/users'),
       headers: _jsonHeaders(token),
     );
+    // One retry — farm front door can 502 briefly when CAM/TF is busy.
+    if (response.statusCode == 502 || response.statusCode == 503) {
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      response = await http.get(
+        _uri('/auth/users'),
+        headers: _jsonHeaders(token),
+      );
+    }
     final Map<String, dynamic> body = _object(response);
     final Object? raw = body['users'];
     if (raw is! List) {
@@ -311,18 +391,29 @@ class AuthApi {
     required String name,
     required String email,
     required String password,
+    required String phone,
     required String role,
   }) async {
-    final http.Response response = await http.post(
+    final Map<String, String> body = <String, String>{
+      'name': name,
+      'email': email,
+      'password': password,
+      'phone': phone,
+      'role': role,
+    };
+    http.Response response = await http.post(
       _uri('/auth/admin/create-user'),
       headers: _jsonHeaders(token),
-      body: jsonEncode(<String, String>{
-        'name': name,
-        'email': email,
-        'password': password,
-        'role': role,
-      }),
+      body: jsonEncode(body),
     );
+    if (response.statusCode == 502 || response.statusCode == 503) {
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      response = await http.post(
+        _uri('/auth/admin/create-user'),
+        headers: _jsonHeaders(token),
+        body: jsonEncode(body),
+      );
+    }
     return _mailResult(_object(response));
   }
 
