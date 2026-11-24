@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+date: Thu, 29 Oct 2026 12:08:36 GMT
+server: uvicorn
+access-control-allow-origin: *
+access-control-expose-headers: X-Egg-Frame, X-Frame-Age-Ms
+cache-control: no-store, no-cache, must-revalidate, max-age=0
+pragma: no-cache
+expires: 0
+x-egg-frame: hold
+x-frame-age-ms: 21828
+content-length: 2032
+content-type: image/jpeg
+vary: Origin
+

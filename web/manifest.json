@@ -1,11 +1,11 @@
 {
-    "name": "Egg Sorting",
-    "short_name": "Egg Sorting",
+    "name": "SmartSort",
+    "short_name": "SmartSort",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
     "theme_color": "#0175C2",
-    "description": "Egg Sorting farm operations app.",
+    "description": "SmartSort farm operations app.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

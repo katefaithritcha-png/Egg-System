@@ -9,12 +9,16 @@ class LiveCamMjpeg extends StatefulWidget {
     super.key,
     required this.streamUrl,
     this.pollSnapshots = false,
+    this.exposure = 1.0,
   });
 
   final String streamUrl;
 
   /// Worker dashboard refreshes single JPEGs from /live.jpg.
   final bool pollSnapshots;
+
+  /// Display-only light slider (native fallback). 1.0 = backend default.
+  final double exposure;
 
   @override
   State<LiveCamMjpeg> createState() => _LiveCamMjpegState();
@@ -67,7 +71,9 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
       final HttpClient client = HttpClient();
       _client = client;
       try {
-        final HttpClientRequest req = await client.getUrl(Uri.parse(_snapshotUrl));
+        final HttpClientRequest req = await client.getUrl(
+          Uri.parse(_snapshotUrl),
+        );
         final HttpClientResponse res = await req.close().timeout(
           const Duration(seconds: 4),
         );
@@ -128,7 +134,9 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
               if (start > 0) buf = buf.sublist(start);
               break;
             }
-            final Uint8List jpg = Uint8List.fromList(buf.sublist(start, end + 2));
+            final Uint8List jpg = Uint8List.fromList(
+              buf.sublist(start, end + 2),
+            );
             buf = buf.sublist(end + 2);
             final int now = DateTime.now().microsecondsSinceEpoch;
             // Cap paint to ~50 ms (20 fps) — smoother than 33 ms decode spam.
@@ -156,12 +164,26 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
         ),
       );
     }
+    final Widget frame = Image.memory(
+      jpg,
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+      filterQuality:
+          FilterQuality.none, // exact pixels — no soft upscale “filter”
+    );
+    final double x = widget.exposure.clamp(0.55, 1.60);
+    if ((x - 1.0).abs() < 0.005) {
+      return SizedBox.expand(child: frame);
+    }
     return SizedBox.expand(
-      child: Image.memory(
-        jpg,
-        fit: BoxFit.contain,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.none, // exact pixels — no soft upscale “filter”
+      child: ColorFiltered(
+        colorFilter: ColorFilter.matrix(<double>[
+          x, 0, 0, 0, 0, //
+          0, x, 0, 0, 0, //
+          0, 0, x, 0, 0, //
+          0, 0, 0, 1, 0,
+        ]),
+        child: frame,
       ),
     );
   }

@@ -8,16 +8,19 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
 import smtplib
+import threading
 import time
+import zipfile
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 
 import farm_store
 import philsms
@@ -50,7 +53,11 @@ def _load_env_file() -> None:
         key, value = line.split('=', 1)
         key = key.strip()
         value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
+        if not key:
+            continue
+        # Always refresh PhilSMS credentials from disk so token rotations apply
+        # on process start even if the parent shell already exported old values.
+        if key.startswith('PHILSMS_') or key not in os.environ:
             os.environ[key] = value
 
 
@@ -61,7 +68,9 @@ LOGIN_EMAIL_LIMIT = int(os.environ.get('AUTH_LOGIN_EMAIL_LIMIT', '20'))
 _LOGIN_WINDOW_SECONDS = int(os.environ.get('AUTH_LOGIN_WINDOW_SECONDS', '600'))
 _PBKDF2_ITERATIONS = int(os.environ.get('AUTH_PBKDF2_ITERATIONS', '120000'))
 _SESSION_TTL = int(os.environ.get('AUTH_SESSION_TTL_SECONDS', '43200'))
-_SESSION_IDLE = int(os.environ.get('AUTH_SESSION_IDLE_SECONDS', '1800'))
+# Default idle = full session TTL. A short idle (e.g. 30m) logged users out on
+# hard refresh after a backgrounded browser tab throttled the heartbeat.
+_SESSION_IDLE = int(os.environ.get('AUTH_SESSION_IDLE_SECONDS', str(_SESSION_TTL)))
 _VERIFY_TTL = int(os.environ.get('AUTH_VERIFY_TTL_SECONDS', '3600'))
 _RESET_TTL = int(os.environ.get('AUTH_RESET_TTL_SECONDS', '3600'))
 # After a successful MFA code, skip OTP on this device for 15 days (default).
@@ -396,6 +405,54 @@ def _user_phone(row: dict | None) -> str | None:
     )
 
 
+def _sms_delivery_help(detail: str | None) -> str:
+    """Turn PhilSMS API errors into a short operator-facing hint."""
+    text = str(detail or '').strip()
+    low = text.lower()
+    if not text or text in ('send_failed', 'not_configured'):
+        return philsms.setup_hint(text)
+    if 'not authorized' in low or 'sender id' in low:
+        return philsms.setup_hint(text)
+    if 'unauthenticated' in low:
+        return 'PhilSMS API token was rejected. Update PHILSMS_API_TOKEN in backend/.env.'
+    if 'balance' in low or 'credit' in low:
+        return 'PhilSMS balance is too low. Top up at https://dashboard.philsms.com.'
+    if text == 'phone_required' or 'invalid_phone' in low:
+        return 'Add a valid Philippine mobile (09XXXXXXXXX) for this SMS account.'
+    return f'PhilSMS error: {text[:160]}'
+
+
+def _philsms_otp_payload() -> dict:
+    snap = philsms.status_snapshot()
+    return {
+        'philsmsConfigured': bool(snap.get('configured')),
+        'philsmsReachable': bool(snap.get('ok')),
+        'philsmsAuthenticated': bool(snap.get('authenticated')),
+        'philsmsSenderId': snap.get('senderId') or philsms._sender_id(),
+        'philsmsSenderAuthorized': snap.get('senderAuthorized'),
+        'philsmsReady': bool(snap.get('ready')),
+        'philsmsDetail': snap.get('detail') or snap.get('lastDetail'),
+        'philsmsBase': snap.get('base') or philsms._configured_base(),
+        'philsmsBalance': snap.get('balance'),
+        'philsmsSetupHint': snap.get('setupHint'),
+        'philsmsSetupSteps': snap.get('setupSteps') or [],
+        'philsmsDashboardUrl': snap.get('dashboardUrl') or 'https://dashboard.philsms.com',
+    }
+
+
+def _normalize_otp_channel(raw: object | None) -> str:
+    channel = str(raw or 'gmail').strip().lower()
+    return 'sms' if channel == 'sms' else 'gmail'
+
+
+def _user_otp_channel(row: dict | None) -> str:
+    if not row:
+        return 'gmail'
+    return _normalize_otp_channel(
+        row.get('otp_channel') or row.get('otpChannel'),
+    )
+
+
 def _public_user(row: dict) -> dict:
     email = str(row.get('email') or '').strip().lower()
     phone = _user_phone(row)
@@ -405,6 +462,7 @@ def _public_user(row: dict) -> dict:
         'email': email or row.get('email'),
         'phone': phone,
         'phoneMasked': philsms.mask_ph_mobile(phone),
+        'otpChannel': _user_otp_channel(row),
         'role': _effective_role(email, str(row.get('role') or 'worker')),
         'assignedZone': row.get('assigned_zone') or row.get('assignedZone') or 'Farm',
         'emailVerified': bool(row.get('email_verified')),
@@ -445,7 +503,12 @@ def _issue_session(user_id: int) -> dict:
 
 
 def _issue_device_trust(user_id: int, email: str) -> dict:
-    """Mint a 15-day device trust so the next logins skip MFA on this device."""
+    """Mint a fixed 15-day device trust after a successful login code.
+
+    Policy: each user enters an OTP once on a device, then skips OTP on that
+    device until expires_at. expires_at does not slide on later logins — after
+    15 days they must enter a new code.
+    """
     token = secrets.token_urlsafe(32)
     now = _utcnow()
     expires = _iso(now + timedelta(seconds=_MFA_TRUST_TTL))
@@ -458,6 +521,7 @@ def _issue_device_trust(user_id: int, email: str) -> dict:
             'created_at': seen,
             'expires_at': expires,
             'last_seen_at': seen,
+            'interval_days': _MFA_TRUST_DAYS,
         })
     except Exception as exc:  # noqa: BLE001
         # Never turn a successful MFA into HTTP 500.
@@ -503,7 +567,11 @@ def _request_device_trust_token(body: dict | None = None) -> str:
 
 
 def _login_with_optional_trust(row: dict, *, trust_token: str = '') -> tuple | None:
-    """If a valid 15-day trust token is present, issue a session (no OTP)."""
+    """If a valid (unexpired) 15-day trust token is present, issue a session (no OTP).
+
+    last_seen_at updates for audit only — expires_at stays fixed so every user
+    must enter a fresh login code again after 15 days.
+    """
     trust = _device_trust_row(trust_token)
     if trust is None:
         return None
@@ -513,6 +581,7 @@ def _login_with_optional_trust(row: dict, *, trust_token: str = '') -> tuple | N
     user_email = str(row.get('email') or '').strip().lower()
     if trust_email and user_email and trust_email != user_email:
         return None
+    # Do not extend expires_at — 15-day window starts at MFA success only.
     trust['last_seen_at'] = _iso(_utcnow())
     try:
         farm_store.save_device_trust(trust)
@@ -600,6 +669,8 @@ def _revoke_sessions(user_id: int) -> None:
 def _smtp_send(host: str, user: str, password: str, message: EmailMessage) -> None:
     import ssl
 
+    # Keep SMTP snappy so auth buttons are not blocked on mail RTT.
+    smtp_timeout = int(os.environ.get('SMTP_TIMEOUT_SECONDS', '12') or '12')
     configured = int(os.environ.get('SMTP_PORT', '587') or '587')
     ports = [configured] + [port for port in (587, 465) if port != configured]
     last_error: Exception | None = None
@@ -610,7 +681,7 @@ def _smtp_send(host: str, user: str, password: str, message: EmailMessage) -> No
                 with smtplib.SMTP_SSL(
                     host,
                     port,
-                    timeout=30,
+                    timeout=smtp_timeout,
                     context=ctx,
                     local_hostname='localhost',
                 ) as smtp:
@@ -618,7 +689,12 @@ def _smtp_send(host: str, user: str, password: str, message: EmailMessage) -> No
                     smtp.login(user, password)
                     smtp.send_message(message)
                 return
-            with smtplib.SMTP(host, port, timeout=30, local_hostname='localhost') as smtp:
+            with smtplib.SMTP(
+                host,
+                port,
+                timeout=smtp_timeout,
+                local_hostname='localhost',
+            ) as smtp:
                 smtp.ehlo()
                 smtp.starttls(context=ctx)
                 smtp.ehlo()
@@ -667,26 +743,15 @@ def _deliver_code(email: str, purpose: str, code: str) -> bool:
     message['Subject'] = subject
     message['From'] = sender
     message['To'] = email
+    # Plain text only — no HTML multipart (Gmail / clients show this as-is).
     message.set_content(
         'Egg System\n\n'
         f'Your verification code is: {code}\n\n'
         f'Enter this 6-digit code in the app to {action}.\n'
         'It expires in one hour.\n\n'
-        'If you did not request this, ignore this email.\n'
-    )
-    message.add_alternative(
-        (
-            '<html><body style="font-family:Arial,sans-serif;line-height:1.5">'
-            '<p>Egg System</p>'
-            f'<p>Your verification code is:</p>'
-            f'<p style="font-size:28px;letter-spacing:6px;font-weight:bold">{code}</p>'
-            f'<p>Enter this code in the app to {action}. '
-            'It expires in one hour.</p>'
-            '<p style="color:#666">If you did not request this, '
-            'ignore this email.</p>'
-            '</body></html>'
-        ),
-        subtype='html',
+        'If you did not request this, ignore this email.\n',
+        subtype='plain',
+        charset='utf-8',
     )
     try:
         _smtp_send(host, user, password, message)
@@ -704,6 +769,36 @@ def _deliver_code(email: str, purpose: str, code: str) -> bool:
         return False
 
 
+def _send_otp_now(
+    *,
+    email: str,
+    purpose: str,
+    code: str,
+    otp_channel: str,
+    sms_phone: str | None,
+    account_password: str | None,
+) -> tuple[bool, bool, bool, str]:
+    """Deliver one OTP. Returns (sms_ok, emailed, firebase_ok, sms_detail)."""
+    sms_ok = False
+    sms_detail = ''
+    smtp_ok = False
+    firebase_ok = False
+    if otp_channel == 'sms':
+        if sms_phone:
+            sms_ok, sms_detail = philsms.send_otp(sms_phone, code, purpose=purpose)
+        else:
+            sms_detail = 'phone_required'
+    else:
+        smtp_ok = _deliver_code(email, purpose, code)
+        if purpose == 'verify' and account_password:
+            firebase_ok = send_firebase_email_verification(
+                email,
+                account_password,
+            )
+    emailed = smtp_ok or firebase_ok
+    return sms_ok, emailed, firebase_ok, sms_detail
+
+
 def _issue_code(
     user_id: int,
     email: str,
@@ -712,8 +807,15 @@ def _issue_code(
     replace: bool = True,
     account_password: str | None = None,
     phone: str | None = None,
+    channel: str | None = None,
+    defer_delivery: bool = False,
 ) -> tuple[str, bool, dict]:
-    """Create a code, deliver via PhilSMS and/or Gmail. Returns (code, delivered, meta)."""
+    """Create a code and deliver by exactly one channel: gmail or sms.
+
+    When defer_delivery=True (login MFA), the HTTP response returns immediately
+    and SMS/email is sent on a background thread so the Login button is not stuck.
+    """
+    otp_channel = _normalize_otp_channel(channel)
     code = f'{secrets.randbelow(1_000_000):06d}'
     ttl = _RESET_TTL if purpose == 'reset' else _VERIFY_TTL
     expires = _iso(_utcnow() + timedelta(seconds=ttl))
@@ -730,48 +832,104 @@ def _issue_code(
     write_verification_record(email, code_hash=hash_token(code), expires_at=expires, purpose=purpose)
 
     sms_phone = philsms.normalize_ph_mobile(phone)
-    sms_ok = False
-    if sms_phone:
-        sms_ok, _sms_detail = philsms.send_otp(sms_phone, code, purpose=purpose)
 
-    smtp_ok = _deliver_code(email, purpose, code)
-    firebase_ok = False
-    # Firebase verification links are for first-time signup only — not login MFA.
-    if purpose == 'verify' and account_password:
-        firebase_ok = send_firebase_email_verification(
-            email,
-            account_password,
-        )
-    emailed = smtp_ok or firebase_ok
-    delivered = sms_ok or emailed
+    if (
+        defer_delivery
+        and os.environ.get('AUTH_TESTING') != '1'
+        and not (otp_channel == 'sms' and sms_phone is None)
+    ):
+        def _bg() -> None:
+            try:
+                sms_ok, emailed, firebase_ok, sms_detail = _send_otp_now(
+                    email=email,
+                    purpose=purpose,
+                    code=code,
+                    otp_channel=otp_channel,
+                    sms_phone=sms_phone,
+                    account_password=account_password,
+                )
+                delivered = sms_ok if otp_channel == 'sms' else emailed
+                if not delivered:
+                    print(
+                        f'[auth] WARNING: deferred OTP failed for {email} '
+                        f'(channel={otp_channel}, SMS={sms_ok}:{sms_detail}, '
+                        f'email={emailed}, Firebase={firebase_ok}, purpose={purpose})',
+                    )
+                else:
+                    print(
+                        f'[auth] deferred OTP delivered for {email} '
+                        f'(channel={otp_channel}, purpose={purpose})',
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(f'[auth] deferred OTP crash for {email}: {exc}')
+
+        threading.Thread(target=_bg, daemon=True, name=f'otp-{purpose}').start()
+        return code, True, {
+            'emailSent': otp_channel != 'sms',
+            'smsSent': otp_channel == 'sms',
+            'phoneMasked': philsms.mask_ph_mobile(sms_phone),
+            'otpChannel': otp_channel,
+            'smsDetail': None,
+            'otpDeliveryPending': True,
+        }
+
+    sms_ok, emailed, firebase_ok, sms_detail = _send_otp_now(
+        email=email,
+        purpose=purpose,
+        code=code,
+        otp_channel=otp_channel,
+        sms_phone=sms_phone,
+        account_password=account_password,
+    )
+    delivered = sms_ok if otp_channel == 'sms' else emailed
     meta = {
         'emailSent': emailed,
         'smsSent': sms_ok,
         'phoneMasked': philsms.mask_ph_mobile(sms_phone),
+        'otpChannel': otp_channel,
+        'smsDetail': sms_detail or None,
+        'otpDeliveryPending': False,
     }
-    if not delivered and purpose in ('verify', 'login'):
+    if not delivered and purpose in ('verify', 'login', 'reset'):
         print(
             f'[auth] WARNING: no OTP reached {email} '
-            f'(SMS={sms_ok}, SMTP={smtp_ok}, Firebase={firebase_ok}, purpose={purpose})',
+            f'(channel={otp_channel}, SMS={sms_ok}:{sms_detail}, '
+            f'email={emailed}, Firebase={firebase_ok}, purpose={purpose})',
         )
     return code, delivered, meta
 
 
 def _start_login_mfa(row: dict, *, account_password: str | None = None) -> tuple:
-    """Password/Google step OK — require SMS + Gmail OTP before session."""
+    """Password/Google step OK — require OTP on the user's registered channel."""
+    del account_password  # login MFA never sends Firebase signup links
     email = str(row.get('email') or '').strip().lower()
+    channel = _user_otp_channel(row)
     phone = _user_phone(row)
+    if channel == 'sms' and phone is None:
+        return _json_error(
+            'Password OK, but this SMS account has no Philippine mobile. '
+            'Ask admin to add 09XXXXXXXXX, then try again.',
+            503,
+            'phone_required',
+            mfaRequired=True,
+            email=email,
+            otpChannel=channel,
+        )
+    # Defer SMS/email so Login returns MFA UI immediately.
     code, _delivered, meta = _issue_code(
         int(row['id']),
         email,
         'login',
-        account_password=None,  # never send Firebase signup link for login MFA
+        account_password=None,
         phone=phone,
+        channel=channel,
+        defer_delivery=True,
     )
     extra = {
         **meta,
         'mfaRequired': True,
         'email': email,
+        'otpChannel': channel,
     }
     if (
         os.environ.get('AUTH_TESTING') == '1'
@@ -779,53 +937,19 @@ def _start_login_mfa(row: dict, *, account_password: str | None = None) -> tuple
     ):
         extra['verificationCode'] = code
 
-    sms_ok = bool(meta.get('smsSent'))
-    email_ok = bool(meta.get('emailSent'))
-    if os.environ.get('AUTH_TESTING') != '1':
-        # Prefer dual-channel OTP. If SMS is down but Gmail arrived, still allow MFA
-        # (PhilSMS sender-id approval often blocks SMS while SMTP works).
-        if phone is None:
-            return _json_error(
-                'Password OK, but this account has no Philippine mobile for SMS OTP. '
-                'Add a 09XXXXXXXXX number (Account Management or AUTH_ADMIN_PHONE), then try again.',
-                503,
-                'phone_required',
-                **extra,
-            )
-        if not sms_ok and not email_ok:
-            return _json_error(
-                'Password OK, but OTP delivery failed for SMS (PhilSMS) and Gmail (SMTP). '
-                'Fix PhilSMS sender ID / SMTP, then try again.',
-                503,
-                'otp_delivery_failed',
-                **extra,
-            )
-        if not sms_ok and email_ok:
-            return _json_error(
-                f'SMS OTP failed (check PhilSMS Sender ID). Enter the 6-digit code sent to {email} (Gmail). '
-                f'This device will stay trusted for {_MFA_TRUST_DAYS} days.',
-                403,
-                'mfa_required',
-                mfaIntervalDays=_MFA_TRUST_DAYS,
-                smsWarning=True,
-                **extra,
-            )
-        if sms_ok and not email_ok:
-            dest = meta.get('phoneMasked') or 'your phone'
-            return _json_error(
-                f'Gmail OTP failed. Enter the 6-digit code sent by SMS to {dest}. '
-                f'This device will stay trusted for {_MFA_TRUST_DAYS} days.',
-                403,
-                'mfa_required',
-                mfaIntervalDays=_MFA_TRUST_DAYS,
-                emailWarning=True,
-                **extra,
-            )
-
-    dest = meta.get('phoneMasked') or 'your phone'
+    if channel == 'sms':
+        dest = meta.get('phoneMasked') or 'your phone'
+        prompt = (
+            f'Enter the 6-digit code sent by SMS to {dest}. '
+            f'This device will stay trusted for {_MFA_TRUST_DAYS} days.'
+        )
+    else:
+        prompt = (
+            f'Enter the 6-digit code sent to {email}. '
+            f'This device will stay trusted for {_MFA_TRUST_DAYS} days.'
+        )
     return _json_error(
-        f'Enter the 6-digit code sent to {dest} (SMS) and {email} (Gmail). '
-        f'This device will stay trusted for {_MFA_TRUST_DAYS} days.',
+        prompt,
         403,
         'mfa_required',
         mfaIntervalDays=_MFA_TRUST_DAYS,
@@ -840,6 +964,7 @@ def _signup_mail_payload(
     *,
     sms_sent: bool = False,
     phone_masked: str | None = None,
+    otp_channel: str = 'gmail',
 ) -> dict:
     """OTP delivery receipt. Codes only echoed for tests / explicit debug."""
     payload: dict = {
@@ -847,6 +972,7 @@ def _signup_mail_payload(
         'emailSent': emailed,
         'smsSent': sms_sent,
         'phoneMasked': phone_masked,
+        'otpChannel': _normalize_otp_channel(otp_channel),
     }
     expose = (
         os.environ.get('AUTH_TESTING') == '1'
@@ -1021,8 +1147,9 @@ def _consume_code(token: str, *, apply_pending: bool, sign_in: bool = False):
             'session': session,
             'mfaIntervalDays': _MFA_TRUST_DAYS,
         }
-        # Login MFA success trusts this device for 15 days (no OTP until then).
-        if purpose == 'login':
+        # Successful sign-in code (login MFA or first verify) trusts this device
+        # for 15 days so the next password login can skip OTP.
+        if purpose in ('login', 'verify'):
             try:
                 payload['deviceTrust'] = _issue_device_trust(
                     int(fresh['id']),
@@ -1073,7 +1200,6 @@ def init_auth(app: Flask) -> None:
             and os.environ.get('SMTP_USER', '').strip()
             and os.environ.get('SMTP_PASSWORD', '').replace(' ', '')
         )
-        sms_ping = philsms.ping()
         return jsonify({
             'ok': True,
             'service': 'egg-system-auth',
@@ -1082,11 +1208,10 @@ def init_auth(app: Flask) -> None:
             'soleAdmin': _sole_admin_email(),
             'otp': {
                 'gmailSmtpConfigured': smtp_ready,
-                'philsmsConfigured': philsms.is_configured(),
-                'philsmsReachable': bool(sms_ping.get('ok')),
-                'philsmsDetail': sms_ping.get('detail'),
-                'philsmsBase': sms_ping.get('base') or philsms._configured_base(),
-                'dualChannel': True,
+                'primaryChannel': 'gmail',
+                **_philsms_otp_payload(),
+                'channels': ['gmail', 'sms'],
+                'dualChannel': False,
             },
         })
 
@@ -1113,6 +1238,7 @@ def init_auth(app: Flask) -> None:
                 'email': email,
                 'name': name,
                 'role': _effective_role(email, role),
+                'otp_channel': 'gmail',
                 'password_hash': _hash_password(password),
                 'pending_password_hash': '',
                 'email_verified': False,
@@ -1126,23 +1252,25 @@ def init_auth(app: Flask) -> None:
                 'verify',
                 account_password=password,
                 phone=_user_phone(row),
+                channel='gmail',
             )
             ensure_firebase_email_user(email, password)
             _sync_profile(row)
             if not delivered:
                 return _json_error(
-                    'Account saved, but we could not send your SMS / email code. '
-                    'Fix PhilSMS or SMTP, then tap Resend.',
+                    'Account saved, but we could not email your verification code. '
+                    'Fix SMTP, then tap Resend.',
                     503,
                     'otp_delivery_failed',
                     **meta,
                 )
             return jsonify(_signup_mail_payload(
-                'Account created. Enter the 6-digit code we sent by SMS / Gmail.',
+                'Account created. Enter the 6-digit code we emailed to your Gmail.',
                 code,
                 bool(meta.get('emailSent')),
                 sms_sent=bool(meta.get('smsSent')),
                 phone_masked=meta.get('phoneMasked'),
+                otp_channel='gmail',
             )), 201
         if not existing.get('email_verified'):
             updated = dict(existing)
@@ -1159,6 +1287,7 @@ def init_auth(app: Flask) -> None:
                 updated['password_hash'] = _hash_password(password)
             farm_store.save_user(updated)
             ensure_firebase_email_user(email, password)
+            channel = _user_otp_channel(updated)
             # Same password as admin-created account → keep existing codes valid
             # (admin may have already shared the authentication code).
             code, delivered, meta = _issue_code(
@@ -1166,12 +1295,20 @@ def init_auth(app: Flask) -> None:
                 email,
                 'verify',
                 replace=not password_matches,
-                account_password=password,
+                account_password=password if channel == 'gmail' else None,
                 phone=_user_phone(updated),
+                channel=channel,
             )
             if not delivered:
+                fail_msg = (
+                    'Could not SMS your verification code. '
+                    + _sms_delivery_help(meta.get('smsDetail'))
+                    + ' Then tap Resend.'
+                    if channel == 'sms'
+                    else 'Could not email your verification code. Fix SMTP, then tap Resend.'
+                )
                 return _json_error(
-                    'Could not send your SMS / email code. Fix PhilSMS or SMTP, then tap Resend.',
+                    fail_msg,
                     503,
                     'otp_delivery_failed',
                     verificationCode=code if (
@@ -1180,12 +1317,23 @@ def init_auth(app: Flask) -> None:
                     ) else None,
                     **meta,
                 )
+            if channel == 'sms':
+                dest = meta.get('phoneMasked') or 'your phone'
+                finish_msg = (
+                    f'Enter the 6-digit authentication code from SMS ({dest}) '
+                    'to finish registering.'
+                )
+            else:
+                finish_msg = (
+                    'Enter the 6-digit authentication code from Gmail to finish registering.'
+                )
             return jsonify(_signup_mail_payload(
-                'Enter the 6-digit authentication code from SMS / Gmail to finish registering.',
+                finish_msg,
                 code,
                 bool(meta.get('emailSent')),
                 sms_sent=bool(meta.get('smsSent')),
                 phone_masked=meta.get('phoneMasked'),
+                otp_channel=channel,
             )), 200
         if _password_ok(password, str(existing.get('password_hash') or '')):
             # Same password on signup = sign-in attempt — MFA unless device trusted.
@@ -1207,26 +1355,41 @@ def init_auth(app: Flask) -> None:
         updated = dict(existing)
         updated['pending_password_hash'] = _hash_password(password)
         farm_store.save_user(updated)
+        channel = _user_otp_channel(updated)
         code, delivered, meta = _issue_code(
             int(existing['id']),
             email,
             'verify',
-            account_password=password,
+            account_password=password if channel == 'gmail' else None,
             phone=_user_phone(updated),
+            channel=channel,
         )
         if not delivered:
+            fail_msg = (
+                'Could not SMS your verification code. '
+                + _sms_delivery_help(meta.get('smsDetail'))
+                + ' Then tap Resend.'
+                if channel == 'sms'
+                else 'Could not email your verification code. Fix SMTP, then tap Resend.'
+            )
             return _json_error(
-                'Could not send your SMS / email code. Fix PhilSMS or SMTP, then tap Resend.',
+                fail_msg,
                 503,
                 'otp_delivery_failed',
                 **meta,
             )
+        if channel == 'sms':
+            dest = meta.get('phoneMasked') or 'your phone'
+            confirm_msg = f'Confirm the code we sent by SMS to {dest} to update this account.'
+        else:
+            confirm_msg = 'Confirm the code we emailed to your Gmail to update this account.'
         return jsonify(_signup_mail_payload(
-            'Confirm the code we sent by SMS / Gmail to update this account.',
+            confirm_msg,
             code,
             bool(meta.get('emailSent')),
             sms_sent=bool(meta.get('smsSent')),
             phone_masked=meta.get('phoneMasked'),
+            otp_channel=channel,
         )), 200
 
     @app.post('/auth/login')
@@ -1279,13 +1442,15 @@ def init_auth(app: Flask) -> None:
                 'account_disabled',
             )
         if not row.get('email_verified'):
+            channel = _user_otp_channel(row)
             code, _delivered, meta = _issue_code(
                 int(row['id']),
                 email,
                 'verify',
                 replace=False,
-                account_password=password,
+                account_password=password if channel == 'gmail' else None,
                 phone=_user_phone(row),
+                channel=channel,
             )
             extra = dict(meta)
             if (
@@ -1293,13 +1458,18 @@ def init_auth(app: Flask) -> None:
                 or os.environ.get('AUTH_EXPOSE_CODES', '').strip() == '1'
             ):
                 extra['verificationCode'] = code
+            verify_hint = (
+                'Verify your account before signing in. Check SMS for the code.'
+                if channel == 'sms'
+                else 'Verify your account before signing in. Check Gmail for the code.'
+            )
             return _json_error(
-                'Verify your account before signing in. Check SMS / Gmail for the code.',
+                verify_hint,
                 403,
                 'unverified_email',
                 **extra,
             )
-        # Step 2 of 2: SMS / Gmail MFA — skipped when this device is trusted (15 days).
+        # Step 2 of 2: channel MFA — skipped when this device is trusted (15 days).
         _clear_rate(email)
         trusted = _login_with_optional_trust(
             row,
@@ -1337,21 +1507,35 @@ def init_auth(app: Flask) -> None:
             })
         # Unverified signup → verify code. Verified account → login MFA code.
         purpose = 'verify' if not row.get('email_verified') else 'login'
+        channel = _user_otp_channel(row)
         code, delivered, meta = _issue_code(
             int(row['id']),
             email,
             purpose,
-            account_password=(password or None) if purpose == 'verify' else None,
+            account_password=(
+                (password or None)
+                if purpose == 'verify' and channel == 'gmail'
+                else None
+            ),
             phone=_user_phone(row),
+            channel=channel,
+            # Login MFA resend must not block the Resend button on SMTP/SMS.
+            defer_delivery=(purpose == 'login'),
         )
-        if not delivered:
+        if not delivered and purpose != 'login':
+            fail_msg = (
+                'Could not SMS your code. '
+                + _sms_delivery_help(meta.get('smsDetail'))
+                if channel == 'sms'
+                else 'Could not email your code. Try again in a minute.'
+            )
             return _json_error(
-                'Could not send your SMS / email code. Try again in a minute.',
+                fail_msg,
                 503,
                 'otp_delivery_failed',
                 **meta,
             )
-        if meta.get('smsSent'):
+        if channel == 'sms':
             dest = meta.get('phoneMasked') or 'your phone'
             msg = (
                 f'A new verification code was sent by SMS to {dest}.'
@@ -1370,6 +1554,7 @@ def init_auth(app: Flask) -> None:
             bool(meta.get('emailSent')),
             sms_sent=bool(meta.get('smsSent')),
             phone_masked=meta.get('phoneMasked'),
+            otp_channel=channel,
         )
         if purpose == 'login':
             payload['mfaRequired'] = True
@@ -1455,6 +1640,7 @@ def init_auth(app: Flask) -> None:
                 email,
                 'reset',
                 phone=_user_phone(row),
+                channel=_user_otp_channel(row),
             )
         return jsonify({'message': _FORGOT_MESSAGE})
 
@@ -1520,28 +1706,115 @@ def init_auth(app: Flask) -> None:
 
     @app.post('/auth/update-phone')
     def update_phone():
-        """Signed-in user (incl. sole admin) sets Philippine mobile for SMS OTP."""
+        """Signed-in user sets mobile and/or OTP channel (gmail | sms)."""
         row = _session_user()
         if row is None:
             return _json_error('Sign in again.', 401, 'unauthorized')
         body = request.get_json(silent=True) or {}
-        phone = philsms.normalize_ph_mobile(
-            str(body.get('phone') or body.get('mobile') or ''),
-        )
-        if phone is None:
-            return _json_error(
-                'Enter a valid Philippine mobile (09XXXXXXXXX).',
-                400,
-                'invalid_phone',
-            )
         updated = dict(row)
-        updated['phone'] = phone
+        changed = False
+        if 'phone' in body or 'mobile' in body:
+            raw_phone = str(body.get('phone') or body.get('mobile') or '').strip()
+            if not raw_phone:
+                updated['phone'] = ''
+                changed = True
+            else:
+                phone = philsms.normalize_ph_mobile(raw_phone)
+                if phone is None:
+                    return _json_error(
+                        'Enter a valid Philippine mobile (09XXXXXXXXX).',
+                        400,
+                        'invalid_phone',
+                    )
+                if phone != _user_phone(updated):
+                    updated['phone'] = phone
+                    changed = True
+        if 'otpChannel' in body or 'channel' in body:
+            channel = _normalize_otp_channel(
+                body.get('otpChannel') or body.get('channel'),
+            )
+            if channel == 'sms' and _user_phone(updated) is None:
+                return _json_error(
+                    'Add a Philippine mobile (09XXXXXXXXX) before choosing SMS codes.',
+                    400,
+                    'phone_required',
+                )
+            if channel == 'sms' and not philsms.is_configured():
+                return _json_error(
+                    philsms.setup_hint('not_configured'),
+                    503,
+                    'otp_delivery_failed',
+                    **_philsms_otp_payload(),
+                )
+            if _user_otp_channel(updated) != channel:
+                updated['otp_channel'] = channel
+                changed = True
+        if not changed:
+            return jsonify({
+                'message': 'No changes.',
+                'user': _public_user(updated),
+            })
         farm_store.save_user(updated)
         fresh = _user_by_email(str(row.get('email') or '')) or updated
         _sync_profile(fresh)
+        channel = _user_otp_channel(fresh)
+        phone_masked = philsms.mask_ph_mobile(_user_phone(fresh))
+        if channel == 'sms':
+            msg = (
+                f'Sign-in codes will be sent by SMS'
+                f'{f" to {phone_masked}" if phone_masked else ""}.'
+            )
+        else:
+            msg = 'Sign-in codes will be sent to your Gmail.'
         return jsonify({
-            'message': f'SMS OTP phone updated to {philsms.mask_ph_mobile(phone)}.',
+            'message': msg,
             'user': _public_user(fresh),
+        })
+
+    @app.post('/auth/admin/philsms-test')
+    def admin_philsms_test():
+        """Sole admin: send a one-shot test OTP SMS to confirm Sender ID setup."""
+        admin, err = _require_admin_session()
+        if err is not None:
+            return err
+        body = request.get_json(silent=True) or {}
+        phone = philsms.normalize_ph_mobile(
+            str(body.get('phone') or body.get('mobile') or '')
+            or _user_phone(admin)
+            or os.environ.get('AUTH_ADMIN_PHONE', ''),
+        )
+        if phone is None:
+            return _json_error(
+                'Add a Philippine mobile (09XXXXXXXXX) on your profile, '
+                'or set AUTH_ADMIN_PHONE in backend/.env.',
+                400,
+                'phone_required',
+                **_philsms_otp_payload(),
+            )
+        if not philsms.is_configured():
+            return _json_error(
+                philsms.setup_hint('not_configured'),
+                503,
+                'otp_delivery_failed',
+                **_philsms_otp_payload(),
+            )
+        code = f'{secrets.randbelow(1_000_000):06d}'
+        ok, detail = philsms.send_otp(phone, code, purpose='login')
+        payload = _philsms_otp_payload()
+        if not ok:
+            return _json_error(
+                'Test SMS failed. ' + _sms_delivery_help(detail),
+                503,
+                'otp_delivery_failed',
+                **payload,
+            )
+        return jsonify({
+            'message': (
+                f'Test SMS sent to {philsms.mask_ph_mobile(phone)}. '
+                f'If it arrives, Sender ID "{philsms._sender_id()}" is ready.'
+            ),
+            'phoneMasked': philsms.mask_ph_mobile(phone),
+            **payload,
         })
 
     @app.get('/auth/users')
@@ -1567,11 +1840,7 @@ def init_auth(app: Flask) -> None:
 
     @app.post('/auth/admin/create-user')
     def admin_create_user():
-        """Sole admin creates a worker/seller in Firebase and emails a verification code.
-
-        The new person still registers by entering that code (Sign up / Verify).
-        The code is also returned here so the admin can share it if Gmail is slow.
-        """
+        """Sole admin creates a worker/seller; OTP goes by Gmail or SMS channel."""
         _admin, err = _require_admin_session()
         if err is not None:
             return err
@@ -1582,6 +1851,9 @@ def init_auth(app: Flask) -> None:
         password = str(body.get('password') or '')
         phone = philsms.normalize_ph_mobile(
             str(body.get('phone') or body.get('mobile') or ''),
+        )
+        otp_channel = _normalize_otp_channel(
+            body.get('otpChannel') or body.get('channel'),
         )
         role = _role_from_request(body, default='worker')
         if role not in ('worker', 'sales'):
@@ -1594,12 +1866,28 @@ def init_auth(app: Flask) -> None:
             )
         if not name or '@' not in email:
             return _json_error('Enter a name and Gmail.', 400, 'invalid_request')
-        if phone is None:
+        if otp_channel == 'sms' and phone is None:
             return _json_error(
-                'Enter a Philippine mobile number (09XXXXXXXXX) for SMS OTP.',
+                'SMS registration requires a Philippine mobile (09XXXXXXXXX).',
                 400,
                 'phone_required',
             )
+        if otp_channel == 'sms':
+            snap = philsms.status_snapshot()
+            if not philsms.is_configured():
+                return _json_error(
+                    philsms.setup_hint('not_configured'),
+                    503,
+                    'otp_delivery_failed',
+                    **_philsms_otp_payload(),
+                )
+            if snap.get('senderAuthorized') is False:
+                return _json_error(
+                    philsms.setup_hint(str(snap.get('lastDetail') or '')),
+                    503,
+                    'otp_delivery_failed',
+                    **_philsms_otp_payload(),
+                )
         blocked = _require_gmail(email)
         if blocked is not None:
             return blocked
@@ -1610,7 +1898,7 @@ def init_auth(app: Flask) -> None:
         existing = _user_by_email(email)
         now = _iso(_utcnow())
         if existing is not None and existing.get('email_verified'):
-            # Keep role / phone aligned if admin re-creates a verified seller/worker.
+            # Keep role / phone / channel aligned if admin re-creates a verified account.
             updated = dict(existing)
             changed = False
             if str(existing.get('role') or '') != role:
@@ -1622,6 +1910,9 @@ def init_auth(app: Flask) -> None:
             if phone != _user_phone(existing):
                 updated['phone'] = phone
                 changed = True
+            if _user_otp_channel(existing) != otp_channel:
+                updated['otp_channel'] = otp_channel
+                changed = True
             if changed:
                 farm_store.save_user(updated)
                 existing = _user_by_email(email)
@@ -1632,6 +1923,7 @@ def init_auth(app: Flask) -> None:
                 ),
                 'emailSent': False,
                 'smsSent': False,
+                'otpChannel': _user_otp_channel(existing),
                 'alreadyRegistered': True,
                 'user': _public_user(existing),
             }), 200
@@ -1643,6 +1935,7 @@ def init_auth(app: Flask) -> None:
                 'name': name,
                 'role': role,
                 'phone': phone,
+                'otp_channel': otp_channel,
                 'password_hash': _hash_password(password),
                 'pending_password_hash': '',
                 'email_verified': False,
@@ -1656,6 +1949,7 @@ def init_auth(app: Flask) -> None:
             row['name'] = name
             row['role'] = role
             row['phone'] = phone
+            row['otp_channel'] = otp_channel
             row['password_hash'] = _hash_password(password)
             row['pending_password_hash'] = ''
             row['email_verified'] = False
@@ -1668,15 +1962,17 @@ def init_auth(app: Flask) -> None:
             int(row['id']),
             email,
             'verify',
-            account_password=password,
+            account_password=password if otp_channel == 'gmail' else None,
             phone=phone,
+            channel=otp_channel,
         )
         role_label = 'seller' if role == 'sales' else 'worker'
-        if meta.get('smsSent'):
+        if delivered and otp_channel == 'sms':
+            dest = meta.get('phoneMasked') or 'their phone'
             message = (
                 f'{role_label.capitalize()} account created for {email}. '
-                f'A verification code was sent by SMS to {meta.get("phoneMasked")}. '
-                f'They Sign in with this password, then enter the code.'
+                f'A verification code was sent by SMS to {dest}. '
+                f'They Sign in with this password, then enter the code to finish registering.'
             )
         elif delivered:
             message = (
@@ -1684,9 +1980,16 @@ def init_auth(app: Flask) -> None:
                 f'A verification code was emailed to that Gmail. '
                 f'They Sign in with this password, then enter the code to finish registering.'
             )
+        elif otp_channel == 'sms':
+            message = (
+                f'{role_label.capitalize()} account created for {email}, but SMS '
+                f'could not be delivered. {_sms_delivery_help(meta.get("smsDetail"))} '
+                f'Share the authentication code below — they Sign in, then enter it '
+                f'to finish registering.'
+            )
         else:
             message = (
-                f'{role_label.capitalize()} account created for {email}, but SMS / email '
+                f'{role_label.capitalize()} account created for {email}, but the email '
                 f'could not be delivered. Share the authentication code below — they Sign in, '
                 f'then enter it to finish registering.'
             )
@@ -1695,6 +1998,7 @@ def init_auth(app: Flask) -> None:
             'emailSent': bool(meta.get('emailSent')),
             'smsSent': bool(meta.get('smsSent')),
             'phoneMasked': meta.get('phoneMasked'),
+            'otpChannel': otp_channel,
             'verificationCode': code,
             'alreadyRegistered': False,
             'user': _public_user(row),
@@ -1753,6 +2057,19 @@ def init_auth(app: Flask) -> None:
             if phone != _user_phone(updated):
                 updated['phone'] = phone or ''
                 changed = True
+        if 'otpChannel' in body or 'channel' in body:
+            channel = _normalize_otp_channel(
+                body.get('otpChannel') or body.get('channel'),
+            )
+            if channel == 'sms' and _user_phone(updated) is None:
+                return _json_error(
+                    'Add a Philippine mobile before switching this account to SMS codes.',
+                    400,
+                    'phone_required',
+                )
+            if _user_otp_channel(updated) != channel:
+                updated['otp_channel'] = channel
+                changed = True
         if not changed:
             return jsonify({
                 'message': 'No changes.',
@@ -1768,9 +2085,208 @@ def init_auth(app: Flask) -> None:
             action.append('disabled' if fresh.get('disabled') else 'enabled')
         if 'phone' in body or 'mobile' in body:
             action.append(f"phone={fresh.get('phone') or 'cleared'}")
+        if 'otpChannel' in body or 'channel' in body:
+            action.append(f"otp={_user_otp_channel(fresh)}")
         return jsonify({
             'message': f'Updated {email} ({", ".join(action)}).',
             'user': _public_user(fresh),
+        })
+
+    @app.get('/auth/admin/backup')
+    def admin_backup():
+        """Sole admin: download farm ledger + staff accounts as a ZIP backup."""
+        _admin, err = _require_admin_session()
+        if err is not None:
+            return err
+        farm = farm_store.load_farm_shared_decoded() or {}
+        if not isinstance(farm, dict):
+            farm = {}
+        users_out: list[dict] = []
+        for row in farm_store.list_users():
+            if not isinstance(row, dict):
+                continue
+            email = str(row.get('email') or '').strip().lower()
+            if not email:
+                continue
+            users_out.append({
+                'id': int(row.get('id') or farm_store.stable_user_id(email)),
+                'email': email,
+                'name': str(row.get('name') or ''),
+                'role': str(row.get('role') or 'worker'),
+                'phone': row.get('phone') or '',
+                'otp_channel': _user_otp_channel(row),
+                'password_hash': str(row.get('password_hash') or ''),
+                'pending_password_hash': str(row.get('pending_password_hash') or ''),
+                'email_verified': bool(row.get('email_verified')),
+                'disabled': bool(row.get('disabled')),
+                'assigned_zone': str(row.get('assigned_zone') or 'Farm'),
+                'created_at': str(row.get('created_at') or ''),
+                'password_changed_at': str(row.get('password_changed_at') or ''),
+            })
+        exported_at = _iso(_utcnow())
+        payload = {
+            'format': 'egg_system.farm_backup',
+            'version': 1,
+            'exportedAt': exported_at,
+            'source': 'firestore' if farm_store.firestore_enabled() else 'memory',
+            'farm': farm,
+            'users': users_out,
+        }
+        stamp = exported_at.replace(':', '-').split('.')[0]
+        zip_name = f'egg_system_backup_{stamp}.zip'
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                'farm_backup.json',
+                json.dumps(payload, indent=2, ensure_ascii=False),
+            )
+            zf.writestr(
+                'README.txt',
+                (
+                    'Egg System farm backup\n'
+                    f'Exported: {exported_at}\n'
+                    'Contents: farm_backup.json\n'
+                    'Restore from Admin → Settings → Restore from file.\n'
+                ),
+            )
+        data = buf.getvalue()
+        return Response(
+            data,
+            mimetype='application/zip',
+            headers={
+                'Content-Disposition': f'attachment; filename="{zip_name}"',
+                'Content-Length': str(len(data)),
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    @app.post('/auth/admin/restore')
+    def admin_restore():
+        """Sole admin: replace farm ledger + upsert staff from a backup file."""
+        _admin, err = _require_admin_session()
+        if err is not None:
+            return err
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return _json_error('Invalid backup payload.', 400, 'invalid_request')
+        if str(body.get('format') or '') != 'egg_system.farm_backup':
+            return _json_error(
+                'Not an Egg System backup file.',
+                400,
+                'invalid_backup_format',
+            )
+        try:
+            version = int(body.get('version') or 0)
+        except (TypeError, ValueError):
+            version = 0
+        if version != 1:
+            return _json_error(
+                'Unsupported backup version (expected 1).',
+                400,
+                'invalid_backup_version',
+            )
+        farm = body.get('farm')
+        if not isinstance(farm, dict):
+            return _json_error('Backup is missing farm data.', 400, 'invalid_farm')
+        users_in = body.get('users')
+        if users_in is None:
+            users_in = []
+        if not isinstance(users_in, list):
+            return _json_error('Backup users must be a list.', 400, 'invalid_users')
+
+        farm_payload = dict(farm)
+        farm_payload['updatedAt'] = _iso(_utcnow())
+        try:
+            farm_store.save_farm_shared(farm_payload, farm_payload['updatedAt'])
+        except Exception as exc:  # noqa: BLE001
+            return _json_error(
+                str(exc) or 'Unable to replace farm ledger.',
+                500,
+                'farm_restore_failed',
+            )
+
+        admin_email = _sole_admin_email()
+        upserted = 0
+        saw_admin = False
+        for raw in users_in:
+            if not isinstance(raw, dict):
+                continue
+            email = str(raw.get('email') or '').strip().lower()
+            if not email or '@' not in email:
+                continue
+            existing = farm_store.get_user_by_email(email) or {}
+            role = str(raw.get('role') or existing.get('role') or 'worker').strip().lower()
+            if role not in ('admin', 'worker', 'sales'):
+                role = 'worker'
+            if _is_sole_admin_email(email):
+                role = 'admin'
+                saw_admin = True
+            elif role == 'admin':
+                role = 'worker'
+            row = {
+                'id': int(
+                    raw.get('id')
+                    or existing.get('id')
+                    or farm_store.stable_user_id(email)
+                ),
+                'email': email,
+                'name': str(raw.get('name') or existing.get('name') or email.split('@')[0]),
+                'role': role,
+                'phone': philsms.normalize_ph_mobile(raw.get('phone')) or existing.get('phone') or '',
+                'otp_channel': _normalize_otp_channel(
+                    raw.get('otp_channel') or raw.get('otpChannel') or existing.get('otp_channel'),
+                ),
+                'password_hash': str(
+                    raw.get('password_hash')
+                    or existing.get('password_hash')
+                    or '',
+                ),
+                'pending_password_hash': str(
+                    raw.get('pending_password_hash')
+                    or existing.get('pending_password_hash')
+                    or '',
+                ),
+                'email_verified': bool(
+                    raw.get('email_verified')
+                    if 'email_verified' in raw
+                    else existing.get('email_verified', True),
+                ),
+                'disabled': bool(raw.get('disabled')) if 'disabled' in raw else bool(existing.get('disabled')),
+                'assigned_zone': str(
+                    raw.get('assigned_zone') or existing.get('assigned_zone') or 'Farm',
+                ),
+                'created_at': str(
+                    raw.get('created_at') or existing.get('created_at') or _iso(_utcnow()),
+                ),
+                'password_changed_at': str(
+                    raw.get('password_changed_at')
+                    or existing.get('password_changed_at')
+                    or '',
+                ),
+            }
+            if _is_sole_admin_email(email):
+                row['disabled'] = False
+            saved = farm_store.save_user(row)
+            _sync_profile(saved)
+            upserted += 1
+
+        if not saw_admin:
+            # Never leave the sole admin missing after restore.
+            admin_row = farm_store.get_user_by_email(admin_email)
+            if admin_row is not None:
+                admin_row = dict(admin_row)
+                admin_row['role'] = 'admin'
+                admin_row['disabled'] = False
+                farm_store.save_user(admin_row)
+                _sync_profile(admin_row)
+
+        _reconcile_account_roles()
+        return jsonify({
+            'ok': True,
+            'farmApplied': True,
+            'usersUpserted': upserted,
+            'farm': farm_payload,
+            'message': f'Restored farm ledger and upserted {upserted} staff account(s).',
         })
 
     @app.post('/auth/logout')

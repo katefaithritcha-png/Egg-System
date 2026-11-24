@@ -23,7 +23,12 @@ That runs `backend\safe-restart-farm.ps1` and starts:
 1. Threaded HTTP front on `0.0.0.0:8000` — `/live.jpg`, `/api/frame`, `/api/status`,
    `/api/gate-cue`, `/metrics`, `/records`, `/weight`, `/reset`, `/health`, `/auth/*`
 2. Inner uvicorn on `127.0.0.1:8001` — remaining helper routes
-3. Cloudflare tunnel + watchdog
+3. Local TFLite relay on `127.0.0.1:8090` (backend calls it over HTTP; never via tunnel)
+4. Cloudflare tunnel + watchdog
+
+Console output is also mirrored to `backend\logs\farm-backend.log` and
+`backend\logs\egg-quality-relay.log` (5 MB rotation), so failures survive a
+closed console window.
 
 ## Auth-only (no camera stack)
 

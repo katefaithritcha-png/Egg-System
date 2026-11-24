@@ -62,7 +62,10 @@ void main() {
       tester.getSize(find.byKey(const ValueKey<String>('docked-sidebar'))).width,
       268,
     );
-    expect(find.text('EGG SORTING'), findsOneWidget);
+    expect(find.text('SmartSort'), findsOneWidget);
+    expect(find.text('ACCOUNT'), findsOneWidget);
+    expect(find.text('Profile'), findsOneWidget);
+    expect(find.text('Settings'), findsOneWidget);
     expect(find.text('MAIN CONTENT'), findsOneWidget);
     expect(tester.getTopLeft(find.text('MAIN CONTENT')).dx, greaterThan(260));
 

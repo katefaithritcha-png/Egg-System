@@ -11,37 +11,37 @@
  *   Red V row stays empty. Do not use those red holes for servos, the HX711, or the camera.
  *
  * Yellow S holes on the expansion (one signal each) â€” your station flow:
- *   P13 ENTRANCE (positional horn — no IR)
- *      RIGHT ~30° then auto back to MIDDLE every stroke.
+ *   P13 ENTRANCE (positional horn ï¿½ no IR)
+ *      RIGHT ~30ï¿½ then auto back to MIDDLE every stroke.
  *      Never hold continuous 500/2500 spin PWM on P13.
  *   P14 GATE (camera decision from laptop)
  *      Clean â†’ full LEFT; Crack/Dirty â†’ full RIGHT; no egg in camera â†’ MIDDLE.
  *   P32/P33 HX711 load cell â€” weigh only (never moves GATE).
- *   P26 SORT — diverter after weigh. Physical bins TOP L→R: SMALL|MEDIUM|LARGE|JUMBO.
+ *   P26 SORT ï¿½ diverter after weigh. Physical bins TOP L?R: SMALL|MEDIUM|LARGE|JUMBO.
  *   Park all horns middle: Serial mid | home | park
- *   P25 PUSH — moves ONLY after SORT has aimed the size lane; SORT returns HOME after.
+ *   P25 PUSH ï¿½ moves ONLY after SORT has aimed the size lane; SORT returns HOME after.
  *   P27 QUALITY Y-diverter â€” Crack LEFT bin1 / Dirty RIGHT bin2 / Clean centers.
  *   S23 already used on your board. P34 stays empty. P17/P18 = old L298N only.
  *
  * Serial (optional cal only): t | c50 | egg | gate | push | sort | qcrack | qdirty | qmid
- * Servo bench: all | servos | horn  → moves EVERY horn once (P13/P14/P25/P26/P27)
- * IoT: boot auto-tare → keep auto-zero until egg on pad → auto-weigh → SORT → PUSH.
- * Crack/Dirty: GATE right into Y; P27 steers Crack→bin1 / Dirty→bin2 (no scale).
+ * Servo bench: all | servos | horn  ? moves EVERY horn once (P13/P14/P25/P26/P27)
+ * IoT: boot auto-tare ? keep auto-zero until egg on pad ? auto-weigh ? SORT ? PUSH.
+ * Crack/Dirty: GATE right into Y; P27 steers Crack?bin1 / Dirty?bin2 (no scale).
  *
- * HX711 1 kg load cell (SMARTSORT egg weigh in grams) — NO Serial typing in run:
- *   Module: VCC→expansion 3V | GND→expansion G | DT→GPIO32 | SCK→GPIO33
- *   Cell (this station — WHITE/GREEN swapped from common diagrams):
- *           RED→E+ | BLACK→E− | WHITE→A+ | GREEN→A−
- *   Pad bolted only to the free end of the bar — must not rub the frame.
- *   Bogde: grams = |raw − tare| / scale_factor
- *   Boot: auto-tare empty → first egg AUTO-CAL (once) → next eggs weigh + SORT → PUSH
- *   Optional fine-tune: empty→t | known 50g→c50
+ * HX711 1 kg load cell (SMARTSORT egg weigh in grams) ï¿½ NO Serial typing in run:
+ *   Module: VCC?expansion 3V | GND?expansion G | DT?GPIO32 | SCK?GPIO33
+ *   Cell (this station ï¿½ WHITE/GREEN swapped from common diagrams):
+ *           RED?E+ | BLACK?E- | WHITE?A+ | GREEN?A-
+ *   Pad bolted only to the free end of the bar ï¿½ must not rub the frame.
+ *   Bogde: grams = |raw - tare| / scale_factor
+ *   Boot: auto-tare empty ? first egg AUTO-CAL (once) ? next eggs weigh + SORT ? PUSH
+ *   Optional fine-tune: empty?t | known 50g?c50
  */
 
 // 1 = station (ENTRANCE/servos/HX711). Upload ONLY to DevKit COM5.
 // 0 = picture only. Upload ONLY to ESP32-CAM USB.
 // NEVER flash EGG_DEVKIT=1 onto the CAM.
-// Workflow: set 1 → Upload COM5 → set 0 → Upload CAM.
+// Workflow: set 1 ? Upload COM5 ? set 0 ? Upload CAM.
 // WEIGH FIRST: leave 1 while tuning HX711 / SORT / PUSH (CAM later).
 #define EGG_DEVKIT 0
 // 1 = 1 kg load cell (egg station). 20 = old 20 kg cell (not used).
@@ -49,13 +49,13 @@
 // 1 = HX711 bench only (WiFi OFF). 0 = full online station (WiFi + servos).
 // Accuracy test: leave 1, upload, prove the cell, then set back to 0.
 #define SCALE_ONLY 0
-// 1 = clean CELL FSM (EMPTY→DETECT→SETTLE→WEIGH→RESULT→LIFT). Replaces spaghetti.
+// 1 = clean CELL FSM (EMPTY?DETECT?SETTLE?WEIGH?RESULT?LIFT). Replaces spaghetti.
 #if EGG_DEVKIT && LOAD_CELL_KG == 1 && !SCALE_ONLY
 #define USE_CELL_FSM 1
 #else
 #define USE_CELL_FSM 0
 #endif
-// Only these Serial lines: current weight → set zero → weighing is ready → weight after increase.
+// Only these Serial lines: current weight ? set zero ? weighing is ready ? weight after increase.
 #if USE_CELL_FSM
 #define SIMPLE_CELL_UI 1
 #else
@@ -67,12 +67,12 @@
 #else
 #define SERIAL_WEIGHT_ONLY 0
 #endif
-// 1 = no typing: auto-tare empty, fixed factor, egg on pad → auto-weigh.
+// 1 = no typing: auto-tare empty, fixed factor, egg on pad ? auto-weigh.
 // 0 = manual Serial t / c50 / egg (debug only).
 #define WEIGH_PAD_FIRST 1
 // Keep 1 so boot path stays automatic; SIMPLE UI never waits for typed c50.
 #define AUTO_TARE_C50 1
-// DevKit online: WiFi ON, farm GATE + /weight. (1 = offline local bench — avoid.)
+// DevKit online: WiFi ON, farm GATE + /weight. (1 = offline local bench ï¿½ avoid.)
 #if EGG_DEVKIT
 #define ARDUINO_LOCAL 0
 #if SCALE_ONLY
@@ -109,6 +109,14 @@
 #include "mbedtls/platform.h"
 #include "secrets.h"
 
+// Serial.flush() blocks the encode loop until the UART drains (slow at 115200).
+// Keep logs visible but non-blocking. Set -DEGG_SERIAL_FLUSH=1 in build_opt.h
+// if you need synchronous serial output while debugging.
+#ifndef EGG_SERIAL_FLUSH
+#define EGG_SERIAL_FLUSH 0
+#endif
+#define EGG_FLUSH() do { if (EGG_SERIAL_FLUSH) { Serial.flush(); } } while (0)
+
 // Cloudflare TLS needs ~2Ã—16KB SSL buffers. Internal DRAM is too fragmented after
 // camera/Wiâ€‘Fi, so route mbedTLS calloc into PSRAM (ESP build has PLATFORM_MEMORY).
 static void* eggMbedCaloc(size_t n, size_t sz) {
@@ -133,32 +141,132 @@ static void eggEnableTlsPsram() {
 #define FARM_PUBLIC_URL "https://egg-farm.eggsorting.site"
 #endif
 
-// ---- SMARTSORT live camera profile (AI Thinker ESP32-CAM / GC2145) ----
-// CIF soft-JPEG: VGA took ~2s/frame + heap thrash crashes. CIF keeps dirt
-// readable and live motion near ~3–6 FPS on this GC2145.
-#define CAM_FRAME_SIZE FRAMESIZE_CIF
-// Hardware JPEG quality (0=best/sharp, 63=worst). Lower = sharper natural color.
+// ---- SMARTSORT live camera profile (AI Thinker ESP32-CAM) ----
+// SENSOR-AWARE PROFILE (2026-11-24)
+// Previous module: RHYX M21-45 / GC2145 clone (PID 0x2145), NO hardware JPEG,
+// soft RGB565->JPEG QVGA only. Installed module: OV5640 5MP (PID 0x5640),
+// genuine hardware JPEG. Never assume a new module matches the old one.
+// initCamera() reads the real PID at boot and picks the matching profile below.
+//
+// Highest STABLE streaming size per sensor (not the sensor's absolute maximum):
+//   OV2640  : SVGA 800x600 HW JPEG with PSRAM (VGA fallback, tunnel/DRAM).
+//   OV3660  : SXGA 1280x1024 HW JPEG with PSRAM (SVGA fallback, tunnel/DRAM).
+//   OV5640  : SVGA 800x600 HW JPEG with PSRAM (VGA fallback, tunnel/DRAM).
+//             PID 0x5640 - real hardware JPEG, NOT the GC2145 soft path.
+//   GC2145  : QVGA 320x240 soft JPEG ONLY - CIF/VGA soft encode is too slow and
+//             has repeatedly crashed this board (PC=0 / heap corruption).
+// A short frame-rate probe at init rejects a resolution that cannot sustain
+// CAM_MIN_PROBE_FPS, then the next lower candidate is used.
+#ifndef CAM_HW_FRAME_SIZE_OV2640
+#define CAM_HW_FRAME_SIZE_OV2640 FRAMESIZE_SVGA   // 800x600 for OV2640 HW JPEG
+#endif
+#ifndef CAM_HW_FRAME_SIZE_OV5640
+#define CAM_HW_FRAME_SIZE_OV5640 FRAMESIZE_SVGA   // 800x600 for OV5640 HW JPEG
+#endif
+#ifndef CAM_HW_FRAME_SIZE_OV3660
+#define CAM_HW_FRAME_SIZE_OV3660 FRAMESIZE_SXGA
+#endif
+#ifndef CAM_HW_FRAME_SIZE_TUNNEL
+#define CAM_HW_FRAME_SIZE_TUNNEL FRAMESIZE_VGA
+#endif
+#ifndef CAM_HW_FRAME_SIZE_NOPSRAM
+#define CAM_HW_FRAME_SIZE_NOPSRAM FRAMESIZE_VGA
+#endif
+#ifndef CAM_MIN_PROBE_FPS
+#define CAM_MIN_PROBE_FPS 6   // init-time stability floor for a HW JPEG mode
+#endif
+#define CAM_FRAME_SIZE CAM_HW_FRAME_SIZE_OV5640  // legacy alias / boot default
+#define CAM_SOFT_FRAME_SIZE FRAMESIZE_QVGA
+// Hardware JPEG quality (0=best/sharp, 63=worst): 10 keeps fine crack edges.
+// Sensor set_quality() is reapplied after every framesize change.
+#ifndef CAM_JPEG_QUALITY
 #define CAM_JPEG_QUALITY 10
-// Soft JPEG (GC2145 / frame2jpg): lower Q = faster encode = smoother Live motion.
-#define CAM_SOFT_JPEG_Q 55
-// Tunnel: smaller JPEGs = less TLS lag between frames.
-#define CAM_SOFT_JPEG_Q_TUNNEL 42
+#endif
+// Soft JPEG (GC2145): lower Q# = sharper, slower. 20 preserves shell detail;
+// 30 is used on the TLS tunnel. camSoftJpegQNow() can degrade to Q26 on LAN if
+// encode FPS collapses, so a slow board never loses Live stability.
+#ifndef CAM_SOFT_JPEG_Q
+#define CAM_SOFT_JPEG_Q 20
+#endif
+#ifndef CAM_SOFT_JPEG_Q_TUNNEL
+#define CAM_SOFT_JPEG_Q_TUNNEL 30
+#endif
+#ifndef CAM_SOFT_JPEG_Q_DEGRADE
+#define CAM_SOFT_JPEG_Q_DEGRADE 26
+#endif
 #define CAM_XCLK_HZ 20000000
-// ESP set_res_raw does NOT zoom on this board — live zoom is LIVE_ZOOM_PCT
-// on the laptop backend. Keep QVGA stable; do not call fake sensor zoom.
-#define CAM_ZOOM_PCT 100
-// Zero gap between encodes — push task is separate (max live FPS).
-#define CAM_PUBLISH_GAP_MS 0
-#define CAM_PUBLISH_GAP_JPEG_MS 0
-// Live POST cadence to laptop /api/frame (detection stays on laptop, non-blocking).
-#define CAM_LIVE_PUSH_MS 0
-#define CAM_LIVE_PUSH_MAX_MS 1
+// OV5640 sensor-level center crop. The OV5640 driver DOES support real windowing
+// via set_res_raw(); earlier builds called it with the wrong assumptions and
+// concluded it was a no-op. This crops before JPEG encoding, so the egg gets
+// bigger and unlit frame edges disappear without laptop re-encoding.
+// 1.0 = full sensor FOV. 1.30 = keep ~77% of each dimension.
+// camZoom is reported in the heartbeat so backend servo thresholds follow it.
+#ifndef CAM_OV5640_ZOOM
+#define CAM_OV5640_ZOOM 1.30f
+#endif
+// OV5640 driver "night mode" (set_aec2 -> 0x3A00 bit 2). It lets AEC use
+// longer exposure in dim light. 1 fixes the almost-black indoor feed; set 0
+// only if conveyor motion blur is worse than underexposure.
+#ifndef CAM_OV5640_AEC2
+#define CAM_OV5640_AEC2 1
+#endif
+// OV5640 analog gain ceiling in the driver's real 10-bit 6.4-bit format.
+// 0x100 = 16.0X (stock default is 0x0F8 = 15.5X, previous firmware = 0x080 = 8X).
+#ifndef CAM_OV5640_GAIN_CEILING_RAW
+#define CAM_OV5640_GAIN_CEILING_RAW 0x100
+#endif
+// Mixed sunlight + LED can make OV5640 AWB hunt (red/black/white frames).
+// Lower AE target and/or fixed WB stabilise it. 0 = sensor auto WB,
+// 1 = sunny/daylight, 3 = office/LED. Override in build_opt.h when needed.
+#ifndef CAM_OV5640_AE_LEVEL
+#define CAM_OV5640_AE_LEVEL 2
+#endif
+#ifndef CAM_OV5640_WB_MODE
+#define CAM_OV5640_WB_MODE 0
+#endif
+#define CAM_ZOOM_PCT 100  // legacy/unused; LIVE_ZOOM_PCT is the laptop crop
+// Pace encode/push. Soft path often slower than 10 FPS - still drop old frames.
+#define CAM_TARGET_FPS 10
+#define CAM_PUBLISH_GAP_MS 1
+#define CAM_PUBLISH_GAP_JPEG_MS 100
+// Live POST cadence - soft path posts as soon as a new JPEG is ready.
+#define CAM_LIVE_PUSH_MS 1
+#define CAM_LIVE_PUSH_MAX_MS 40
 #define CAM_PUSH_ENABLE 1
 #define CAM_DIAG_MS 2000
-// Tunnel TLS needs its own task â€” never block the encode loop (that freezes :81/:82).
-#define CAM_PUSH_STACK_TRIES 4
+// Tunnel TLS needs its own task - never block the encode loop (that freezes :81/:82).
+#define CAM_PUSH_STACK_TRIES 5
+// Soft JPEG work buffer (fmt2jpg always asks ~64KB - that fails on DRAM-only GC2145).
+// QQVGA JPEG fits in ~4-8KB; keep 16KB headroom for CIF if PSRAM appears later.
+#define CAM_SOFT_JPG_WORK_BYTES 16384
+#define CAM_SOFT_JPG_WORK_PSRAM 49152
+// AI Thinker white LED on GPIO 4 - keep OFF (glare hides cracks; no flash used).
+#define CAM_FLASH_GPIO 4
 static framesize_t camLiveSize = CAM_FRAME_SIZE;
+// Per-sensor image profile. Values are deliberately conservative:
+//  - sharpness 1 = mild in-sensor acuity only (no digital crack fabrication)
+//  - saturation 0 = neutral shell colour so the Dirty model sees real stains
+//  - OV2640/OV3660: brightness -2 + AE level -2 = headroom for LED glare
+//  - OV5640: brightness 0 + AE level +2 + 16X raw ceiling + night AEC2 = usable
+//    indoor brightness; its driver maps AE -2 to a 35/255 target and its
+//    gain ceiling enum is broken
+//  - denoise 0 on OV2640/OV5640 (can smear hairline cracks), 1 on OV3660 (gentle)
+//  - GC2145 keeps the proven low manual AEC / modest AGC closed loop
+struct CamImageProfile {
+  int8_t brightness;
+  int8_t contrast;
+  int8_t saturation;
+  int8_t sharpness;
+  int8_t aeLevel;
+  int8_t denoise;
+  gainceiling_t gainCeiling;
+  uint8_t manualAgcGain;
+};
+static uint8_t* camSoftJpgWork = nullptr;
+static size_t camSoftJpgWorkCap = 0;
+static size_t camSoftJpgWorkLen = 0;
 static uint32_t camJpgOkAt = 0;              // last successful JPEG encode (stall watchdog)
+static uint8_t camSoftQDegrade = 0;          // adaptive soft-JPEG quality safety valve
 static volatile uint32_t camEncFpsX10 = 0;   // last measured encode rate Ã—10
 static volatile uint32_t camPushFpsX10 = 0;  // last measured push rate Ã—10
 static volatile uint32_t camLastEncMs = 0;   // last capture+encode duration
@@ -186,17 +294,17 @@ static volatile uint32_t camStreamErrs = 0;
 #define HREF_GPIO_NUM 23
 #define PCLK_GPIO_NUM 22
 
-// Station servo map (expansion yellow S holes) — names match the job:
+// Station servo map (expansion yellow S holes) ï¿½ names match the job:
 //   P13 ENTRANCE | P14 GATE (9g) | P25 PUSH (MG995) | P26 SORT | P27 QUALITY
-// Pins/functions unchanged — only the physical servos were swapped on GATE↔PUSH.
-const int ENTRANCE_PIN = 13;    // positional — RIGHT 30° then auto MIDDLE
-const int SERVO_GATE_PIN = 14;  // GATE — micro 9g — Clean LEFT / Crack·Dirty RIGHT / idle MIDDLE
-const int SERVO_PUSH_PIN = 25;  // PUSH — MG995 — only after SORT has set the size lane
-const int SERVO_SORT_PIN = 26;  // SORT — 1 SMALL / 2 MEDIUM / 3 LARGE / 4 JUMBO
+// Pins/functions unchanged ï¿½ only the physical servos were swapped on GATE?PUSH.
+const int ENTRANCE_PIN = 13;    // positional ï¿½ RIGHT 30ï¿½ then auto MIDDLE
+const int SERVO_GATE_PIN = 14;  // GATE ï¿½ micro 9g ï¿½ Clean LEFT / Crackï¿½Dirty RIGHT / idle MIDDLE
+const int SERVO_PUSH_PIN = 25;  // PUSH ï¿½ MG995 ï¿½ only after SORT has set the size lane
+const int SERVO_SORT_PIN = 26;  // SORT ï¿½ 1 SMALL / 2 MEDIUM / 3 LARGE / 4 JUMBO
 #if EGG_DEVKIT
-const int SERVO_QUALITY_PIN = 27;  // QUALITY Y — Crack LEFT bin1 / Dirty RIGHT bin2
+const int SERVO_QUALITY_PIN = 27;  // QUALITY Y ï¿½ Crack LEFT bin1 / Dirty RIGHT bin2
 #endif
-// Legacy aliases (same pins) — keep old call sites compiling one-to-one.
+// Legacy aliases (same pins) ï¿½ keep old call sites compiling one-to-one.
 const int SERVO_CAM_PIN = SERVO_GATE_PIN;
 const int SERVO_SIZE_PIN = SERVO_PUSH_PIN;
 const int SERVO_REJECT_PIN = SERVO_SORT_PIN;
@@ -205,14 +313,14 @@ const int MOTOR_IN2_PIN = 17;  // L298N IN2
 const int HX711_DT = 32;
 const int HX711_SCK = 33;
 // Load-cell signal wires on THIS station (WHITE/GREEN swapped vs common charts):
-//   RED→E+  BLACK→E−  WHITE→A+  GREEN→A−
-// Grams use |raw − tare|, so weight stays positive with this polarity.
+//   RED?E+  BLACK?E-  WHITE?A+  GREEN?A-
+// Grams use |raw - tare|, so weight stays positive with this polarity.
 #define CELL_SIGNAL_SWAPPED 1
 
 // SmartSort HX711 (Bogde): grams = (raw - tare) / calibrationFactor.
 // 1 kg cell: boot auto-tare + first egg auto-cal (no typing). Optional: t / c50.
 // Size lanes (grams):
-//   SMALL 47.0–52.9 | MEDIUM 53.0–59.9 | LARGE 60.0–69.9 | JUMBO 70.0–89.9 | ≥90 not weight
+//   SMALL 47.0ï¿½52.9 | MEDIUM 53.0ï¿½59.9 | LARGE 60.0ï¿½69.9 | JUMBO 70.0ï¿½89.9 | =90 not weight
 const float DISPLAY_SCALE = 1.0f;  // lockG is already grams
 const float EMPTY_THRESHOLD_G = 5.0f;
 const float SMALL_MIN_G = 47.0f;   // SMALL [47.0, 53.0)
@@ -220,7 +328,7 @@ const float MEDIUM_MIN_G = 53.0f;  // MEDIUM [53.0, 60.0)
 const float LARGE_MIN_G = 60.0f;   // LARGE [60.0, 70.0)
 const float LARGE_END_G = 70.0f;   // end of LARGE (= JUMBO start)
 const float JUMBO_MIN_G = 70.0f;   // JUMBO [70.0, 90.0)
-const float JUMBO_MAX_G = 90.0f;   // ≥90 → not weight
+const float JUMBO_MAX_G = 90.0f;   // =90 ? not weight
 const float SMALL_MAX_G = MEDIUM_MIN_G;
 const float MEDIUM_MAX_G = LARGE_MIN_G;
 const float LARGE_MAX_G = LARGE_END_G;
@@ -234,14 +342,14 @@ const float MAX_EGG_G = WEIGH_ACCEPT_MAX_G;
 const float EGG_G = 2.0f;
 const float TRIGGER_RISE_G = 1.0f;
 const float LIVE_MAX_G = 90.0f;
-const float DETECT_EGG_G = 12.0f;  // filtered grams → egg present (after cal)
+const float DETECT_EGG_G = 12.0f;  // filtered grams ? egg present (after cal)
 const float STABLE_SPAN_G = 1.5f;  // peak-peak window to lock STABLE
 // scale_factor = raw_delta / grams. 1 kg: first egg auto-learns (no typing).
 #if EGG_DEVKIT
 #if LOAD_CELL_KG == 1
-// 1kg HX711: grams = |raw − tare| / CELL_COUNTS_PER_GRAM (fully automatic).
-// Tuned once from pad vs kitchen scale (~64.5g here / 70.4g digital → 705.5).
-// Normal use: boot empty → put egg → weight+class. No Serial t / c50 / c70.4.
+// 1kg HX711: grams = |raw - tare| / CELL_COUNTS_PER_GRAM (fully automatic).
+// Tuned once from pad vs kitchen scale (~64.5g here / 70.4g digital ? 705.5).
+// Normal use: boot empty ? put egg ? weight+class. No Serial t / c50 / c70.4.
 const float CELL_COUNTS_PER_GRAM = 705.5f;
 const float FACTOR_DEFAULT = CELL_COUNTS_PER_GRAM;  // legacy aliases only
 #else
@@ -269,7 +377,7 @@ const unsigned long WEIGHT_FORCE_LOCK_MS = 900;
 const unsigned long WEIGHT_GIVE_UP_MS = 2500;
 #else
 #if EGG_DEVKIT
-// Full station: short sample then lock RESULT (was 0.8–3.5s — felt delayed).
+// Full station: short sample then lock RESULT (was 0.8ï¿½3.5s ï¿½ felt delayed).
 const unsigned long WEIGHT_SETTLE_MS = 300;
 const unsigned long PEAK_HOLD_MS = 2500;
 const unsigned long WEIGHT_FORCE_LOCK_MS = 1200;
@@ -281,7 +389,7 @@ const unsigned long WEIGHT_FORCE_LOCK_MS = 400;
 const unsigned long WEIGHT_GIVE_UP_MS = 1600;
 #endif
 #endif
-// 1 kg cell: 50 g egg usually bends dozens–hundreds of counts (much clearer than 20 kg).
+// 1 kg cell: 50 g egg usually bends dozensï¿½hundreds of counts (much clearer than 20 kg).
 #if EGG_DEVKIT
 #if LOAD_CELL_KG == 1
 const long REST_D_MIN = 40;
@@ -320,7 +428,7 @@ const long EGG_RISE_ABOVE_IDLE = 20;
 #endif
 #if EGG_DEVKIT
 #if LOAD_CELL_KG == 1
-const long REST_D_MAX = 100000;  // soft 1kg wood pad — eggs often 20k–60k counts
+const long REST_D_MAX = 100000;  // soft 1kg wood pad ï¿½ eggs often 20kï¿½60k counts
 #else
 const long REST_D_MAX = 2800;
 #endif
@@ -350,42 +458,52 @@ long lastTareSpan = 0;    // ADC flicker at last tare â€” high = bad zero =
 bool tareSuspect = false;
 const unsigned long EGG_ARM_TIMEOUT_MS = 35000UL;
 const int MOTOR_DUTY = 170;
-// Micro 9g (SG90-class): ENTRANCE / GATE / QUALITY — safe pulse 500–2400µs.
-// MG995 (metal): PUSH — wider 500–2500µs. Jobs unchanged; only horn hardware swapped.
+// Micro 9g (SG90-class): ENTRANCE / GATE / QUALITY ï¿½ safe pulse 500ï¿½2400ï¿½s.
+// MG995 (metal): PUSH ï¿½ wider 500ï¿½2500ï¿½s. Jobs unchanged; only horn hardware swapped.
 const int MICRO_MIN_US = 500;
 const int MICRO_MAX_US = 2400;
-const int MICRO_US_PER_DEG = 11;  // ~11µs/deg within 500–2400
+const int MICRO_US_PER_DEG = 11;  // ~11ï¿½s/deg within 500ï¿½2400
 const int MG995_MIN_US = 500;
 const int MG995_MAX_US = 2500;
-const int MG995_US_PER_DEG = 11;  // ~11µs/deg within 500–2500 ≈ 180°
-// GATE P14 = micro 9g: full 180° ends, then MIDDLE.
-// Clean → 0° (full LEFT), Crack/Dirty → 180° (full RIGHT), idle → MIDDLE (~90°).
-const int GATE_CENTER_US = 1500;           // middle / scanning
-const int GATE_LEFT_US = MICRO_MIN_US;     // Clean — 0° (500 µs)
-const int GATE_RIGHT_US = MICRO_MAX_US;    // Crack/Dirty — 180° (2400 µs)
+const int MG995_US_PER_DEG = 11;  // ~11ï¿½s/deg within 500ï¿½2500 ï¿½ 180ï¿½
+// GATE P14 = micro 9g degrees: Clean 0ï¿½ | Middle 90ï¿½ | Crack/Dirty 180ï¿½.
+const int GATE_MID_DEG = 90;
+const int GATE_CLEAN_DEG = 0;
+const int GATE_REJECT_DEG = 180;
+// ï¿½s = 500 + degï¿½11 (clamped to 500ï¿½2400).
+const int GATE_CENTER_US = MICRO_MIN_US + (GATE_MID_DEG * MICRO_US_PER_DEG);     // 90ï¿½  ? 1490
+const int GATE_LEFT_US = MICRO_MIN_US + (GATE_CLEAN_DEG * MICRO_US_PER_DEG);     // 0ï¿½   ? 500 (Clean)
+const int GATE_RIGHT_US =
+  (MICRO_MIN_US + (GATE_REJECT_DEG * MICRO_US_PER_DEG) > MICRO_MAX_US)
+    ? MICRO_MAX_US
+    : (MICRO_MIN_US + (GATE_REJECT_DEG * MICRO_US_PER_DEG));                     // 180ï¿½ ? 2400
+// Motion speed: 100 = as-fast-as-commanded, 70 = slower ramp each 20ms PWM frame.
+const int GATE_SPEED_PCT = 80;
+const int GATE_SLEW_FULL_US = 100;  // ï¿½s stepped per 20ms at 100% speed
+const int GATE_SLEW_US = (GATE_SLEW_FULL_US * GATE_SPEED_PCT) / 100;  // 70
 const unsigned long GATE_PULSE_MS = 500;   // legacy timed pulse (unused for live gate)
 const unsigned long GATE_MAX_HOLD_MS = 12000;  // safety: middle if eggSeen never clears
 #if EGG_DEVKIT
-// QUALITY Y (9g): 50° each side — Crack LEFT, Dirty RIGHT, then MIDDLE.
+// QUALITY Y (9g): 50ï¿½ each side ï¿½ Crack LEFT, Dirty RIGHT, then MIDDLE.
 const int QUALITY_CENTER_US = 1500;
 const int QUALITY_SIDE_DEG = 50;
 const int QUALITY_CRACK_US =
   QUALITY_CENTER_US - (QUALITY_SIDE_DEG * MICRO_US_PER_DEG);  // ~950
 const int QUALITY_DIRTY_US =
   QUALITY_CENTER_US + (QUALITY_SIDE_DEG * MICRO_US_PER_DEG);  // ~2050
-const unsigned long QUALITY_SIDE_MS = 5000UL;  // hold 50° side 5s, then AUTO MIDDLE
+const unsigned long QUALITY_SIDE_MS = 5000UL;  // hold 50ï¿½ side 5s, then AUTO MIDDLE
 #endif
-// SORT P26 — mechanical diverter at ramp→bin junction (matches uploaded prototype).
-// Physical TOP bins LEFT → RIGHT:  1 SMALL | 2 MEDIUM | 3 LARGE | 4 JUMBO
+// SORT P26 ï¿½ mechanical diverter at ramp?bin junction (matches uploaded prototype).
+// Physical TOP bins LEFT ? RIGHT:  1 SMALL | 2 MEDIUM | 3 LARGE | 4 JUMBO
 // Bottom incline feeds UP into the center; horn HOME = center (clear for next egg).
-// Polarity matches GATE: lower µs = LEFT, higher µs = RIGHT. Tune degrees below.
-const int SORT_US_PER_DEG = 11;        // ~11.1 µs/deg on 500–2500 ≈ 180°
-const int SORT_HOME_US = 1500;         // center — boot/park only (stays on lane after weigh)
+// Polarity matches GATE: lower ï¿½s = LEFT, higher ï¿½s = RIGHT. Tune degrees below.
+const int SORT_US_PER_DEG = 11;        // ~11.1 ï¿½s/deg on 500ï¿½2500 ï¿½ 180ï¿½
+const int SORT_HOME_US = 1500;         // center ï¿½ boot/park only (stays on lane after weigh)
 const int SORT_MID_US = SORT_HOME_US;  // alias used by park / boot
-const int SORT_SMALL_DEG = 40;         // hard LEFT  → SMALL bin (adjustable)
-const int SORT_MEDIUM_DEG = 16;        // soft LEFT  → MEDIUM bin
-const int SORT_LARGE_DEG = 11;         // soft RIGHT → LARGE bin (was 12)
-const int SORT_JUMBO_DEG = 37;         // hard RIGHT → JUMBO bin
+const int SORT_SMALL_DEG = 40;         // hard LEFT  ? SMALL bin (adjustable)
+const int SORT_MEDIUM_DEG = 16;        // soft LEFT  ? MEDIUM bin
+const int SORT_LARGE_DEG = 11;         // soft RIGHT ? LARGE bin (was 12)
+const int SORT_JUMBO_DEG = 37;         // hard RIGHT ? JUMBO bin
 const int SORT_SMALL_US =
   SORT_HOME_US - (SORT_SMALL_DEG * SORT_US_PER_DEG);  // ~950
 const int SORT_MEDIUM_US =
@@ -398,13 +516,18 @@ const unsigned long SORT_AIM_HOLD_MS = 700;           // blocking aim pulse (one
 const unsigned long SORT_SETTLE_MS = 500;             // aim wait after hold, then PUSH
 const unsigned long SORT_PASS_MS = 350;               // dwell after PUSH so egg clears diverter
 const unsigned long SORT_CYCLE_MAX_MS = 8000UL;       // watchdog: force SORT/PUSH home
-// PUSH P25 = MG995: on start → FULL SWING to end → BACK TO MIDDLE.
-// Instant (no step ramp). Middle 1500 → full end 2500 (~180°) → middle 1500.
-const int PUSH_HOME_US = 1500;              // middle (~90°)
-const int PUSH_DEG = 180;                   // full swing
-const int PUSH_STROKE_US = MG995_MAX_US;    // 2500 µs = ~180° (full end)
-const int PUSH_OUT_FRAMES = 24;             // drive full end until throw finishes
-const int PUSH_HOME_FRAMES = 20;            // drive hard back to MIDDLE
+// PUSH P25 = MG995: rest/start 45ï¿½ ? swing to 180ï¿½ ? return to 45ï¿½.
+// ï¿½s = 500 + degï¿½11 (clamped 500ï¿½2500). Instant command (no step ramp).
+const int PUSH_HOME_DEG = 45;               // rest / start angle
+const int PUSH_END_DEG = 180;               // full throw end
+const int PUSH_HOME_US = MG995_MIN_US + (PUSH_HOME_DEG * MG995_US_PER_DEG);  // 45ï¿½ ? 995
+const int PUSH_STROKE_US =
+  (MG995_MIN_US + (PUSH_END_DEG * MG995_US_PER_DEG) > MG995_MAX_US)
+    ? MG995_MAX_US
+    : (MG995_MIN_US + (PUSH_END_DEG * MG995_US_PER_DEG));                   // 180ï¿½ ? 2480
+const int PUSH_DEG = (PUSH_END_DEG - PUSH_HOME_DEG);  // swing span (~135ï¿½)
+const int PUSH_OUT_FRAMES = 24;             // drive to 180ï¿½ until throw finishes
+const int PUSH_HOME_FRAMES = 20;            // drive hard back to 45ï¿½
 // Entrance P13 = micro 9g: full-swing style, then MIDDLE.
 // OPEN = MICRO_MIN (low side). If horn swings wrong way, set ENTRANCE_OPEN_HIGH 1.
 #ifndef ENTRANCE_OPEN_HIGH
@@ -422,18 +545,18 @@ static int entranceUpFramesDone = 0;
 static volatile bool entranceStrokeActive = false;
 static volatile bool pushStrokeActive = false;
 const int SERVO_MID_US = GATE_CENTER_US;
-const int SERVO_UP_MS = 650;    // PUSH out — medium (was 1000 fully slow)
+const int SERVO_UP_MS = 650;    // PUSH out ï¿½ medium (was 1000 fully slow)
 const int SERVO_DOWN_MS = 700;  // PUSH return to MIDDLE
 const unsigned long PUSH_OUT_HOLD_MS = 80UL;  // brief hold at full end (CAM/legacy path)
 const int PUSH_BRAKE_MS = 300;  // extra MIDDLE park
-// Idle repeat — must stay long enough for HX711 (~10 SPS) to print weight/class.
-// 2.5s + 3s blocking park starved the cell → endless "HX711 no reading".
-const unsigned long ENTRANCE_EVERY_MS = 12000UL;      // next RIGHT stroke when pad idle
+// Idle repeat ï¿½ must stay long enough for HX711 (~10 SPS) to print weight/class.
+// 2.5s + 3s blocking park starved the cell ? endless "HX711 no reading".
+const unsigned long ENTRANCE_EVERY_MS = 8000UL;       // next RIGHT stroke when pad idle
 const unsigned long ENTRANCE_OPEN_MAX_MS = 800;       // safety: force MIDDLE if still open
 const unsigned long ENTRANCE_BOOT_DELAY_MS = 2500UL;  // let CELL print first after READY
 const unsigned long ENTRANCE_AFTER_MS = 2500UL;       // quiet after park before next HX711-critical work
 
-// GPIO 50 Hz pulses (esp_timer). Pulse only ~700 ms after a move, then stop —
+// GPIO 50 Hz pulses (esp_timer). Pulse only ~700 ms after a move, then stop ï¿½
 // continuous 50 Hz on PUSH/SORT shakes them; GATE uses soft-PWM hold.
 volatile int servoTargetUs[4] = { SORT_MID_US, PUSH_HOME_US, GATE_CENTER_US, ENTRANCE_STOP_US };
 bool servoDriverOk = false;
@@ -449,12 +572,13 @@ static int entrancePwmUs = ENTRANCE_STOP_US;
 static bool entrancePwmActive = false;  // true only during brief STOP brake
 static unsigned long entrancePwmUntil = 0;
 static int gatePwmUs = GATE_CENTER_US;
-static bool gatePwmPaused = false;  // HB only — never blocks ENTRANCE
+static int gateTargetUs = GATE_CENTER_US;  // slew gatePwmUs ? here at GATE_SPEED_PCT
+static bool gatePwmPaused = false;  // HB only ï¿½ never blocks ENTRANCE
 static unsigned long hornPwmPhaseAt = 0;
 static int qualityPwmUs = QUALITY_CENTER_US;  // used by serviceHornPwm + qualityServoWrite
 static bool qualityPwmActive = false;
 static unsigned long qualityPwmUntil = 0;
-static unsigned long qualityReturnAt = 0;  // side divert → middle
+static unsigned long qualityReturnAt = 0;  // side divert ? middle
 #endif
 unsigned long entranceAt = 0;
 unsigned long entranceOpenedAt = 0;
@@ -463,7 +587,7 @@ volatile bool entranceDownReq = false;      // sticky: force return MIDDLE
 volatile bool entranceMovingUp = false;     // true during RIGHT stroke
 volatile bool entranceDownBusy = false;     // true during MIDDLE stroke (shakes cell)
 unsigned long sortCycleStartedAt = 0;       // SORT/PUSH watchdog clock
-unsigned long entranceScaleQuietUntil = 0;  // after horn move — ignore cell (shake ≠ egg)
+unsigned long entranceScaleQuietUntil = 0;  // after horn move ï¿½ ignore cell (shake ? egg)
 bool forceResetDEma = false;                // clear EMA after entrance shock
 
 HX711 scale;
@@ -475,9 +599,9 @@ int hxDtPin = HX711_DT;
 int hxSckPin = HX711_SCK;
 long idleAdc = 0;
 long emptyAdc = 0;     // locked empty-bar reading; a press must not move this
-long bootTareAdc = 0;  // boot quiet tare — NEVER re-tare onto ENTRANCE EMI garbage
+long bootTareAdc = 0;  // boot quiet tare ï¿½ NEVER re-tare onto ENTRANCE EMI garbage
 #if USE_CELL_FSM
-bool cellFsmBusy = false;             // true while CELL not idle — pause ENTRANCE EMI
+bool cellFsmBusy = false;             // true while CELL not idle ï¿½ pause ENTRANCE EMI
 int cellFsmState = 0;                 // 0 EMPTY 1 DETECT 2 SETTLE 3 SAMPLE 4 RESULT
 unsigned long cellEmiQuietUntil = 0;  // pause WiFi HB after HX711 EMI spike
 #endif
@@ -495,7 +619,7 @@ bool postedEgg = false;
 bool inspectedEgg = false;
 bool rejectedEgg = false;
 bool sizeDone = false;
-bool sortCycleBusy = false;  // SORT aimed → PUSH → SORT HOME (blocks next entrance)
+bool sortCycleBusy = false;  // SORT aimed ? PUSH ? SORT HOME (blocks next entrance)
 bool camRejectDone = false;
 bool scanNoted = false;
 bool camGateDown = false;
@@ -537,7 +661,7 @@ int settleN = 0;
 
 bool stationOn = false;
 #if SCALE_ONLY
-bool scaleBenchReady = false;  // true after: show weight → set ZERO → ready message
+bool scaleBenchReady = false;  // true after: show weight ? set ZERO ? ready message
 long scaleBenchLastD = 0;      // settled raw_d for Serial c70.4 (kitchen-scale cal)
 #endif
 // Last camera decision from laptop heartbeat â€” used when posting /weight.
@@ -549,12 +673,12 @@ bool weighArmedClean = false;
 // GATE cycle (Clean/Dirty/Crack): set when GATE opens; blocks *next* GATE until done.
 // Clean clears after SORT+PUSH; Dirty/Crack clear when GATE (+QUALITY) back at rest.
 bool gateCycleBusy = false;
-bool gateCycleNeedsPush = false;  // true = Clean path (weigh → SORT → PUSH)
+bool gateCycleNeedsPush = false;  // true = Clean path (weigh ? SORT ? PUSH)
 // Camera clear (scan/pending/no egg) arms the next pass.
 bool gateCamClearSince = true;
 unsigned long gateCycleStartedMs = 0;
 int lastSwungWantSide = 0;        // 0=idle arm, -1=Clean, +1=Dirty/Crack
-bool pendingAfterReject = false;  // after Dirty/Crack 3s rest — next grade without SORT wait
+bool pendingAfterReject = false;  // after Dirty/Crack 3s rest ï¿½ next grade without SORT wait
 int rejectRestSide = 0;           // +1 after Dirty/Crack; other side (Clean) allowed immediately
 bool gateEggSeenPrev = false;     // rising eggSeen = new pass (second Dirty/Crack)
 unsigned long weighArmedUntil = 0;
@@ -566,12 +690,12 @@ long padEmptyBaseD = 0;          // empty bend baseline for arrival sense
 int padArrivalHits = 0;
 int padEmptyHits = 0;
 long keepEggD = 0;  // last good egg-band bend (survives HX711 hops)
-// Real ~40–85g egg on 1kg @ factor~4: d≈140–380. Above ~420 = spike/hop — never lock.
+// Real ~40ï¿½85g egg on 1kg @ factor~4: dï¿½140ï¿½380. Above ~420 = spike/hop ï¿½ never lock.
 const long EGG_GOOD_D_MIN = 140;
 const long EGG_GOOD_D_MAX = 380;
 const long EGG_HOP_D_MIN = 420;
 unsigned long settleQuietAt = 0;  // when d first quiet in egg band after land
-bool needPostGateTare = false;    // GATE/PUSH shake leaves d≈24 on empty wood
+bool needPostGateTare = false;    // GATE/PUSH shake leaves dï¿½24 on empty wood
 bool needForceRezero = false;     // after weigh: snap zero (empty pad was d=600+)
 bool sawEmptySinceWeigh = true;   // must see empty after result before next egg
 unsigned long forceRezeroAfter = 0;
@@ -581,10 +705,10 @@ const unsigned long WEIGH_ARMED_MS = 120000UL;
 // Camera Clean â†’ egg reaches pad (belt travel ~4â€“5s; use 5s so early locks never fire).
 const unsigned long PAD_TRAVEL_MS = 5000UL;
 // Rising bend above empty baseline = egg arrived (soft cell).
-const long PAD_ARRIVAL_RISE_D = 8L;  // soft empty~6 → egg~20; large-bend cells also OK
+const long PAD_ARRIVAL_RISE_D = 8L;  // soft empty~6 ? egg~20; large-bend cells also OK
 // Settle then weigh. Detect must see real EMPTY first or empty hops fake-weigh.
 const unsigned long PAD_IMPACT_SETTLE_MS = 1500UL;
-const unsigned long EGG_HOLD_DETECT_MS = 2000UL;  // sustained egg — not 1s noise
+const unsigned long EGG_HOLD_DETECT_MS = 2000UL;  // sustained egg ï¿½ not 1s noise
 const unsigned long SETTLE_QUIET_MS = 500UL;
 unsigned long eggDetectArmAfter = 0;  // block detect after hop/entrance/remove
 unsigned long gateHoldUntil = 0;
@@ -601,11 +725,11 @@ bool calLivePending = false;     // after tare, first stable ~50g bend upgrades 
 // 1 kg: placeholder until first egg AUTO-CAL (factor = d / 55).
 const float SOFT_GPC = 1.0f;
 const float SOFT_FACTOR = 1.0f;
-const long AUTO_CAL_MIN_D = 28;  // your pad egg can sit ~d30–200
+const long AUTO_CAL_MIN_D = 28;  // your pad egg can sit ~d30ï¿½200
 #if SCALE_ONLY
 const float AUTO_CAL_KNOWN_G = 50.0f;  // known reference only (prefer typed c50)
 #else
-const float AUTO_CAL_KNOWN_G = 55.0f;  // mid egg — first lock learns factor
+const float AUTO_CAL_KNOWN_G = 55.0f;  // mid egg ï¿½ first lock learns factor
 #endif
 #else
 const float SOFT_GPC = 2.78f;
@@ -618,8 +742,8 @@ const long SOFT_OUTLIER_ABOVE_MED = 18;
 const long SOFT_CLUSTER_RADIUS = 8;
 const long SCALE_STABLE_SPAN = 90;
 #endif
-// Shared by DevKit + CAM — loop()/c50 use these with EGG_DEVKIT 0 or 1.
-float dEmaAbs = 0;          // sustained |d| — empty spikes vs real egg
+// Shared by DevKit + CAM ï¿½ loop()/c50 use these with EGG_DEVKIT 0 or 1.
+float dEmaAbs = 0;          // sustained |d| ï¿½ empty spikes vs real egg
 long serialLastD = 0;       // last good |d| for Serial (ADC-independent prints)
 long serialLastNeed = 140;  // last detect threshold shown on Serial
 // Shared by DevKit + CAM c50 sampling (must exist when EGG_DEVKIT is 0).
@@ -653,11 +777,65 @@ static uint8_t camProbeFailStreak = 0;      // consecutive sensor-probe failures
 static bool camSensorUnsupported = false;   // last fail was ESP_ERR_NOT_SUPPORTED
 static bool camSkipHwJpeg = false;          // this module rejected JPEG (GC2145 / clone)
 static uint32_t camXclkHz = CAM_XCLK_HZ;
+// Reported by GET /sensor so the module can be identified without Serial Monitor.
+static uint16_t camSensorPid = 0;
+static uint8_t camSensorVer = 0;
+static const char* camSensorTag = "not-probed";
+// Real silicon detected at boot. 0x26=OV2640 (0x2642 = PID+VER), 0x3660=OV3660,
+// 0x5640=OV5640, 0x2145/0x2155=GC2145 clone (no HW JPEG).
+// Unknown stays generic/conservative.
+enum CamSensorKind : uint8_t {
+  CAM_SENSOR_UNKNOWN = 0,
+  CAM_SENSOR_OV2640,
+  CAM_SENSOR_OV3660,
+  CAM_SENSOR_OV5640,
+  CAM_SENSOR_GC2145
+};
+static CamSensorKind camSensorKind = CAM_SENSOR_UNKNOWN;
+static bool camExposureUserLocked = false;  // Serial "auto"/"aecNN" wins over defaults
+static bool camManualExposure = true;       // profile sets boot mode; see camIdentifySensor()
+static const char* camSensorName() {
+  switch (camSensorKind) {
+    case CAM_SENSOR_OV2640: return "OV2640";
+    case CAM_SENSOR_OV3660: return "OV3660";
+    case CAM_SENSOR_OV5640: return "OV5640";
+    case CAM_SENSOR_GC2145: return "GC2145";
+    default: return "unknown";
+  }
+}
+static bool camIsOmniVision() {
+  return camSensorKind == CAM_SENSOR_OV2640 ||
+         camSensorKind == CAM_SENSOR_OV3660 ||
+         camSensorKind == CAM_SENSOR_OV5640;
+}
+// Classify the sensor once, from the driver's reported PID. Never infer the
+// model from the board silkscreen - clones are common on AI Thinker modules.
+static void camIdentifySensor(sensor_t* s) {
+  if (!s) return;
+  uint16_t pid = (uint16_t)s->id.PID;
+  bool first = (camSensorPid == 0);
+  camSensorPid = pid;
+  camSensorVer = (uint8_t)s->id.VER;
+  if (pid == 0x26 || pid == 0x2642) camSensorKind = CAM_SENSOR_OV2640;  // driver PID=0x26
+  else if (pid == 0x3660) camSensorKind = CAM_SENSOR_OV3660;
+  else if (pid == 0x5640) camSensorKind = CAM_SENSOR_OV5640;
+  else if (pid == 0x2145 || pid == 0x2155) camSensorKind = CAM_SENSOR_GC2145;
+  else camSensorKind = CAM_SENSOR_UNKNOWN;
+  if (camSensorKind == CAM_SENSOR_GC2145) camSkipHwJpeg = true;
+  // OV sensors do well with sensor AEC + low gain ceiling under steady LED.
+  // GC2145 keeps the proven host/manual closed loop (auto AEC washed the shell).
+  if (first && !camExposureUserLocked) {
+    camManualExposure = (camSensorKind == CAM_SENSOR_GC2145);
+  }
+  Serial.printf("Sensor PID=0x%04x VER=0x%02x name=%s hwJpeg=%s\n",
+                (unsigned)pid, (unsigned)camSensorVer, camSensorName(),
+                camSkipHwJpeg ? "false" : "true");
+}
 bool beltOn = false;
 bool motorRun = false;
 bool motorForward = true;
-bool irEgg = false;       // legacy flag — always false (IR removed)
-bool eggLatched = false;  // legacy flag — always false (IR removed)
+bool irEgg = false;       // legacy flag ï¿½ always false (IR removed)
+bool eggLatched = false;  // legacy flag ï¿½ always false (IR removed)
 unsigned long eggLatchAt = 0;
 bool pushArmed = false;
 bool pushReturn = false;
@@ -717,8 +895,8 @@ void servoReattach();
 void localGateAfterWeight();
 #endif
 #if EGG_DEVKIT
-void testAllServos();        // Serial: all | servos | horn — every station horn once
-void parkAllServosMiddle();  // Serial: mid | home | park — all horns to middle
+void testAllServos();        // Serial: all | servos | horn ï¿½ every station horn once
+void parkAllServosMiddle();  // Serial: mid | home | park ï¿½ all horns to middle
 bool bootComponentCheck(bool hxOk);
 int hxStabilityCheck(const char* tag);  // 0=FAIL 1=WARN 2=PASS
 #endif
@@ -745,7 +923,7 @@ void postWeightEx(float g, const char* sizeCls, const char* measStatus, bool com
 
 #if EGG_DEVKIT
 float softGramsFromD(long d);
-// Fallback size from delta if grams unavailable (uses c50 or soft 18Δ=50g).
+// Fallback size from delta if grams unavailable (uses c50 or soft 18?=50g).
 String sizeClassFromD(long d) {
   if (d < 0) d = -d;
   if (d < 10) return "";
@@ -758,17 +936,17 @@ String sizeClassFromD(long d) {
 }
 #endif
 
-// Bands (g): S 47–52.9 | M 53–59.9 | L 60–69.9 | J 70–90.0 | >90 none
-// Include 90.0 as Jumbo — quarter-gram rounding used to drop 89.9 → 90.0 → no class.
+// Bands (g): S 47ï¿½52.9 | M 53ï¿½59.9 | L 60ï¿½69.9 | J 70ï¿½90.0 | >90 none
+// Include 90.0 as Jumbo ï¿½ quarter-gram rounding used to drop 89.9 ? 90.0 ? no class.
 String sizeClassOf(float g) {
   float w = g;
   if (w < 0) w = 0;
-  if (w < SMALL_MIN_G) return "";        // < 47.0 — no class
+  if (w < SMALL_MIN_G) return "";        // < 47.0 ï¿½ no class
   if (w < MEDIUM_MIN_G) return "small";  // [47.0, 53.0)
   if (w < LARGE_MIN_G) return "medium";  // [53.0, 60.0)
   if (w < JUMBO_MIN_G) return "large";   // [60.0, 70.0)
   if (w <= JUMBO_MAX_G) return "jumbo";  // [70.0, 90.0]
-  return "";                             // > 90.0 — overload / not weight
+  return "";                             // > 90.0 ï¿½ overload / not weight
 }
 
 String gradeOf(const String& s) {
@@ -785,10 +963,10 @@ float scaleFactorNow() {
   float f = factor;
 #if EGG_DEVKIT
 #if LOAD_CELL_KG == 1 && SIMPLE_CELL_UI
-  // Automated station — always the built-in factor (no typed c50).
+  // Automated station ï¿½ always the built-in factor (no typed c50).
   return CELL_COUNTS_PER_GRAM;
 #elif LOAD_CELL_KG == 1
-  // Prefer typed/learned c50. 1kg eggs are ~400–2000 counts/g — reject bogus ~1.0 factors.
+  // Prefer typed/learned c50. 1kg eggs are ~400ï¿½2000 counts/g ï¿½ reject bogus ~1.0 factors.
   if (!calIsSoftAuto && calRestD >= 200 && calKnownG >= 40.0f) {
     float fCal = (float)calRestD / calKnownG;
     if (fCal >= 200.0f && fCal <= 2500.0f) f = fCal;
@@ -811,7 +989,7 @@ float scaleFactorNow() {
   return f;
 }
 
-// IoT grams from raw delta — one path for FSM, Serial UI, and /weight.
+// IoT grams from raw delta ï¿½ one path for FSM, Serial UI, and /weight.
 float cellGramsFromD(long d) {
   if (d < 0) d = -d;
   float f = scaleFactorNow();
@@ -826,12 +1004,12 @@ float cellGramsFromD(long d) {
 }
 
 #if EGG_DEVKIT
-// Map resting delta → size grams. Soft pad compresses M/L/J — stretch above 48g
+// Map resting delta ? size grams. Soft pad compresses M/L/J ï¿½ stretch above 48g
 // so a jumbo that only moves a few counts past 50g still reaches JUMBO lane.
 float softGramsFromD(long d) {
   if (d < 0) d = -d;
 #if LOAD_CELL_KG == 1
-  // Same Bogde path as live weigh — never invent grams from refD=18.
+  // Same Bogde path as live weigh ï¿½ never invent grams from refD=18.
   return cellGramsFromD(d);
 #else
   float refD = (calRestD >= 12) ? (float)calRestD : 18.0f;
@@ -857,7 +1035,7 @@ float actualGrams(long d) {
 }
 
 #if EGG_DEVKIT
-// High-resolution soft-cell lock: settle → many samples → trimmed cluster mean.
+// High-resolution soft-cell lock: settle ? many samples ? trimmed cluster mean.
 float lastSampleRestDf = 0;  // filled by sampleRestDelta
 
 long sampleRestDelta(int reads, unsigned long settleMs, long* peakOut) {
@@ -920,7 +1098,7 @@ long sampleRestDelta(int reads, unsigned long settleMs, long* peakOut) {
   }
 
   long med = softCalD(use, un);
-  // Cluster around median — radius scales with bend size (soft cell d~1800).
+  // Cluster around median ï¿½ radius scales with bend size (soft cell d~1800).
   long radius = 14;
   if (emptyNoiseD > 8) radius = emptyNoiseD + 6;
   if (med > 80) radius = med / 8;
@@ -947,13 +1125,13 @@ long sampleRestDelta(int reads, unsigned long settleMs, long* peakOut) {
   }
   lastSampleRestDf = dFloat;
   lastEggLockDf = dFloat;
-  // Hand slam only when small bends — large soft-cell d always flickers.
+  // Hand slam only when small bends ï¿½ large soft-cell d always flickers.
   if (out < 80 && peak >= out + 60 && peak >= 90) return -2;
   if (out >= 80 && peak > out * 2 && peak >= out + 200) return -2;
   return out;
 }
 
-// Grams from float delta — light eggs differ by ~1–3 counts; float mean recovers that.
+// Grams from float delta ï¿½ light eggs differ by ~1ï¿½3 counts; float mean recovers that.
 float serialGramsFromDf(float d) {
   if (d < 0) d = -d;
   float g = d / scaleFactorNow();
@@ -989,7 +1167,7 @@ long medianLong(long* a, int n) {
 
 #if SIMPLE_CELL_UI
 // Digital-scale style Serial UI:
-//   boot → zero → ready → weighing egg → live current weight… → locked current weight
+//   boot ? zero ? ready ? weighing egg ? live current weightï¿½ ? locked current weight
 // 0=boot 1=ready 2=live weighing 3=locked result
 static uint8_t scaleUiPhase = 0;
 static float scaleUiLastLiveG = -999.0f;
@@ -1002,7 +1180,7 @@ static void scaleUiBoot(float preG) {
   Serial.println("current weight: 0.00 g");
   Serial.println("setting current weight as zero");
   Serial.println("weighing is ready");
-  Serial.flush();
+  EGG_FLUSH();
   scaleUiPhase = 1;
   scaleUiLastLiveG = 0;
   scaleUiLiveAt = 0;
@@ -1010,19 +1188,19 @@ static void scaleUiBoot(float preG) {
 static void scaleUiWeighingEgg() {
   if (scaleUiPhase == 2 || scaleUiPhase == 3) return;
   Serial.println("weighing egg");
-  Serial.flush();
+  EGG_FLUSH();
   scaleUiPhase = 2;
-  // Keep lastLiveG / liveAt — resetting them caused instant 0.00 UART floods.
+  // Keep lastLiveG / liveAt ï¿½ resetting them caused instant 0.00 UART floods.
   scaleUiLastLiveG = -1.0f;  // force first real grams to count as a jump
 }
 static void scaleUiLive(float g) {
-  // True load-cell grams only (Δraw / factor). Median of recent samples kills
-  // 0↔egg flicker — does NOT invent or stretch mass.
+  // True load-cell grams only (?raw / factor). Median of recent samples kills
+  // 0?egg flicker ï¿½ does NOT invent or stretch mass.
   if (scaleUiPhase == 0 || scaleUiPhase == 3) return;
   if (g < 0) g = 0;
   if (g > LIVE_MAX_G) g = LIVE_MAX_G;
   if (g < 0.4f) g = 0;
-  // Ready/idle: boot + backToReady already printed 0.00 — never stream empty.
+  // Ready/idle: boot + backToReady already printed 0.00 ï¿½ never stream empty.
   if (scaleUiPhase == 1 && g < 0.4f) return;
   unsigned long t = millis();
   static float ring[5];
@@ -1066,11 +1244,11 @@ static void scaleUiLive(float g) {
     g = tmp[rn / 2];
   }
   if (g < 0.4f) g = 0;
-  // Still empty while "weighing" — wait for backToReady; do not spam 0.00.
+  // Still empty while "weighing" ï¿½ wait for backToReady; do not spam 0.00.
   if (g < 0.4f) return;
   float dg = g - scaleUiLastLiveG;
   if (dg < 0) dg = -dg;
-  // Hard floor so HX711 loop (~every 2–5 ms) can never flood UART / starve WiFi.
+  // Hard floor so HX711 loop (~every 2ï¿½5 ms) can never flood UART / starve WiFi.
   if (scaleUiLiveAt != 0 && (t - scaleUiLiveAt) < 400UL) return;
   bool same = (dg < 0.25f) && (scaleUiLiveAt != 0);
   bool due = (scaleUiLiveAt == 0) || ((t - scaleUiLiveAt) >= 1000UL);
@@ -1085,7 +1263,7 @@ static void scaleUiResult(float g) {
   if (scaleUiPhase == 3) return;  // one locked reading
   if (g < 0) g = 0;
   Serial.printf("current weight: %.2f g\n", g);  // resting grams, egg sitting on the pad
-  Serial.flush();
+  EGG_FLUSH();
   scaleUiPhase = 3;
 }
 static void scaleUiBackToReady() {
@@ -1093,7 +1271,7 @@ static void scaleUiBackToReady() {
   Serial.println("setting current weight as zero");
   Serial.printf("current weight: %.2f g\n", 0.0f);
   Serial.println("weighing is ready");
-  Serial.flush();
+  EGG_FLUSH();
   scaleUiPhase = 1;
 }
 static void scaleUiCurrent(float g) {
@@ -1143,11 +1321,11 @@ void printIdleScale(long delta) {
   eggSession = false;
 #if !SIMPLE_CELL_UI && !SCALE_ONLY
 #if GATE_FROM_FARM
-  Serial.println("Ready — put egg on pad (no typing)");
+  Serial.println("Ready ï¿½ put egg on pad (no typing)");
 #else
   Serial.println("Put egg on pad, then type: egg");
 #endif
-  Serial.flush();
+  EGG_FLUSH();
 #endif
 #endif
   needIdlePrint = false;
@@ -1160,7 +1338,7 @@ void printIdleScale(long delta) {
   mustSeeEmpty = false;
   sessionDone = false;
   eggSeenHits = 0;
-  // Do NOT clear eggResultPrinted / force empty latch here — that caused
+  // Do NOT clear eggResultPrinted / force empty latch here ï¿½ that caused
   // ghost weighs (empty=1 while d=235) and RESULT after egg already gone.
   weightShown = false;
   announceEggRemoved = false;
@@ -1175,7 +1353,7 @@ void printIdleScale(long delta) {
   padArrivalHits = 0;
   padEmptyHits = 0;
 #if SCALE_ONLY
-  // Only arm empty when pad is truly quiet — never with residual d=100+.
+  // Only arm empty when pad is truly quiet ï¿½ never with residual d=100+.
   {
     long z = emptyAdc != 0 ? emptyAdc : idleAdc;
     long dChk = 0;
@@ -1195,7 +1373,7 @@ void printIdleScale(long delta) {
       needForceRezero = false;
       nextEggArmAfter = 0;
     } else {
-      // Do NOT set needForceRezero / eggResultPrinted — that froze Serial
+      // Do NOT set needForceRezero / eggResultPrinted ï¿½ that froze Serial
       // on "Lift egg for tare" and blocked EMPTY forever.
       padEmptyLatched = false;
       sawEmptySinceWeigh = false;
@@ -1207,7 +1385,7 @@ void printIdleScale(long delta) {
   }
 #else
 #if !SIMPLE_CELL_UI
-  Serial.println("Status: WAITING — confirm EMPTY, then put egg on CELL");
+  Serial.println("Status: WAITING ï¿½ confirm EMPTY, then put egg on CELL");
 #endif
 #endif
 #endif
@@ -1266,7 +1444,7 @@ void printEggRemoved(long delta) {
 #endif
   printIdleScale(0);
 #if EGG_DEVKIT && !SIMPLE_CELL_UI
-  Serial.println("Ready — confirm EMPTY, then put next egg");
+  Serial.println("Ready ï¿½ confirm EMPTY, then put next egg");
 #endif
 }
 
@@ -1275,7 +1453,7 @@ void clearEggToEmpty(long dNow);  // defined after smoothD / holdPeakD
 #if EGG_DEVKIT
 // Slow Serial lines so weigh steps are readable in Serial Monitor.
 static void weighPrint(const char* line) {
-  Serial.println(line);  // no flush/delay — those froze Serial on egg place
+  Serial.println(line);  // no flush/delay ï¿½ those froze Serial on egg place
 }
 static void weighPrintf(const char* fmt, ...) {
   char buf[160];
@@ -1287,12 +1465,12 @@ static void weighPrintf(const char* fmt, ...) {
 }
 #endif
 
-// SMARTSORT Serial lock print (egg on cell → stable grams + size + SORT).
+// SMARTSORT Serial lock print (egg on cell ? stable grams + size + SORT).
 void printEggResult(float g) {
   if (eggResultPrinted) return;
   float w = displayGrams(g);
   if (w < 0) w = 0;
-  // Always class from measured grams — NEVER softGramsFromD (that made 36g → JUMBO).
+  // Always class from measured grams ï¿½ NEVER softGramsFromD (that made 36g ? JUMBO).
   String cls = sizeClassOf(g);
 #if EGG_DEVKIT && LOAD_CELL_KG == 1 && !SCALE_ONLY
   if (!cls.length() && w >= WEIGH_ACCEPT_MIN_G && w <= WEIGH_ACCEPT_MAX_G) {
@@ -1302,7 +1480,7 @@ void printEggResult(float g) {
     else cls = "jumbo";
   }
 #endif
-  // Outside 50–85 g: report weight, do not invent SMALL/JUMBO.
+  // Outside 50ï¿½85 g: report weight, do not invent SMALL/JUMBO.
   if (!cls.length()) {
     eggResultPrinted = true;
     sessionDone = true;
@@ -1339,9 +1517,12 @@ void printEggResult(float g) {
   else if (pendingSize.equalsIgnoreCase("large")) lane = 3;
 #if SIMPLE_CELL_UI
   scaleUiResult(w);  // prints locked current weight once
+  Serial.printf("========== WEIGHT RESULT ==========\n");
+  Serial.printf("Weight: %.2f g\n", w);
   Serial.printf("Egg Size: %s\n", gradeOf(pendingSize).c_str());
-  Serial.printf("→ SORT lane %d\n", lane);
-  Serial.flush();
+  Serial.printf("? SORT lane %d\n", lane);
+  Serial.println("==================================");
+  EGG_FLUSH();
 #elif SCALE_ONLY
   (void)lane;
 #elif EGG_DEVKIT
@@ -1354,7 +1535,7 @@ void printEggResult(float g) {
   Serial.println("Status: STABLE");
   Serial.printf("baseline_raw=%ld  lock_d=%ld  factor=%.6f\n",
                 zero, lastEggLockD, scaleFactorNow());
-  Serial.printf("→ SORT lane %d then PUSH\n", lane);
+  Serial.printf("? SORT lane %d then PUSH\n", lane);
   Serial.println("================================");
 #else
   Serial.println();
@@ -1362,11 +1543,11 @@ void printEggResult(float g) {
   Serial.printf("Weight: %.2f g\n", w);
   Serial.printf("Egg Size: %s\n", gradeOf(pendingSize).c_str());
   Serial.println("Status: STABLE");
-  Serial.printf("→ SORT lane %d then PUSH\n", lane);
+  Serial.printf("? SORT lane %d then PUSH\n", lane);
 #endif
 }
 
-// Soft cal helpers — used by DevKit egg lock AND CAM c50 (#else) path.
+// Soft cal helpers ï¿½ used by DevKit egg lock AND CAM c50 (#else) path.
 long softCalD(long* buf, int n) {
   if (n <= 0) return 0;
   if (n == 1) return buf[0];
@@ -1403,7 +1584,7 @@ long softSpanD(long* buf, int n) {
   return hi - lo;
 }
 
-// Span after dropping outer 25% — soft flicker min/max must not fail c50.
+// Span after dropping outer 25% ï¿½ soft flicker min/max must not fail c50.
 long softTrimSpanD(long* buf, int n) {
   if (n <= 0) return 0;
   if (n < 8) return softSpanD(buf, n);
@@ -1427,7 +1608,7 @@ long softTrimSpanD(long* buf, int n) {
 }
 
 #if EGG_DEVKIT
-// Best accuracy on soft cell: mean of samples within ±radius of median (kills dips+slams).
+// Best accuracy on soft cell: mean of samples within ï¿½radius of median (kills dips+slams).
 long softClusterD(long* buf, int n) {
   if (n <= 0) return 0;
   if (n == 1) return buf[0];
@@ -1446,14 +1627,14 @@ long softClusterD(long* buf, int n) {
   return (sum + cnt / 2) / cnt;
 }
 
-// Alias kept for c50/v50 call sites — cluster is more accurate than upper-half.
+// Alias kept for c50/v50 call sites ï¿½ cluster is more accurate than upper-half.
 long softRestD(long* buf, int n) {
   return softClusterD(buf, n);
 }
 
-// After ENTRANCE moves: pad shakes — clear egg latch and block CELL until quiet.
+// After ENTRANCE moves: pad shakes ï¿½ clear egg latch and block CELL until quiet.
 void noteEntranceScaleShock() {
-  // ENTRANCE shakes the 1 kg cell hard — clear latch, then re-arm empty after quiet.
+  // ENTRANCE shakes the 1 kg cell hard ï¿½ clear latch, then re-arm empty after quiet.
   entranceScaleQuietUntil = millis() + 2500UL;
   eggDetectArmAfter = millis() + 3000UL;  // no fake egg from servo shake
   forceResetDEma = true;
@@ -1474,7 +1655,7 @@ void noteEntranceScaleShock() {
 bool scaleMotionBusy() {
   if (sortCycleBusy || pushArmed || pushReturn) return true;
   if (millis() < gateHoldUntil) return true;
-  // ENTRANCE EMI spikes HX711 (log: empty d=2000–20000 while TOP). Always quiet then.
+  // ENTRANCE EMI spikes HX711 (log: empty d=2000ï¿½20000 while TOP). Always quiet then.
   if (entranceDownBusy || entranceMovingUp) return true;
   if (millis() < entranceScaleQuietUntil) return true;
   return false;
@@ -1493,10 +1674,10 @@ bool commitEggResult(float lockG) {
   // One egg â†’ one result. Never print twice for the same session.
   if (eggResultPrinted || weightShown) return true;
 #if EGG_DEVKIT && GATE_FROM_FARM
-  // Crack/Dirty never weigh — only Clean goes to HX711 → SORT → PUSH.
+  // Crack/Dirty never weigh ï¿½ only Clean goes to HX711 ? SORT ? PUSH.
   if (rejectedEgg || farmSortResult[0] == 'R' || !strncmp(farmCamResult, "Crack", 5) || !strncmp(farmCamResult, "Dirty", 5)) {
 #if !SERIAL_WEIGHT_ONLY
-    Serial.println("Skip weigh — camera Crack/Dirty (no scale)");
+    Serial.println("Skip weigh ï¿½ camera Crack/Dirty (no scale)");
 #endif
     weighArmedClean = false;
     weighArmedUntil = 0;
@@ -1508,7 +1689,7 @@ bool commitEggResult(float lockG) {
   float w = lockG;
   if (w < 0) w = 0;
 #if SIMPLE_CELL_UI
-  // Station UI: still require real egg band for SORT accuracy (was ≥5g → mis-class).
+  // Station UI: still require real egg band for SORT accuracy (was =5g ? mis-class).
   if (w < WEIGH_ACCEPT_MIN_G || w > WEIGH_ACCEPT_MAX_G) return false;
   float minCommitG = WEIGH_ACCEPT_MIN_G;
 #else
@@ -1521,7 +1702,7 @@ bool commitEggResult(float lockG) {
     long presentD = serialLastD;
     if ((long)(dEmaAbs + 0.5f) > presentD) presentD = (long)(dEmaAbs + 0.5f);
 #if SCALE_ONLY
-    // After c50 (d≈200 for 50g): residual d=40–90 must not commit.
+    // After c50 (dï¿½200 for 50g): residual d=40ï¿½90 must not commit.
     long needPresent = 100;
     if (calRestD >= 50) {
       long fromCal = (calRestD * 50L) / 100L;
@@ -1531,7 +1712,7 @@ bool commitEggResult(float lockG) {
       static unsigned long lastGoneMsg = 0;
       if (millis() - lastGoneMsg >= 3000UL) {
         lastGoneMsg = millis();
-        Serial.printf("Wait — egg must stay on pad (d=%ld need≥%ld)\n",
+        Serial.printf("Wait ï¿½ egg must stay on pad (d=%ld need=%ld)\n",
                       presentD, needPresent);
       }
       return false;
@@ -1541,14 +1722,14 @@ bool commitEggResult(float lockG) {
     long needPresent = 70;
     if (calRestD >= 70) needPresent = (calRestD * 50L) / 100L;
     if (needPresent < 70) needPresent = 70;
-    // Hops drop instant d — keepEggD / last lock prove egg still on pad.
+    // Hops drop instant d ï¿½ keepEggD / last lock prove egg still on pad.
     if (keepEggD > presentD) presentD = keepEggD;
     if (lastEggLockD > presentD) presentD = lastEggLockD;
     if (presentD < needPresent) {
       static unsigned long lastGoneMsg = 0;
       if (millis() - lastGoneMsg >= 3000UL) {
         lastGoneMsg = millis();
-        Serial.printf("Wait — egg must stay on pad (d=%ld need≥%ld)\n",
+        Serial.printf("Wait ï¿½ egg must stay on pad (d=%ld need=%ld)\n",
                       presentD, needPresent);
       }
       return false;
@@ -1569,7 +1750,7 @@ bool commitEggResult(float lockG) {
     lockG = scaled;
     w = displayGrams(lockG);
   }
-  // After known-weight cal: reject residual “eggs” under ~45 g.
+  // After known-weight cal: reject residual ï¿½eggsï¿½ under ~45 g.
   minCommitG = (!calIsSoftAuto && calRestD >= 28) ? 45.0f : 8.0f;
 #elif !SIMPLE_CELL_UI
   if (w < minCommitG && lastEggLockD > 0 && calRestD >= 70 && calKnownG >= 40.0f) {
@@ -1580,14 +1761,14 @@ bool commitEggResult(float lockG) {
     }
   }
 #endif
-  // SIMPLE_CELL_UI: lockG stays HX711 grams (Δraw / factor) — no invent/rescale.
+  // SIMPLE_CELL_UI: lockG stays HX711 grams (?raw / factor) ï¿½ no invent/rescale.
 #endif
   if (w < minCommitG) {
 #if !SIMPLE_CELL_UI
     static unsigned long lastLowMsgAt = 0;
     if (millis() - lastLowMsgAt >= 4000UL) {
       lastLowMsgAt = millis();
-      Serial.printf("Still weighing… %.0fg d=%ld (need ≥%.0fg)\n",
+      Serial.printf("Still weighingï¿½ %.0fg d=%ld (need =%.0fg)\n",
                     w, lastEggLockD, minCommitG);
     }
 #endif
@@ -1595,7 +1776,7 @@ bool commitEggResult(float lockG) {
   }
   String cls = sizeClassOf(lockG);
 #if SCALE_ONLY
-  // Outside 50–85 g still commits Weight once; class = OUTSIDE (do not clamp into Jumbo).
+  // Outside 50ï¿½85 g still commits Weight once; class = OUTSIDE (do not clamp into Jumbo).
 #elif SIMPLE_CELL_UI
   // Report real grams; class from bands only (no clamp into Jumbo).
   if (!cls.length() && w >= SMALL_MIN_G && w < MEDIUM_MIN_G) cls = "small";
@@ -1603,11 +1784,11 @@ bool commitEggResult(float lockG) {
   if (!cls.length() && w >= WEIGH_ACCEPT_MIN_G && w < SMALL_MIN_G) cls = "small";
   if (!cls.length()) return false;
 #else
-  // 30–50g → SMALL; 50–55 M, 55–60 L path via sizeClassOf; up to 70 ok.
+  // 30ï¿½50g ? SMALL; 50ï¿½55 M, 55ï¿½60 L path via sizeClassOf; up to 70 ok.
   if (!cls.length() && w >= WEIGH_ACCEPT_MIN_G && w < SMALL_MIN_G) {
     cls = "small";
 #if !SIMPLE_CELL_UI
-    Serial.printf("Light egg %.1fg → SMALL lane (under 50g band)\n", w);
+    Serial.printf("Light egg %.1fg ? SMALL lane (under 50g band)\n", w);
 #endif
   }
   if (!cls.length() && w >= JUMBO_MIN_G && w <= WEIGH_ACCEPT_MAX_G) {
@@ -1615,7 +1796,7 @@ bool commitEggResult(float lockG) {
   }
   if (!cls.length()) {
 #if !SIMPLE_CELL_UI
-    Serial.printf("Weight %.1f g — not in S/M/L/J band, not committed\n", w);
+    Serial.printf("Weight %.1f g ï¿½ not in S/M/L/J band, not committed\n", w);
 #endif
     return false;
   }
@@ -1650,9 +1831,9 @@ bool commitEggResult(float lockG) {
   printEggResult(lockG);
 #if SCALE_ONLY
   postedEgg = true;
-  sizeDone = true;  // no SORT/PUSH — lift egg by hand for next
+  sizeDone = true;  // no SORT/PUSH ï¿½ lift egg by hand for next
 #elif EGG_DEVKIT
-  // Station always SORT→PUSH after RESULT (ARDUINO_LOCAL=0 was skipping sizeSweep).
+  // Station always SORT?PUSH after RESULT (ARDUINO_LOCAL=0 was skipping sizeSweep).
   postedEgg = true;
   inspectedEgg = true;
   camRejectDone = true;
@@ -1662,7 +1843,7 @@ bool commitEggResult(float lockG) {
   pushReturn = false;
   sortCycleBusy = false;
   sizeSweep(pendingSize, true);
-  // Stable FSM lock → measured (not uncalibrated placeholder).
+  // Stable FSM lock ? measured (not uncalibrated placeholder).
   postWeightEx(displayGrams(lockG), pendingSize.c_str(), "measured", true);
 #else
   postWeightEx(displayGrams(lockG), pendingSize.c_str(), "measured", true);
@@ -1672,7 +1853,7 @@ bool commitEggResult(float lockG) {
 
 #if EGG_DEVKIT
 void servoPausePulses() {
-  // Quiet PUSH/SORT for HX711. Keep GATE soft-PWM if Clean/Crack is open —
+  // Quiet PUSH/SORT for HX711. Keep GATE soft-PWM if Clean/Crack is open ï¿½
   // killing P14 here made "Clean" look like the gateway never opened.
   if (servoTimer && servoTimerRunning) {
     esp_timer_stop(servoTimer);
@@ -1694,7 +1875,7 @@ bool tareMedianNow(const char* why) {
   servoPausePulses();
   latchSckLow();
 #if SIMPLE_CELL_UI
-  // Instant tare — a few reads only (was hundreds of ms of delay).
+  // Instant tare ï¿½ a few reads only (was hundreds of ms of delay).
   for (int i = 0; i < (isBoot ? 2 : 3); i++) {
     long junk = 0;
     hxReadOnce(&junk);
@@ -1750,7 +1931,7 @@ bool tareMedianNow(const char* why) {
         buf[n++] = v;
       }
 #if SIMPLE_CELL_UI
-      // no delay — HX711 rate-limits itself
+      // no delay ï¿½ HX711 rate-limits itself
 #elif SCALE_ONLY
       delay(isBoot ? 12 : 20);
 #else
@@ -1761,7 +1942,7 @@ bool tareMedianNow(const char* why) {
     if (n < 3) continue;
 #else
     if (n < (isBoot ? 6 : 12)) {
-      Serial.printf("Tare retry (%s) — few samples n=%d lastRaw=%ld\n",
+      Serial.printf("Tare retry (%s) ï¿½ few samples n=%d lastRaw=%ld\n",
                     why, n, hxLastRaw);
       delay(200);
       continue;
@@ -1820,19 +2001,19 @@ bool tareMedianNow(const char* why) {
       bestMid = mid;
       bestSpan = iqr;
       tareSuspect = true;
-      Serial.printf("Tare soft-OK (%s) iqr=%ld — AUTO zero locked\n", why, iqr);
+      Serial.printf("Tare soft-OK (%s) iqr=%ld ï¿½ AUTO zero locked\n", why, iqr);
       break;
     }
-    // Boot: first usable median → start station immediately (no more retries).
+    // Boot: first usable median ? start station immediately (no more retries).
     if (isBoot && mid != 0) {
       gotStable = true;
       bestMid = mid;
       bestSpan = iqr;
       tareSuspect = true;
-      Serial.printf("Tare BOOT-ACCEPT iqr=%ld idle=%ld — AUTO START\n", iqr, mid);
+      Serial.printf("Tare BOOT-ACCEPT iqr=%ld idle=%ld ï¿½ AUTO START\n", iqr, mid);
       break;
     }
-    Serial.printf("Tare retry (%s) iqr=%ld — empty wood, hands off\n", why, iqr);
+    Serial.printf("Tare retry (%s) iqr=%ld ï¿½ empty wood, hands off\n", why, iqr);
     delay(200);
   }
 
@@ -1840,19 +2021,19 @@ bool tareMedianNow(const char* why) {
   if (!gotStable && bestMid != 0) {
     gotStable = true;
     tareSuspect = true;
-    Serial.printf("Tare WEAK (%s) iqr=%ld — AUTO START anyway\n", why, bestSpan);
+    Serial.printf("Tare WEAK (%s) iqr=%ld ï¿½ AUTO START anyway\n", why, bestSpan);
   }
   if (!gotStable && hxRawOk(hxLastRaw) && !hxStuck(hxLastRaw)) {
     gotStable = true;
     bestMid = hxLastRaw;
     bestSpan = 9999;
     tareSuspect = true;
-    Serial.printf("Tare SNAP raw=%ld — AUTO START\n", bestMid);
+    Serial.printf("Tare SNAP raw=%ld ï¿½ AUTO START\n", bestMid);
   }
   if (!gotStable) {
     lastTareSpan = bestSpan;
     tareSuspect = true;
-    Serial.printf("TARE fail (%s) — station still starts; auto-zero will retry\n", why);
+    Serial.printf("TARE fail (%s) ï¿½ station still starts; auto-zero will retry\n", why);
     servoResumePulses();
     return false;
   }
@@ -1890,7 +2071,7 @@ bool tareMedianNow(const char* why) {
       emptyNoiseD = absBuf[(an * 3) / 4];
       if (emptyNoiseD < 6) emptyNoiseD = 6;
 #if LOAD_CELL_KG == 1
-      // Use tare IQR — do not inflate noiseD to 120 (that forced need>=200, egg d~169 missed).
+      // Use tare IQR ï¿½ do not inflate noiseD to 120 (that forced need>=200, egg d~169 missed).
       emptyNoiseD = bestSpan / 2;
       if (emptyNoiseD < 16) emptyNoiseD = 16;
       if (emptyNoiseD > 60) emptyNoiseD = 60;
@@ -1907,21 +2088,21 @@ bool tareMedianNow(const char* why) {
 #if AUTO_TARE_C50
   autoSoftC50IfNeeded();
   calLivePending = calIsSoftAuto;
-  Serial.println("AUTO — leave empty or put egg on pad (no typing)");
+  Serial.println("AUTO ï¿½ leave empty or put egg on pad (no typing)");
 #else
   if (calRestD >= 12) {
     Serial.printf("Cal locked: %ldg -> %.0fg\n", calRestD, calKnownG);
   } else {
-    Serial.println("Put 50g → c50, or enable AUTO_TARE_C50");
+    Serial.println("Put 50g ? c50, or enable AUTO_TARE_C50");
   }
-  Serial.println("NEXT: egg on pad → type egg");
+  Serial.println("NEXT: egg on pad ? type egg");
 #endif
 #else
 #if SIMPLE_CELL_UI && AUTO_TARE_C50
   autoSoftC50IfNeeded();
   calLivePending = calIsSoftAuto;
 #endif
-  // SCALE_ONLY / SIMPLE UI: quiet tare — ready message printed by goOnline.
+  // SCALE_ONLY / SIMPLE UI: quiet tare ï¿½ ready message printed by goOnline.
   (void)bestMid;
   autoSoftC50IfNeeded();
   calLivePending = calIsSoftAuto;
@@ -1932,7 +2113,7 @@ bool tareMedianNow(const char* why) {
 
 void autoSoftC50IfNeeded() {
 #if SIMPLE_CELL_UI && LOAD_CELL_KG == 1
-  // Station mode: always automatic — fixed factory factor, never wait for typed c50.
+  // Station mode: always automatic ï¿½ fixed factory factor, never wait for typed c50.
   calRestD = 0;
   calKnownG = 0;
   factor = CELL_COUNTS_PER_GRAM;
@@ -1947,7 +2128,7 @@ void autoSoftC50IfNeeded() {
   if (calRestD >= 12 && !calIsSoftAuto && factor >= FACTOR_MIN && factor <= FACTOR_MAX) {
     return;
   }
-  // Already pending AUTO-CAL — quiet.
+  // Already pending AUTO-CAL ï¿½ quiet.
   if (calIsSoftAuto) return;
 
   // 1kg station: fixed factor, measure every egg (no CAL-only first egg).
@@ -1957,7 +2138,7 @@ void autoSoftC50IfNeeded() {
   if (factor < FACTOR_MIN) factor = SOFT_FACTOR;
   gPerCount = (factor > 0.0001f) ? (1.0f / factor) : GPC_DEFAULT;
 #if LOAD_CELL_KG == 1 && !SCALE_ONLY
-  calIsSoftAuto = false;  // every egg → measured RESULT (no fake 55g / no CAL wait)
+  calIsSoftAuto = false;  // every egg ? measured RESULT (no fake 55g / no CAL wait)
 #else
   calIsSoftAuto = true;
 #endif
@@ -1970,11 +2151,11 @@ void autoSoftC50IfNeeded() {
     Serial.println("----------------------------------------");
 #if LOAD_CELL_KG == 1
     Serial.println("1 kg HX711 CELL FSM (no typing):");
-    Serial.println("  1) EMPTY ok → put egg on CELL");
-    Serial.println("  2) settle → measured Weight → SORT → PUSH");
-    Serial.println("  3) lift → EMPTY → next egg");
+    Serial.println("  1) EMPTY ok ? put egg on CELL");
+    Serial.println("  2) settle ? measured Weight ? SORT ? PUSH");
+    Serial.println("  3) lift ? EMPTY ? next egg");
 #else
-    Serial.println("Put known 50 g → type c50 (optional fine-tune)");
+    Serial.println("Put known 50 g ? type c50 (optional fine-tune)");
 #endif
     Serial.println("----------------------------------------");
   }
@@ -1986,8 +2167,8 @@ void serviceAutoC50(long dNow, float dEma) {
   (void)dEma;
 }
 
-// 1 kg: first egg learns factor = d/55 (CAL ONLY). Wood always wobbles — do not
-// require motionSpan≈0 or CAL never finishes (your "wait still… / no result").
+// 1 kg: first egg learns factor = d/55 (CAL ONLY). Wood always wobbles ï¿½ do not
+// require motionSpanï¿½0 or CAL never finishes (your "wait stillï¿½ / no result").
 bool autoLearnFactorFromBend(long d) {
   if (d < 0) d = -d;
   if (!calIsSoftAuto) return false;
@@ -2016,7 +2197,7 @@ bool autoLearnFactorFromBend(long d) {
     calBandHits++;
     calSumD += use;
     calSumN++;
-    // Wood wobble OK — finish after a few in-band samples or ~2.5s.
+    // Wood wobble OK ï¿½ finish after a few in-band samples or ~2.5s.
     long span = motionSpan();
     bool mildOk = (span <= 220) && (calBandHits >= 3);
     bool timeOk = (millis() - calStartAt >= 2500UL) && (calSumN >= 2);
@@ -2029,17 +2210,17 @@ bool autoLearnFactorFromBend(long d) {
       calSumN = 0;
       calStartAt = 0;
       bestBandD = 0;
-      // fall through → learn
+      // fall through ? learn
     } else {
       if (calBandHits == 1 || (calBandHits % 4) == 0) {
-        Serial.printf("AUTO-CAL sampling… d=%ld span=%ld\n", use, span);
+        Serial.printf("AUTO-CAL samplingï¿½ d=%ld span=%ld\n", use, span);
       }
       return true;
     }
   } else {
     calSkipHits++;
     calBandHits = 0;
-    Serial.printf("AUTO-CAL wait band… d=%ld (need %ld–%ld)\n", use,
+    Serial.printf("AUTO-CAL wait bandï¿½ d=%ld (need %ldï¿½%ld)\n", use,
                   EGG_GOOD_D_MIN, CAL_D_MAX);
     if (calSkipHits >= 10 && bestBandD >= EGG_GOOD_D_MIN) {
       d = bestBandD;
@@ -2068,7 +2249,7 @@ bool autoLearnFactorFromBend(long d) {
   const float known = AUTO_CAL_KNOWN_G;
   float f = (float)d / known;
   if (f < 2.0f || f > 6.0f) {
-    Serial.printf("AUTO-CAL reject factor=%.2f from d=%ld — keep waiting\n", f, d);
+    Serial.printf("AUTO-CAL reject factor=%.2f from d=%ld ï¿½ keep waiting\n", f, d);
     return true;
   }
   if (f < FACTOR_MIN) f = FACTOR_MIN;
@@ -2090,8 +2271,8 @@ bool autoLearnFactorFromBend(long d) {
   scale.set_scale(factor);
   Serial.println();
   Serial.println("========== AUTO-CAL OK (no RESULT) ==========");
-  Serial.printf("1kg factor=%.6f  (d=%ld → ref %.0fg)\n", factor, d, known);
-  Serial.println("Lift egg → EMPTY → put NEXT egg for real Weight + SORT");
+  Serial.printf("1kg factor=%.6f  (d=%ld ? ref %.0fg)\n", factor, d, known);
+  Serial.println("Lift egg ? EMPTY ? put NEXT egg for real Weight + SORT");
   Serial.println("=============================================");
   eggSession = false;
   eggSessionAt = 0;
@@ -2110,7 +2291,7 @@ bool autoLearnFactorFromBend(long d) {
   nextEggArmAfter = millis() + 1500UL;
   liveG = 0;
   scaleG = 0;
-  return true;  // CAL only — no EGG RESULT
+  return true;  // CAL only ï¿½ no EGG RESULT
 }
 #endif
 
@@ -2139,12 +2320,12 @@ void postWeightEx(float g, const char* sizeCls, const char* measStatus, bool com
   (void)sizeCls;
   (void)measStatus;
   (void)commitEgg;
-  Serial.printf("IoT /weight %.1fg skipped — SCALE_ONLY\n", g);
+  Serial.printf("IoT /weight %.1fg skipped ï¿½ SCALE_ONLY\n", g);
   return;
 #endif
   if (WiFi.status() != WL_CONNECTED || strlen(FARM_BACKEND_URL) == 0) {
 #if !SIMPLE_CELL_UI
-    Serial.println("IoT weight skip — WiFi offline (SORT/PUSH still run)");
+    Serial.println("IoT weight skip ï¿½ WiFi offline (SORT/PUSH still run)");
 #endif
     return;
   }
@@ -2154,14 +2335,14 @@ void postWeightEx(float g, const char* sizeCls, const char* measStatus, bool com
   } else {
     urlWeight = String(FARM_BACKEND_URL) + "/weight";
   }
-  // Must share the one HTTP lock with heartbeat — races assert in lwIP pbuf_free.
+  // Must share the one HTTP lock with heartbeat ï¿½ races assert in lwIP pbuf_free.
   if (!takeHttpOut(30)) {
-    Serial.println("IoT weight skip — HTTP busy");
+    Serial.println("IoT weight skip ï¿½ HTTP busy");
     return;
   }
   HTTPClient http;
   http.setReuse(false);
-  // Short timeouts — never freeze Serial after weigh.
+  // Short timeouts ï¿½ never freeze Serial after weigh.
   http.setConnectTimeout(400);
   http.setTimeout(600);
   char eventId[40];
@@ -2190,29 +2371,29 @@ void postWeightEx(float g, const char* sizeCls, const char* measStatus, bool com
     http.end();
   }
 #if EGG_DEVKIT
-  // DevKit has little heap — HTTPS tunnel /weight asserts tlsf and reboots.
-  // LAN only. Keep laptop backend on same Wi‑Fi (:8000).
+  // DevKit has little heap ï¿½ HTTPS tunnel /weight asserts tlsf and reboots.
+  // LAN only. Keep laptop backend on same Wi-Fi (:8000).
 #if !SIMPLE_CELL_UI
-  Serial.printf("IoT POST /weight %.1fg [%s] → HTTP %d%s  %s\n",
+  Serial.printf("IoT POST /weight %.1fg [%s] ? HTTP %d%s  %s\n",
                 g, status, code,
                 (code != 200) ? " (LAN only, no tunnel)" : "",
                 urlWeight.c_str());
 #endif
 #else
-  // CAM / bigger heap: LAN fail → try named tunnel.
+  // CAM / bigger heap: LAN fail ? try named tunnel.
   if (code != 200 && FARM_PUBLIC_URL[0] && (!farmBackendIsHttps() || urlWeight.indexOf("eggsorting") < 0)) {
     String tun = String(FARM_PUBLIC_URL) + "/weight";
-    Serial.printf("IoT /weight LAN HTTP %d — retry tunnel\n", code);
+    Serial.printf("IoT /weight LAN HTTP %d ï¿½ retry tunnel\n", code);
     if (ESP.getFreeHeap() > 80000 && http.begin(tun)) {
       farmHeaders(http);
       code = http.POST((uint8_t*)body, strlen(body));
       http.end();
       if (code == 200) urlWeight = tun;
     } else {
-      Serial.println("IoT tunnel skip — low heap");
+      Serial.println("IoT tunnel skip ï¿½ low heap");
     }
   }
-  Serial.printf("IoT POST /weight %.1fg [%s] → HTTP %d  %s\n",
+  Serial.printf("IoT POST /weight %.1fg [%s] ? HTTP %d  %s\n",
                 g, status, code, urlWeight.c_str());
 #endif
   giveHttpOut();
@@ -2269,7 +2450,7 @@ static void giveHttpOut() {
 int hbFails = 0;  // laptop HB fails â€” also used by postFrame() timeouts
 static int lanPushFailStreak = 0;
 void applyBackend(const char* base);  // defined later
-// Used by heartbeat() — full definition is with the CAM AEC helpers below.
+// Used by heartbeat() ï¿½ full definition is with the CAM AEC helpers below.
 static void camApplyAecFromJson(const char* body);
 
 static bool farmBackendIsHttps() {
@@ -2277,20 +2458,20 @@ static bool farmBackendIsHttps() {
 }
 
 static bool farmPreferLan() {
-  // secrets.h starts with http://… — prefer LAN for near-zero live lag.
+  // secrets.h starts with http://ï¿½ ï¿½ prefer LAN for near-zero live lag.
   return strncmp(FARM_BACKEND_URL, "http://", 7) == 0;
 }
 
 static void farmUseTunnel(const char* why) {
   if (farmBackendIsHttps()) return;
   if (!FARM_PUBLIC_URL[0]) return;
-  // LAN-first for low lag — but after 2 fails the extender is isolating us.
+  // LAN-first for low lag ï¿½ but after 2 fails the extender is isolating us.
   // Black live > slow tunnel. Switch early; LAN retry keeps trying later.
   if (farmPreferLan() && lanPushFailStreak < 2) {
     static unsigned long lastStayLog = 0;
     if (millis() - lastStayLog > 8000UL) {
       lastStayLog = millis();
-      Serial.printf("LAN keep (%s) fail=%u — retry %s\n",
+      Serial.printf("LAN keep (%s) fail=%u ï¿½ retry %s\n",
                     why ? why : "", (unsigned)lanPushFailStreak, FARM_BACKEND_URL);
     }
     applyBackend(FARM_BACKEND_URL);
@@ -2377,11 +2558,11 @@ static int httpsPostRawOnce(const char* path, const uint8_t* body, size_t bodyLe
       camTlsBusy = false;
       return -1;
     }
-    // Connect done — free encode path; socket write does not need camTlsBusy.
+    // Connect done ï¿½ free encode path; socket write does not need camTlsBusy.
     camTlsBusy = false;
   }
 
-  // Fire-and-forget leaves prior HTTP responses in the socket — drain before write
+  // Fire-and-forget leaves prior HTTP responses in the socket ï¿½ drain before write
   // or the TCP window fills and the next POST hangs for seconds.
   {
     unsigned long tDrain = millis();
@@ -2413,7 +2594,7 @@ static int httpsPostRawOnce(const char* path, const uint8_t* body, size_t bodyLe
     wroteOk = true;
     while (sent < bodyLen) {
       size_t chunk = bodyLen - sent;
-      // Bigger chunks = fewer TLS round-trips (was 1KB → multi-second frame lag).
+      // Bigger chunks = fewer TLS round-trips (was 1KB ? multi-second frame lag).
       if (chunk > 4096) chunk = 4096;
       int w = gTunnelCli->write(body + sent, chunk);
       if (w <= 0) {
@@ -2424,8 +2605,8 @@ static int httpsPostRawOnce(const char* path, const uint8_t* body, size_t bodyLe
       delay(0);
     }
     if (wroteOk && fastAck && keepAlive) {
-      // FIRE-AND-FORGET live JPEG — waiting for Cloudflare headers hung the CAM
-      // for 2–4s between frames. Assume 200; soft-drain only what is already here.
+      // FIRE-AND-FORGET live JPEG ï¿½ waiting for Cloudflare headers hung the CAM
+      // for 2ï¿½4s between frames. Assume 200; soft-drain only what is already here.
       code = 200;
       unsigned long t1 = millis();
       while (millis() - t1 < 12UL) {
@@ -2490,7 +2671,7 @@ static int httpsPostRaw(const char* path, const uint8_t* body, size_t bodyLen,
                         const char* contentType, bool keepAlive = true,
                         bool fastAck = false) {
   int code = httpsPostRawOnce(path, body, bodyLen, contentType, keepAlive, false, fastAck);
-  // Stale keep-alive socket after HB / Cloudflare close → one fresh retry.
+  // Stale keep-alive socket after HB / Cloudflare close ? one fresh retry.
   if ((code == -1 || code == -3) && keepAlive) {
     code = httpsPostRawOnce(path, body, bodyLen, contentType, keepAlive, true, fastAck);
   }
@@ -2498,8 +2679,8 @@ static int httpsPostRaw(const char* path, const uint8_t* body, size_t bodyLen,
 }
 
 // HTTPS GET/POST that keeps the JSON body (DevKit GATE needs cleanEgg/eggSeen).
-// Cloudflare often replies Transfer-Encoding: chunked with no Content-Length —
-// the old reader left hbBody empty → GATE never saw cleanEgg.
+// Cloudflare often replies Transfer-Encoding: chunked with no Content-Length ï¿½
+// the old reader left hbBody empty ? GATE never saw cleanEgg.
 static int httpsTlsReadByte(unsigned long deadlineMs) {
   while (millis() < deadlineMs) {
     if (gTunnelCli && gTunnelCli->available()) return gTunnelCli->read();
@@ -2747,7 +2928,7 @@ int postFrame() {
       Serial.printf("TUNNEL push try jpg=%u heap=%u\n",
                     (unsigned)jlen, (unsigned)ESP.getFreeHeap());
     }
-    // Raw TLS — fastAck: do not wait seconds for Cloudflare headers (live lag).
+    // Raw TLS ï¿½ fastAck: do not wait seconds for Cloudflare headers (live lag).
     c = httpsPostRaw("/api/frame", jpg, jlen, "image/jpeg", true, true);
     if (c == 404) c = httpsPostRaw("/frame", jpg, jlen, "image/jpeg", true, true);
   } else {
@@ -2831,8 +3012,7 @@ static volatile int camState = 0;
 static volatile uint32_t camHeap = 0;
 static volatile uint32_t camPsram = 0;
 
-#if EGG_DEVKIT
-// Read HTTP reply even after server closes â€” weak Wiâ€‘Fi often drops late bytes.
+// Read HTTP reply even after server closes ï¿½ used by DevKit GATE HB and CAM LAN HB.
 static int readFarmHttpReply(WiFiClient& cli, char* body, size_t bodyCap, unsigned long maxMs) {
   if (!body || bodyCap < 2) return -1;
   char line[128];
@@ -2881,6 +3061,7 @@ static int readFarmHttpReply(WiFiClient& cli, char* body, size_t bodyCap, unsign
   return -1;
 }
 
+#if EGG_DEVKIT
 // Apply farm Clean/Crack/Dirty to GATE â€” called AFTER Wiâ€‘Fi is fully released.
 static void applyFarmGateFromBody(const char* hbBody) {
   if (!hbBody || !hbBody[0]) return;
@@ -2911,16 +3092,16 @@ static void applyFarmGateFromBody(const char* hbBody) {
   // Clean left; Crack/Dirty right. Prefer explicit Dirty over generic reject.
   bool dirty = camDirty;
   bool crack = camCrack || (rejectEggHb && !dirty && !camClean && !cleanEgg);
-  // Do NOT treat weighArm alone as Clean — that stole Crack/Dirty GATE swings.
+  // Do NOT treat weighArm alone as Clean ï¿½ that stole Crack/Dirty GATE swings.
   bool noCrack = cleanEgg || camClean;
-  // New pass: gateSeq bump, FOV clear→grade, or Dirty/Crack rest re-arm (lastSwung=0).
+  // New pass: gateSeq bump, FOV clear?grade, or Dirty/Crack rest re-arm (lastSwung=0).
   unsigned long gateSeq = parseGateSeq(hbBody);
   bool freshGateSeq = (gateSeq > 0 && gateSeq != lastGateSeqDone);
   bool uiGradeEarly = crack || dirty || cleanEgg || camClean;
   if (scanning || !eggSeen || !uiGradeEarly) {
     gateCamClearSince = true;
     lastSwungWantSide = 0;
-    // FOV idle after Dirty/Crack — same grade may run again on next egg.
+    // FOV idle after Dirty/Crack ï¿½ same grade may run again on next egg.
     pendingAfterReject = false;
     rejectRestSide = 0;
   }
@@ -2931,7 +3112,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
     lastSwungWantSide = 0;
     pendingAfterReject = false;
     rejectRestSide = 0;
-    Serial.println("GATE cycle watchdog — freed for next pass");
+    Serial.println("GATE cycle watchdog ï¿½ freed for next pass");
   }
   // Second Dirty/Crack: farm clears rejectEgg then sets it again (or new gateSeq).
   bool eggSeenRise = eggSeen && !gateEggSeenPrev;
@@ -2945,18 +3126,18 @@ static void applyFarmGateFromBody(const char* hbBody) {
   else if (cleanEgg || camClean) earlyWant = -1;
   bool afterRejectOtherGrade =
     pendingAfterReject && earlyWant != 0 && earlyWant != rejectRestSide;
-  // Same class again (Dirty→Dirty / Crack→Crack) after GATE rest + new reject cue.
+  // Same class again (Dirty?Dirty / Crack?Crack) after GATE rest + new reject cue.
   bool afterRejectSameClass =
     pendingAfterReject && earlyWant == rejectRestSide && earlyWant != 0 && (freshGateSeq || rejectRise || eggSeenRise);
   bool freshDetect =
     freshGateSeq || eggSeenRise || rejectRise || afterRejectOtherGrade || afterRejectSameClass || (gateCamClearSince && uiGradeEarly && lastSwungWantSide == 0 && !pendingAfterReject);
-  // ONLY Clean eggs weigh. Crack/Dirty → GATE+QUALITY bins, never the scale.
+  // ONLY Clean eggs weigh. Crack/Dirty ? GATE+QUALITY bins, never the scale.
   if ((crack || dirty || rejectEggHb) && !noCrack) {
     if (weighArmedClean) {
-      Serial.println("Crack/Dirty — cancel pad weigh (reject path, no scale)");
+      Serial.println("Crack/Dirty ï¿½ cancel pad weigh (reject path, no scale)");
     }
     weighArmedClean = false;
-    // Do not clear gateCycleBusy here — reject GATE may still be in its open→rest cycle.
+    // Do not clear gateCycleBusy here ï¿½ reject GATE may still be in its open?rest cycle.
     if (!gateCycleBusy) {
       gateCycleNeedsPush = false;
     } else if (gateCycleNeedsPush) {
@@ -2971,12 +3152,12 @@ static void applyFarmGateFromBody(const char* hbBody) {
     padArrivalHits = 0;
     padEmptyHits = 0;
   } else if (noCrack && (weighArmHb || cleanEgg || camClean) && !weightShown && !gateCycleBusy && !sortCycleBusy && !pushArmed && !pushReturn && !eggSession && !sizeDone && (freshDetect || weighArmedClean)) {
-    // Arm on new pass (seq or cam clear→grade); keep window if already armed.
+    // Arm on new pass (seq or cam clear?grade); keep window if already armed.
     if (!weighArmedClean || millis() >= weighArmedUntil) {
       if (!freshDetect && !weighArmedClean) {
-        // sticky leftover — do nothing
+        // sticky leftover ï¿½ do nothing
       } else {
-        Serial.println("Farm Clean — auto-zero pad, wait egg, then auto-weigh");
+        Serial.println("Farm Clean ï¿½ auto-zero pad, wait egg, then auto-weigh");
         mustSeeEmpty = false;
         awaitNextEgg = true;
         idleShownOk = true;
@@ -3030,11 +3211,11 @@ static void applyFarmGateFromBody(const char* hbBody) {
     uiGrade = true;
   }
 
-  // Scanning → middle. Pending must NOT yank GATE mid-travel (HB blip / hold gap).
+  // Scanning ? middle. Pending must NOT yank GATE mid-travel (HB blip / hold gap).
   if (scanning || !uiGrade) {
     const bool travelOpen =
       (gateReturnAt != 0 && (long)(millis() - gateReturnAt) < 0) || (gateHoldUntil != 0 && (long)(millis() - gateHoldUntil) < 0);
-    // FOV idle / scanning — next egg may open GATE again.
+    // FOV idle / scanning ï¿½ next egg may open GATE again.
     gateCamClearSince = true;
     if (scanning) {
       if (gateAngle != 0 || gateLatchedSide != 0) {
@@ -3051,7 +3232,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
       if (gateCycleBusy && !gateCycleNeedsPush) {
         gateCycleBusy = false;
       }
-      Serial.println("GATE middle — scanning (wait UI result)");
+      Serial.println("GATE middle ï¿½ scanning (wait UI result)");
     } else if (!travelOpen && (gateAngle != 0 || gateLatchedSide != 0)) {
       camServoWrite(GATE_CENTER_US);
       gateAngle = 0;
@@ -3072,7 +3253,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
       weighArmedClean = false;
       weighArmedUntil = 0;
       if (!eggSession && !sortCycleBusy && !pushArmed && !pushReturn && !weightShown && gateCycleBusy && gateCycleNeedsPush) {
-        // Clean arm dropped before weigh — free GATE for next grade.
+        // Clean arm dropped before weigh ï¿½ free GATE for next grade.
         gateCycleBusy = false;
         gateCycleNeedsPush = false;
       }
@@ -3080,7 +3261,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
       padEmptyHits = 0;
     }
   } else if (wantSide != 0) {
-    // Clean holds longer for belt; Dirty/Crack 3s then rest — next grade may run (no weigh wait).
+    // Clean holds longer for belt; Dirty/Crack 3s then rest ï¿½ next grade may run (no weigh wait).
     const unsigned long GATE_TRAVEL_MS = (wantSide < 0) ? 5000UL : 3000UL;
     // Clean: next GATE waits until SORT+PUSH. Dirty/Crack: ready again after rest.
     bool newCommit = freshDetect;
@@ -3091,16 +3272,16 @@ static void applyFarmGateFromBody(const char* hbBody) {
       static unsigned long lastStickyLog = 0;
       if (millis() - lastStickyLog > 4000UL) {
         lastStickyLog = millis();
-        Serial.println("GATE idle — sticky grade ignored (wait scan/clear, then next egg)");
+        Serial.println("GATE idle ï¿½ sticky grade ignored (wait scan/clear, then next egg)");
       }
     } else if (gradeBlocked && (newCommit || wrongSide)) {
       static unsigned long lastGateWaitLog = 0;
       if (millis() - lastGateWaitLog > 2500UL) {
         lastGateWaitLog = millis();
         if (gateCycleNeedsPush) {
-          Serial.println("GATE held — wait Clean weigh SORT+PUSH before next grade");
+          Serial.println("GATE held ï¿½ wait Clean weigh SORT+PUSH before next grade");
         } else {
-          Serial.println("GATE held — wait current Dirty/Crack rest before next grade");
+          Serial.println("GATE held ï¿½ wait current Dirty/Crack rest before next grade");
         }
       }
     }
@@ -3116,7 +3297,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
       rejectRestSide = 0;
       gatePwmPaused = false;
       if (wantSide < 0) {
-        Serial.printf("UI Clean seq=%lu — GATE LEFT → rest → wait SORT+PUSH before next\n",
+        Serial.printf("UI Clean seq=%lu ï¿½ GATE LEFT ? rest ? wait SORT+PUSH before next\n",
                       gateSeq);
         gateAndQualityTogether(GATE_LEFT_US, QUALITY_CENTER_US);
         gateAngle = -1;
@@ -3132,13 +3313,13 @@ static void applyFarmGateFromBody(const char* hbBody) {
         weighCooldownUntil = millis() + 400UL;
         weighArmedAt = millis();
       } else {
-        // QUALITY opposite: Dirty → RIGHT bin2, Crack → LEFT bin1.
+        // QUALITY opposite: Dirty ? RIGHT bin2, Crack ? LEFT bin1.
         int qUs = dirty ? QUALITY_DIRTY_US : QUALITY_CRACK_US;
         Serial.printf(
-          "UI %s seq=%lu — GATE RIGHT + QUALITY 50° → AUTO MIDDLE after %lums\n",
+          "UI %s seq=%lu ï¿½ GATE RIGHT + QUALITY 50ï¿½ ? AUTO MIDDLE after %lums\n",
           dirty ? "Dirty" : "Crack", gateSeq, (unsigned long)QUALITY_SIDE_MS);
-        // Do NOT claimServoGpio here — gpio_reset kills LEDC on 9g QUALITY.
-        // Dirty → RIGHT 50°, Crack → LEFT 50°, then auto middle (qualityReturnAt).
+        // Do NOT claimServoGpio here ï¿½ gpio_reset kills LEDC on 9g QUALITY.
+        // Dirty ? RIGHT 50ï¿½, Crack ? LEFT 50ï¿½, then auto middle (qualityReturnAt).
         qualityServoWrite(qUs);
         gateAndQualityTogether(GATE_RIGHT_US, qUs);
         gateAngle = 1;
@@ -3151,7 +3332,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
         padArrivalAt = 0;
         padArrivalHits = 0;
         gateCycleBusy = true;
-        gateCycleNeedsPush = false;  // no weigh wait — ready after 3s rest
+        gateCycleNeedsPush = false;  // no weigh wait ï¿½ ready after 3s rest
         gateCycleStartedMs = millis();
       }
       gateLatchedSide = wantSide;
@@ -3160,10 +3341,10 @@ static void applyFarmGateFromBody(const char* hbBody) {
       gateReturnAt = millis() + GATE_TRAVEL_MS;
       gateHoldUntil = gateReturnAt;
     } else if (gateDecisionPulsed == wantSide && gateAngle != 0) {
-      // Already on correct side — hold only (no hard re-kick / overshoot).
+      // Already on correct side ï¿½ hold only (no hard re-kick / overshoot).
       if (newCommit && gateSeq > 0) lastGateSeqDone = gateSeq;
       gatePwmPaused = false;
-      gatePwmUs = (wantSide < 0) ? GATE_LEFT_US : GATE_RIGHT_US;
+      gateTargetUs = (wantSide < 0) ? GATE_LEFT_US : GATE_RIGHT_US;
       if (gateReturnAt && millis() >= gateReturnAt) {
         // Soft rest after Dirty/Crack RIGHT (hard center kick was overshooting).
         gateAndQualityReturnRestSoft();
@@ -3174,16 +3355,16 @@ static void applyFarmGateFromBody(const char* hbBody) {
         camGateDown = true;
         // Dirty/Crack finished at rest. Clean stays busy until SORT+PUSH.
         if (gateCycleBusy && !gateCycleNeedsPush) {
-          // Dirty/Crack 3s done — no weigh wait. Next Clean OK now; next Dirty/Crack on new eggSeen.
+          // Dirty/Crack 3s done ï¿½ no weigh wait. Next Clean OK now; next Dirty/Crack on new eggSeen.
           gateCycleBusy = false;
           gateCycleStartedMs = 0;
           lastSwungWantSide = 0;
           pendingAfterReject = true;
           rejectRestSide = 1;
           gateCamClearSince = true;
-          Serial.println("GATE+QUALITY middle — Dirty/Crack done (3s); next Clean/Dirty/Crack ready");
+          Serial.println("GATE+QUALITY middle ï¿½ Dirty/Crack done (3s); next Clean/Dirty/Crack ready");
         } else {
-          Serial.println("GATE+QUALITY middle — Clean still waiting weigh/SORT/PUSH");
+          Serial.println("GATE+QUALITY middle ï¿½ Clean still waiting weigh/SORT/PUSH");
         }
         needPostGateTare = true;
       }
@@ -3267,7 +3448,7 @@ static unsigned long parseGateSeq(const char* body) {
   return 0;
 }
 
-// Raw TLS GET — Content-Length body read (HTTPClient getString often returns "").
+// Raw TLS GET ï¿½ Content-Length body read (HTTPClient getString often returns "").
 static int devkitRawHttpsGet(const char* path, char* outBody, size_t outCap) {
   if (outBody && outCap) outBody[0] = 0;
   if (!path || !outBody || outCap < 16) return -1;
@@ -3357,7 +3538,7 @@ static int devkitFetchGateCue(char* outBody, size_t outCap) {
   char raw[384];
   char flags[16];
 
-  // 1) JSON /api/gate-cue first — includes cameraResult Clean/Crack/Dirty.
+  // 1) JSON /api/gate-cue first ï¿½ includes cameraResult Clean/Crack/Dirty.
   {
     int code = devkitRawHttpsGet("/api/gate-cue", raw, sizeof(raw));
     if (code == 200 && raw[0]) {
@@ -3456,7 +3637,7 @@ void heartbeat(float g) {
   (void)g;
   return;
 #else
-  // Allow GATE cue even if pad is occupied — Clean must still open P14.
+  // Allow GATE cue even if pad is occupied ï¿½ Clean must still open P14.
   // Only skip during active ADC settle/sample to protect grams.
 #if USE_CELL_FSM
   if (eggSession && (cellFsmState == 2 || cellFsmState == 3)) return;
@@ -3477,14 +3658,17 @@ void heartbeat(float g) {
   }
 #else
   // Prefer live push: wait for first JPEG, then only HB if campush is idle.
-  // Early HB + HTTPClient::getString raced campush → InstrFetchProhibited reboot loop.
+  // Early HB + HTTPClient::getString raced campush ? InstrFetchProhibited reboot loop.
   if (camJpgLen < 200 && millis() < 30000UL) return;
-  if (!takeHttpOut(80)) return;
+  // Never steal the HTTP lock while a fresh JPEG is waiting to POST ï¿½ that
+  // caused http_last=-2 then Core1 PC=0 crashes every few seconds.
+  if (camPushRunning && camJpgSeq != camJpgPushed) return;
+  if (!takeHttpOut(20)) return;
 #endif
 
 #if EGG_DEVKIT
   // Auto GATE: LAN first, then Cloudflare tunnel gate-cue. Must send device token
-  // (401 without it → Clean never reaches DevKit → gateway never opens).
+  // (401 without it ? Clean never reaches DevKit ? gateway never opens).
   int ip0 = 0, ip1 = 0, ip2 = 0, ip3 = 0;
   const char* pUrl = strstr(activeBackend, "://");
   pUrl = pUrl ? pUrl + 3 : activeBackend;
@@ -3529,7 +3713,7 @@ void heartbeat(float g) {
       c = readFarmHttpReply(cli, hbBody, sizeof(hbBody), replyMs);
       cli.stop();
     }
-    // Always pull gate-cue with token — sticky Clean/Crack for auto GATE.
+    // Always pull gate-cue with token ï¿½ sticky Clean/Crack for auto GATE.
     {
       WiFiClient cli2;
       cli2.setTimeout(replyMs);
@@ -3565,7 +3749,7 @@ void heartbeat(float g) {
   // POST /api/status so IoT marks DevKit online, then GET gate-cue for GATE.
   if (c != 200 || !hbBody[0]) {
     static unsigned long lastTlsCueAt = 0;
-    // First miss → try soon; while LAN stays dead keep ~10s tunnel HB.
+    // First miss ? try soon; while LAN stays dead keep ~10s tunnel HB.
     const unsigned long tlsGapMs = (lanPushFailStreak >= 2) ? 10000UL : 12000UL;
     if (FARM_PUBLIC_URL[0] && (lastTlsCueAt == 0 || millis() - lastTlsCueAt > tlsGapMs)) {
       lastTlsCueAt = millis();
@@ -3595,12 +3779,12 @@ void heartbeat(float g) {
 
   giveHttpOut();
   gatePwmPaused = false;
-  // Swing GATE the instant Clean/Crack cue arrives — fully automatic.
+  // Swing GATE the instant Clean/Crack cue arrives ï¿½ fully automatic.
   if (c != 200) {
     hbFails++;
     if (hbFails == 3 || hbFails % 10 == 0) {
       Serial.printf(
-        "Laptop HB fail x%d http=%d rssi=%d — keep trying → %s\n",
+        "Laptop HB fail x%d http=%d rssi=%d ï¿½ keep trying ? %s\n",
         hbFails, c, WiFi.RSSI(), activeBackend);
     }
   } else {
@@ -3618,14 +3802,14 @@ void heartbeat(float g) {
       }
     }
     if (wasDown) {
-      Serial.printf("Farm cue OK rssi=%d — auto GATE armed\n", WiFi.RSSI());
+      Serial.printf("Farm cue OK rssi=%d ï¿½ auto GATE armed\n", WiFi.RSSI());
     }
     // Show what camera sent so we know auto Clean reached DevKit.
     if (strstr(hbBody, "\"cleanEgg\":true") || strstr(hbBody, "\"cameraResult\":\"Clean\"") || strstr(hbBody, "\"cleanEgg\": true")) {
       static unsigned long lastCleanLog = 0;
       if (millis() - lastCleanLog > 2000UL) {
         lastCleanLog = millis();
-        Serial.println("AUTO Clean cue — opening GATE LEFT");
+        Serial.println("AUTO Clean cue ï¿½ opening GATE LEFT");
       }
     }
 #if !SERIAL_WEIGHT_ONLY
@@ -3651,7 +3835,7 @@ void heartbeat(float g) {
   // Lock already taken above â€” skip fast so live push can own Wiâ€‘Fi.
   if (!streamUrl.length()) refreshStreamUrl();
   const char* devName = "ESP32-CAM";
-  char pbuf[480];
+  char pbuf[768];
   int n = snprintf(pbuf, sizeof(pbuf), "{\"status\":\"ONLINE\",\"device\":\"%s\",\"zoom\":%.2f", devName, camZoom);
   if (streamUrl.length()) n += snprintf(pbuf + n, sizeof(pbuf) - n, ",\"streamUrl\":\"%s\"", streamUrl.c_str());
   if (streamUrl.length()) {
@@ -3661,6 +3845,17 @@ void heartbeat(float g) {
   }
   n += snprintf(pbuf + n, sizeof(pbuf) - n, ",\"cam\":%d,\"h\":%u,\"p\":%u,\"jpg\":%u",
                 camState, (unsigned)camHeap, (unsigned)camPsram, (unsigned)camJpgLen);
+  // Report the sensor through the tunnel. The local :81/:82 web server is
+  // deliberately skipped in tunnel mode, so GET /sensor is unreachable there.
+  n += snprintf(pbuf + n, sizeof(pbuf) - n,
+                ",\"sensorPid\":\"0x%04x\",\"sensorName\":\"%s\","
+                "\"sensorMode\":\"%s\",\"sensorFrame\":\"%dx%d\","
+                "\"softQ\":%d,\"hwJpeg\":%s",
+                (unsigned)camSensorPid,
+                camSensorName(),
+                camSensorTag,
+                (int)resolution[camLiveSize].width, (int)resolution[camLiveSize].height,
+                (int)CAM_SOFT_JPEG_Q, camSkipHwJpeg ? "false" : "true");
   if (g >= 0) n += snprintf(pbuf + n, sizeof(pbuf) - n, ",\"weightGrams\":%.1f", g);
   snprintf(pbuf + n, sizeof(pbuf) - n, "}");
   int c = -1;
@@ -3672,52 +3867,47 @@ void heartbeat(float g) {
       "application/json", hbCam, sizeof(hbCam));
     if (c == 200 && hbCam[0]) camApplyAecFromJson(hbCam);
   } else {
-    HTTPClient http;
-    WiFiClient cli;
-    http.setReuse(false);
-    bool began = false;
+    // Raw WiFiClient ï¿½ HTTPClient on Core1 races campush and panics PC=0.
     int ip0 = 0, ip1 = 0, ip2 = 0, ip3 = 0;
     const char* pUrl = strstr(activeBackend, "://");
     pUrl = pUrl ? pUrl + 3 : activeBackend;
-    http.setConnectTimeout(hbFails >= 2 ? 900 : 600);
-    http.setTimeout(hbFails >= 2 ? 1200 : 800);
+    char host[16] = { 0 };
+    char hbCam[384];
+    hbCam[0] = 0;
     if (sscanf(pUrl, "%d.%d.%d.%d", &ip0, &ip1, &ip2, &ip3) == 4) {
-      char host[16];
       snprintf(host, sizeof(host), "%d.%d.%d.%d", ip0, ip1, ip2, ip3);
-      began = http.begin(cli, host, 8000, "/api/status");
+      WiFiClient cli;
+      const uint32_t connectMs = hbFails >= 2 ? 700u : 450u;
+      const unsigned long replyMs = 600UL;
+      cli.setTimeout(replyMs);
+      if (cli.connect(host, 8000, connectMs)) {
+        const int plen = (int)strlen(pbuf);
+        char req[384];
+        int rn = snprintf(req, sizeof(req),
+                          "POST /api/status HTTP/1.0\r\n"
+                          "Host: %s\r\n"
+                          "Content-Type: application/json\r\n"
+                          "Connection: close\r\n"
+                          "Content-Length: %d\r\n",
+                          host, plen);
+        if (strlen(FARM_DEVICE_TOKEN) > 0) {
+          rn += snprintf(req + rn, sizeof(req) - rn,
+                         "X-Farm-Device-Token: %s\r\n", FARM_DEVICE_TOKEN);
+        }
+        rn += snprintf(req + rn, sizeof(req) - rn, "\r\n");
+        cli.write((const uint8_t*)req, rn);
+        cli.write((const uint8_t*)pbuf, plen);
+        cli.flush();
+        c = readFarmHttpReply(cli, hbCam, sizeof(hbCam), replyMs);
+        cli.stop();
+        if (c == 200 && hbCam[0] && camJpgLen >= 200) camApplyAecFromJson(hbCam);
+      }
     } else {
-      began = http.begin(cli, urlStatus);
-    }
-    if (!began) {
       giveHttpOut();
       hbFails++;
-      if (hbFails >= 2) farmUseTunnel("HB begin fail");
-      if (hbFails == 1 || hbFails % 5 == 0) {
-        Serial.printf("Laptop HB begin-fail x%d url=%s\n", hbFails, urlStatus.c_str());
-      }
+      if (hbFails >= 2) farmUseTunnel("HB non-IP URL");
       return;
     }
-    farmHeaders(http);
-    http.addHeader("Connection", "close");
-    c = http.POST((uint8_t*)pbuf, strlen(pbuf));
-    if (c == 200) {
-      // Stack capture only — never Arduino String here (crashed with campush).
-      char hbCam[384];
-      hbCam[0] = 0;
-      int n = 0;
-      WiFiClient* stream = http.getStreamPtr();
-      unsigned long until = millis() + 400UL;
-      while (stream && http.connected() && millis() < until && n < (int)sizeof(hbCam) - 1) {
-        while (stream->available() && n < (int)sizeof(hbCam) - 1) {
-          hbCam[n++] = (char)stream->read();
-        }
-        if (!stream->available()) delay(1);
-      }
-      hbCam[n] = 0;
-      // Only apply AEC/reboot after Live is already pushing frames.
-      if (n > 0 && camJpgLen >= 200) camApplyAecFromJson(hbCam);
-    }
-    http.end();
   }
   giveHttpOut();
   if (c != 200) {
@@ -3758,13 +3948,13 @@ void startBelt() {
 }
 
 void learnIrIdle() {
-  // IR sensor removed — no-op kept for old call sites.
+  // IR sensor removed ï¿½ no-op kept for old call sites.
   irEgg = false;
   eggLatched = false;
 }
 
 void sampleIr() {
-  // IR sensor removed — entrance times out to MIDDLE on its own.
+  // IR sensor removed ï¿½ entrance times out to MIDDLE on its own.
   irEgg = false;
 }
 
@@ -3801,13 +3991,13 @@ int servoSlot(int pin) {
 void servoApply(int slot) {
   if (slot < 0 || slot > 3) return;
   int us = servoTargetUs[slot];
-  // Slot 1 = PUSH MG995 (500–2500). Slot 2 = GATE 9g (500–2400).
+  // Slot 1 = PUSH MG995 (500ï¿½2500). Slot 2 = GATE 9g (500ï¿½2400).
   const int usMin = (slot == 1) ? MG995_MIN_US : ((slot == 2) ? MICRO_MIN_US : 500);
   const int usMax = (slot == 1) ? MG995_MAX_US : ((slot == 2) ? MICRO_MAX_US : 2500);
   if (us < usMin) us = usMin;
   if (us > usMax) us = usMax;
   servoTargetUs[slot] = us;
-  // Pulse is generated by servoFrameCb — only the target is stored here.
+  // Pulse is generated by servoFrameCb ï¿½ only the target is stored here.
 }
 
 void servoKickDrive() {
@@ -3842,7 +4032,7 @@ static void servoFrameCb(void* /*arg*/) {
     int pin = servoPins[i];
 #if EGG_DEVKIT
     if (pin == ENTRANCE_PIN || pin == SERVO_CAM_PIN) continue;
-    // Don't fight the dedicated PUSH 100°→MIDDLE burst.
+    // Don't fight the dedicated PUSH 100ï¿½?MIDDLE burst.
     if (pin == SERVO_SIZE_PIN && pushStrokeActive) continue;
 #endif
     int us = servoTargetUs[i];
@@ -3874,7 +4064,7 @@ static void microLedcWrite(int pin, int us) {
   if (us > MICRO_MAX_US) us = MICRO_MAX_US;
   bool* on = (pin == ENTRANCE_PIN) ? &entranceLedcOn : &qualityLedcOn;
   if (!*on) {
-    // ESP32 Arduino 3.x: attach 50Hz / 14-bit → period 20000µs
+    // ESP32 Arduino 3.x: attach 50Hz / 14-bit ? period 20000ï¿½s
     if (!ledcAttach(pin, 50, 14)) {
       // Fallback bit-bang if LEDC fails
       pinMode(pin, OUTPUT);
@@ -3942,7 +4132,7 @@ static void qualityPulsePos(int us, int frames) {
 }
 
 static void entranceDoDownStroke() {
-  // Positional return: OPEN → MIDDLE (must finish — never leave horn open).
+  // Positional return: OPEN ? MIDDLE (must finish ï¿½ never leave horn open).
   entranceStrokeActive = true;
   entrancePwmActive = false;
   int frames = (int)(ENTRANCE_DOWN_MS / 20UL);
@@ -3999,28 +4189,27 @@ static void entranceServoWrite(int us) {
   if (moveFrames > 60) moveFrames = 60;
   int holdFrames = 12;
 
-  // Dedicated bursts (PUSH style) — soft PWM alone was too weak for 9g.
+  // Dedicated bursts (PUSH style) ï¿½ soft PWM alone was too weak for 9g.
   entrancePulsePos(driveUs, moveFrames);
   entrancePulsePos(driveUs, holdFrames);
   entranceUpFramesDone = moveFrames;
 
-  Serial.println("ENTRANCE OPEN done — auto MIDDLE");
+  Serial.println("ENTRANCE OPEN done ï¿½ auto MIDDLE");
   entranceDoDownStroke();
   forceResetDEma = true;
   latchSckLow();
   entranceScaleQuietUntil = millis() + ENTRANCE_AFTER_MS;
-  Serial.println("ENTRANCE MIDDLE parked — ready for next egg");
+  Serial.println("ENTRANCE MIDDLE parked ï¿½ ready for next egg");
 }
 
 static void gateServoWrite(int us) {
-  // GATE is micro 9g after the hardware swap — stay in 500–2400µs.
+  // GATE is micro 9g after the hardware swap ï¿½ stay in 500ï¿½2400ï¿½s.
+  // Do not jump: set target and let serviceHornPwm() slew at GATE_SPEED_PCT.
   if (us < MICRO_MIN_US) us = MICRO_MIN_US;
   if (us > MICRO_MAX_US) us = MICRO_MAX_US;
   int slot = servoSlot(SERVO_CAM_PIN);
   if (slot >= 0) servoTargetUs[slot] = us;
-  gatePwmUs = us;
-  // Short kick — soft-PWM holds; keeps QUALITY able to start with GATE.
-  hornForceBurst(SERVO_CAM_PIN, us, 6);
+  gateTargetUs = us;
 }
 
 // Return both to middle after Dirty/Crack. GATE soft (less overshoot);
@@ -4028,8 +4217,7 @@ static void gateServoWrite(int us) {
 static void gateAndQualityReturnRestSoft() {
   int gslot = servoSlot(SERVO_CAM_PIN);
   if (gslot >= 0) servoTargetUs[gslot] = GATE_CENTER_US;
-  gatePwmUs = GATE_CENTER_US;
-  hornForceBurst(SERVO_CAM_PIN, GATE_CENTER_US, 4);
+  gateTargetUs = GATE_CENTER_US;  // slew home at GATE_SPEED_PCT
   // Cancel side-hold timer and drive QUALITY fully to MIDDLE (9g burst).
   qualityReturnAt = 0;
   qualityPwmUs = QUALITY_CENTER_US;
@@ -4037,7 +4225,7 @@ static void gateAndQualityReturnRestSoft() {
   qualityPwmUntil = millis() + 2800UL;
   qualityPulsePos(QUALITY_CENTER_US, 50);
   qualityPulsePos(QUALITY_CENTER_US, 20);
-  Serial.println("GATE soft MIDDLE + QUALITY full → MIDDLE [9g]");
+  Serial.println("GATE slew ? MIDDLE (80%) + QUALITY full ? MIDDLE [9g]");
 }
 
 void serviceHornPwm() {
@@ -4045,7 +4233,7 @@ void serviceHornPwm() {
   unsigned long now = millis();
   if (now - hornPwmPhaseAt < 20UL) return;
   hornPwmPhaseAt = now;
-  // ENTRANCE/QUALITY 9g: keep LEDC running (never digitalWrite LOW — that limp-kills SG90).
+  // ENTRANCE/QUALITY 9g: keep LEDC running (never digitalWrite LOW ï¿½ that limp-kills SG90).
   if (entrancePwmActive && !entranceStrokeActive) {
     if (entrancePwmUntil != 0 && (long)(now - entrancePwmUntil) >= 0) {
       entrancePwmActive = false;
@@ -4056,24 +4244,38 @@ void serviceHornPwm() {
     }
   }
   if (!gatePwmPaused) {
+    // Ramp toward target at GATE_SPEED_PCT (70% of full slew per 20ms frame).
+    int tgt = gateTargetUs;
+    if (tgt < MICRO_MIN_US) tgt = MICRO_MIN_US;
+    if (tgt > MICRO_MAX_US) tgt = MICRO_MAX_US;
     int gus = gatePwmUs;
+    int step = GATE_SLEW_US;
+    if (step < 1) step = 1;
+    if (gus < tgt) {
+      gus += step;
+      if (gus > tgt) gus = tgt;
+    } else if (gus > tgt) {
+      gus -= step;
+      if (gus < tgt) gus = tgt;
+    }
     if (gus < MICRO_MIN_US) gus = MICRO_MIN_US;
     if (gus > MICRO_MAX_US) gus = MICRO_MAX_US;
+    gatePwmUs = gus;
     digitalWrite(SERVO_CAM_PIN, HIGH);
     delayMicroseconds(gus);
     digitalWrite(SERVO_CAM_PIN, LOW);
   }
-  // QUALITY: Crack LEFT / Dirty RIGHT 50°, then AUTO MIDDLE.
+  // QUALITY: Crack LEFT / Dirty RIGHT 50ï¿½, then AUTO MIDDLE.
   if (qualityReturnAt && (long)(now - qualityReturnAt) >= 0) {
     qualityReturnAt = 0;
     qualityPwmUs = QUALITY_CENTER_US;
     qualityPwmActive = true;
     qualityPwmUntil = now + 2500UL;
-    // Hard burst home first (9g), then LEDC hold — same idea as PUSH snap middle.
+    // Hard burst home first (9g), then LEDC hold ï¿½ same idea as PUSH snap middle.
     qualityPulsePos(QUALITY_CENTER_US, 40);
     qualityPulsePos(QUALITY_CENTER_US, 15);
     microLedcHold(SERVO_QUALITY_PIN, QUALITY_CENTER_US, 900);
-    Serial.println("QUALITY P27 → AUTO MIDDLE (after 50° divert)");
+    Serial.println("QUALITY P27 ? AUTO MIDDLE (after 50ï¿½ divert)");
   }
   if (qualityPwmActive) {
     if (qualityPwmUntil != 0 && (long)(now - qualityPwmUntil) >= 0) {
@@ -4111,9 +4313,10 @@ bool servoDriverInit() {
   entrancePwmActive = false;
   entrancePwmUntil = 0;
   gatePwmUs = GATE_CENTER_US;
+  gateTargetUs = GATE_CENTER_US;
   pinMode(SERVO_CAM_PIN, OUTPUT);
   digitalWrite(SERVO_CAM_PIN, LOW);
-  // Park 9g ENTRANCE + QUALITY with LEDC MIDDLE (continuous PWM — required for SG90).
+  // Park 9g ENTRANCE + QUALITY with LEDC MIDDLE (continuous PWM ï¿½ required for SG90).
   microLedcWrite(ENTRANCE_PIN, ENTRANCE_STOP_US);
   microLedcWrite(SERVO_QUALITY_PIN, QUALITY_CENTER_US);
   entrancePwmUs = ENTRANCE_STOP_US;
@@ -4126,7 +4329,7 @@ bool servoDriverInit() {
 #endif
   servoKickDrive();
 #if !SIMPLE_CELL_UI
-  Serial.println("SERVO ready — 9g ENTRANCE/QUALITY on LEDC 50Hz");
+  Serial.println("SERVO ready ï¿½ 9g ENTRANCE/QUALITY on LEDC 50Hz");
 #endif
   return true;
 }
@@ -4158,7 +4361,7 @@ void servoReattach() {
 
 void entranceForceDown(const char* why) {
 #if EGG_DEVKIT
-  // If main OPEN stroke owns the pin, only latch — open loop finishes to MIDDLE.
+  // If main OPEN stroke owns the pin, only latch ï¿½ open loop finishes to MIDDLE.
   if (entranceStrokeActive || entranceDownBusy) {
     entranceDownReq = true;
     Serial.println(why);
@@ -4182,27 +4385,45 @@ void serviceEntrance() {
   if (!servoDriverOk) return;
 
 #if EGG_DEVKIT && WEIGH_PAD_FIRST
-  // Never shake CELL during weigh / rezero / waiting for empty arm.
-  if (eggSession || padArrivalSeen || weightShown || needForceRezero || announceEggRemoved || !sawEmptySinceWeigh
+  // Hard-busy: egg on pad / weighing / FSM settle ï¿½ never shake CELL then.
+  // Also pause on live grams =15 g (DETECT used to leave cellFsmBusy=false so
+  // ENTRANCE stroked every 8s ? EMI ? never locked RESULT).
+  if (eggSession || padArrivalSeen || weightShown
 #if USE_CELL_FSM
       || cellFsmBusy
 #endif
+#if SIMPLE_CELL_UI
+      || scaleUiPhase >= 2
+#endif
+      || scaleG >= 15.0f || liveG >= 15.0f
   ) {
-    entranceAt = millis();  // pause idle timer while CELL busy — no EMI on HX711
+    entranceAt = millis();  // pause idle timer while CELL busy ï¿½ no EMI on HX711
     return;
+  }
+  // Sticky flags after a weigh used to freeze P13 forever even with an empty
+  // pad (~0 g). If the pad clearly looks idle, clear them and allow ENTRANCE.
+  const bool padClearlyIdle = (scaleG < 8.0f);
+  if (!padClearlyIdle && (needForceRezero || announceEggRemoved || !sawEmptySinceWeigh)) {
+    entranceAt = millis();
+    return;
+  }
+  if (padClearlyIdle) {
+    if (!sawEmptySinceWeigh) sawEmptySinceWeigh = true;
+    if (needForceRezero) needForceRezero = false;
+    if (announceEggRemoved) announceEggRemoved = false;
   }
 #endif
 
   // Force MIDDLE if still flagged open after stroke (safety).
   if (entranceDownReq && !entranceStrokeActive && !entranceDownBusy) {
-    entranceForceDown("ENTRANCE AUTO-DOWN — return MIDDLE");
+    entranceForceDown("ENTRANCE AUTO-DOWN ï¿½ return MIDDLE");
     return;
   }
 
-  // Was OPEN forever (MAX=0) → continuous HX711 EMI, no egg class.
+  // Was OPEN forever (MAX=0) ? continuous HX711 EMI, no egg class.
   if (entranceOpen && !entranceMovingUp && !entranceStrokeActive && ENTRANCE_OPEN_MAX_MS > 0 && entranceOpenedAt > 0 && millis() - entranceOpenedAt >= ENTRANCE_OPEN_MAX_MS) {
-    Serial.println("ENTRANCE auto-DOWN — open timeout (protect CELL)");
-    entranceForceDown("ENTRANCE open timeout → MIDDLE");
+    Serial.println("ENTRANCE auto-DOWN ï¿½ open timeout (protect CELL)");
+    entranceForceDown("ENTRANCE open timeout ? MIDDLE");
     return;
   }
 
@@ -4214,16 +4435,16 @@ void serviceEntrance() {
     return;
   }
 
-  // entranceAt==0 → first stroke soon (not a full EVERY lockout).
+  // entranceAt==0 ? first stroke soon (not a full EVERY lockout).
   if (entranceAt == 0) {
     entranceAt = millis() - ENTRANCE_EVERY_MS + ENTRANCE_BOOT_DELAY_MS;
   }
   if (millis() - entranceAt >= ENTRANCE_EVERY_MS) {
 #if EGG_DEVKIT
-    entranceServoWrite(ENTRANCE_OPEN_US);  // RIGHT 40° → auto MIDDLE (9g)
+    entranceServoWrite(ENTRANCE_OPEN_US);  // RIGHT 40ï¿½ ? auto MIDDLE (9g)
     entranceOpenedAt = millis();
     entranceAt = millis();
-    Serial.println("ENTRANCE stroke — full OPEN then auto MIDDLE (9g)");
+    Serial.println("ENTRANCE stroke ï¿½ full OPEN then auto MIDDLE (9g)");
 #else
     int slot = servoSlot(ENTRANCE_PIN);
     servoTargetUs[slot] = ENTRANCE_OPEN_US;
@@ -4234,7 +4455,7 @@ void serviceEntrance() {
 }
 
 #if EGG_DEVKIT
-// Dedicated P25 MG995 pulses (shared 50Hz timer went silent between stroke→home = glitch).
+// Dedicated P25 MG995 pulses (shared 50Hz timer went silent between stroke?home = glitch).
 static void pushPulsePos(int us, int frames) {
   if (us < MG995_MIN_US) us = MG995_MIN_US;
   if (us > MG995_MAX_US) us = MG995_MAX_US;
@@ -4253,7 +4474,7 @@ static void pushPulsePos(int us, int frames) {
   digitalWrite(SERVO_SIZE_PIN, LOW);
 }
 
-// When PUSH starts: full swing to end, then back to middle (no step ramp).
+// When PUSH starts: 45ï¿½ ? 180ï¿½ ? back to 45ï¿½ (no step ramp).
 static void pushDoStrokeAndHome() {
   if (pushStrokeActive) return;
   pushStrokeActive = true;
@@ -4269,24 +4490,24 @@ static void pushDoStrokeAndHome() {
   if (homeFrames < 12) homeFrames = 12;
 
 #if !SERIAL_WEIGHT_ONLY
-  Serial.printf("PUSH P25 — start FULL SWING %d→%d (~%d°), then BACK TO MIDDLE\n",
-                PUSH_HOME_US, toUs, PUSH_DEG);
+  Serial.printf("PUSH P25 ï¿½ %dï¿½?%dï¿½ (us %d?%d), then back to %dï¿½\n",
+                PUSH_HOME_DEG, PUSH_END_DEG, PUSH_HOME_US, toUs, PUSH_HOME_DEG);
 #endif
 
-  // 0) Know start position = middle.
+  // 0) Start / rest at 45ï¿½.
   if (slot >= 0) servoTargetUs[slot] = PUSH_HOME_US;
   pushPulsePos(PUSH_HOME_US, 4);
 
-  // 1) Full swing to end (instant command — MG995 spins full speed).
+  // 1) Swing to 180ï¿½ (instant command ï¿½ MG995 spins full speed).
   if (slot >= 0) servoTargetUs[slot] = toUs;
   pushPulsePos(toUs, outFrames);
 
-  // 2) Back to middle.
+  // 2) Return to 45ï¿½ rest.
   if (slot >= 0) servoTargetUs[slot] = PUSH_HOME_US;
   pushPulsePos(PUSH_HOME_US, homeFrames);
-  pushPulsePos(PUSH_HOME_US, 8);  // settle on middle
+  pushPulsePos(PUSH_HOME_US, 8);  // settle on 45ï¿½
 #if !SERIAL_WEIGHT_ONLY
-  Serial.println("PUSH P25 — BACK TO MIDDLE done");
+  Serial.println("PUSH P25 ï¿½ back to 45ï¿½ done");
 #endif
   latchSckLow();
   pushStrokeActive = false;
@@ -4299,17 +4520,17 @@ static void pushFinishCleanup() {
   sortCycleBusy = false;
   sortCycleStartedAt = 0;
 #if !SERIAL_WEIGHT_ONLY
-  Serial.println("SORT P26 hold lane — next weigh will re-aim");
+  Serial.println("SORT P26 hold lane ï¿½ next weigh will re-aim");
 #endif
 #if EGG_DEVKIT
-  // Leftover PUSH from a previous egg must not abort a new Clean→GATE weigh.
+  // Leftover PUSH from a previous egg must not abort a new Clean?GATE weigh.
   if (weighArmedClean && !weightShown && !eggResultPrinted) {
 #if !SERIAL_WEIGHT_ONLY
-    Serial.println("PUSH P25 home (previous) — pad still armed for this egg");
+    Serial.println("PUSH P25 home (previous) ï¿½ pad still armed for this egg");
 #endif
     needPostGateTare = true;
   } else if (announceEggRemoved || weightShown || eggResultPrinted) {
-    // Clean egg fully done (weigh + SORT + PUSH) — next grade after FOV clear / re-arm.
+    // Clean egg fully done (weigh + SORT + PUSH) ï¿½ next grade after FOV clear / re-arm.
     gateCycleBusy = false;
     gateCycleNeedsPush = false;
     gateCycleStartedMs = 0;
@@ -4351,7 +4572,7 @@ static void pushFinishCleanup() {
 #if !SERIAL_WEIGHT_ONLY
     Serial.println();
     Serial.println("========== EGG REMOVED ==========");
-    Serial.println("Ready — wait EMPTY, then put next egg");
+    Serial.println("Ready ï¿½ wait EMPTY, then put next egg");
     Serial.println("================================");
 #endif
   }
@@ -4378,7 +4599,7 @@ void servicePush() {
     gateCycleNeedsPush = false;
 #endif
 #if !SERIAL_WEIGHT_ONLY
-    Serial.println("SORT/PUSH watchdog — forced HOME");
+    Serial.println("SORT/PUSH watchdog ï¿½ forced HOME");
 #endif
   }
 
@@ -4395,7 +4616,7 @@ void servicePush() {
     servoHold(SERVO_SIZE_PIN, PUSH_HOME_US, SERVO_DOWN_MS);
 #endif
 #if !SERIAL_WEIGHT_ONLY
-    Serial.println("PUSH P25 → MIDDLE");
+    Serial.println("PUSH P25 ? MIDDLE");
 #endif
     pushFinishCleanup();
     return;
@@ -4405,7 +4626,7 @@ void servicePush() {
   pushArmed = false;
   pushReturn = false;
 #if EGG_DEVKIT
-  // Full swing → back to MIDDLE.
+  // Full swing ? back to MIDDLE.
   pushDoStrokeAndHome();
 #else
   servoHold(SERVO_SIZE_PIN, PUSH_STROKE_US, SERVO_UP_MS);
@@ -4416,7 +4637,7 @@ void servicePush() {
 }
 
 void servoWriteUs(int pin, int us) {
-  // PUSH = MG995 (500–2500). ENTRANCE/QUALITY/GATE = micro 9g (500–2400).
+  // PUSH = MG995 (500ï¿½2500). ENTRANCE/QUALITY/GATE = micro 9g (500ï¿½2400).
   int usMin = 500;
   int usMax = 2500;
   if (pin == SERVO_SIZE_PIN) {
@@ -4458,7 +4679,7 @@ void servoWriteUs(int pin, int us) {
 
 void camServoWrite(int us) {
 #if EGG_DEVKIT
-  // MUST drive gatePwmUs — serviceHornPwm() owns P14 every 20ms.
+  // MUST drive gatePwmUs ï¿½ serviceHornPwm() owns P14 every 20ms.
   // Calling servoWriteUs alone was OK only if it redirected; keep explicit.
   gateServoWrite(us);
 #else
@@ -4468,7 +4689,7 @@ void camServoWrite(int us) {
 }
 
 #if EGG_DEVKIT
-// Crack/Dirty Y on P27 (9g): dedicated bursts like working PUSH — soft PWM alone was weak.
+// Crack/Dirty Y on P27 (9g): dedicated bursts like working PUSH ï¿½ soft PWM alone was weak.
 void qualityServoWrite(int us) {
   if (us < MICRO_MIN_US) us = MICRO_MIN_US;
   if (us > MICRO_MAX_US) us = MICRO_MAX_US;
@@ -4478,19 +4699,19 @@ void qualityServoWrite(int us) {
   if (toSide) {
     qualityPwmUntil = millis() + QUALITY_SIDE_MS + 2000UL;
     qualityReturnAt = millis() + QUALITY_SIDE_MS;
-    Serial.printf("QUALITY P27 → ~%d° (%dus) hold %lums then AUTO MIDDLE\n",
+    Serial.printf("QUALITY P27 ? ~%dï¿½ (%dus) hold %lums then AUTO MIDDLE\n",
                   QUALITY_SIDE_DEG, us, (unsigned long)QUALITY_SIDE_MS);
   } else {
     qualityReturnAt = 0;
     qualityPwmUntil = millis() + 2000UL;
-    Serial.println("QUALITY P27 → MIDDLE [9g]");
+    Serial.println("QUALITY P27 ? MIDDLE [9g]");
   }
-  // PUSH-style burst — 48 frames was still weak when interleaved with GATE.
+  // PUSH-style burst ï¿½ 48 frames was still weak when interleaved with GATE.
   qualityPulsePos(us, 50);
   if (toSide) qualityPulsePos(us, 15);
 }
 
-// Arm GATE + QUALITY: GATE soft kick, then QUALITY dedicated 9g burst.
+// Arm GATE + QUALITY: GATE slews at GATE_SPEED_PCT; QUALITY dedicated 9g burst.
 static void gateAndQualityTogether(int gateUs, int qualityUs) {
   if (gateUs < MICRO_MIN_US) gateUs = MICRO_MIN_US;
   if (gateUs > MICRO_MAX_US) gateUs = MICRO_MAX_US;
@@ -4499,7 +4720,7 @@ static void gateAndQualityTogether(int gateUs, int qualityUs) {
   if (!servoDriverOk) servoDriverInit();
   int gslot = servoSlot(SERVO_CAM_PIN);
   if (gslot >= 0) servoTargetUs[gslot] = gateUs;
-  gatePwmUs = gateUs;
+  gateTargetUs = gateUs;  // soft ramp ï¿½ do not jump GATE to end
   qualityPwmUs = qualityUs;
   qualityPwmActive = true;
   if (qualityUs != QUALITY_CENTER_US) {
@@ -4509,13 +4730,12 @@ static void gateAndQualityTogether(int gateUs, int qualityUs) {
     qualityReturnAt = 0;
     qualityPwmUntil = millis() + 1500UL;
   }
-  // GATE kick first (larger servo), then QUALITY alone like PUSH (9g needs full frames).
-  hornForceBurst(SERVO_CAM_PIN, gateUs, 20);
   qualityPulsePos(qualityUs, 50);
   if (qualityUs != QUALITY_CENTER_US) {
     qualityPulsePos(qualityUs, 20);
   }
-  Serial.printf("GATE+QUALITY  G=%d  Q=%d [9g burst]\n", gateUs, qualityUs);
+  Serial.printf("GATE+QUALITY  G?%d @%d%%  Q=%d [9g]\n",
+                gateUs, GATE_SPEED_PCT, qualityUs);
 }
 #endif
 
@@ -4588,12 +4808,12 @@ void servoReject() {
 
 #if EGG_DEVKIT
 void serviceGate() {
-  // Safety only — return GATE + QUALITY middle after hold. Do NOT clear
+  // Safety only ï¿½ return GATE + QUALITY middle after hold. Do NOT clear
   // gateDecisionPulsed: farm sticky clean would re-fire LEFT every 12s.
   if (gateReturnAt == 0) return;
   if ((long)(millis() - gateReturnAt) < 0) return;
 #if USE_CELL_FSM
-  // Do not swing GATE during SETTLE/SAMPLE — shakes pad → wrong grams.
+  // Do not swing GATE during SETTLE/SAMPLE ï¿½ shakes pad ? wrong grams.
   if (cellFsmState == 2 || cellFsmState == 3) {
     gateReturnAt = millis() + 400UL;
     return;
@@ -4607,7 +4827,7 @@ void serviceGate() {
   gateLatchedSide = 0;
   camGateDown = true;
   laneOpen = false;
-  Serial.println("GATE+QUALITY middle — hold timeout (decision latched)");
+  Serial.println("GATE+QUALITY middle ï¿½ hold timeout (decision latched)");
   holdSckLow();
 }
 #endif
@@ -4628,11 +4848,11 @@ void localGateAfterWeight() {
 #endif
 
 #if EGG_DEVKIT
-// Park every station horn at MIDDLE (1500 µs family).
+// Park every station horn at MIDDLE (1500 ï¿½s family).
 // Type: mid | home | park | middle
 void parkAllServosMiddle() {
   Serial.println();
-  Serial.println("========== PARK ALL → MIDDLE ==========");
+  Serial.println("========== PARK ALL ? MIDDLE ==========");
   if (!servoDriverOk) servoDriverInit();
   pushArmed = false;
   pushReturn = false;
@@ -4659,17 +4879,17 @@ void parkAllServosMiddle() {
   qualityServoWrite(QUALITY_CENTER_US);
 
   holdSckLow();
-  Serial.println("ENTRANCE / GATE / PUSH / SORT / QUALITY → MIDDLE");
+  Serial.println("ENTRANCE / GATE / PUSH / SORT / QUALITY ? MIDDLE");
   Serial.println("==============================================");
 }
 
-// Move every station horn once — watch Serial + each arm.
+// Move every station horn once ï¿½ watch Serial + each arm.
 // Type in Serial Monitor: all | servos | horn | testservos
 void testAllServos() {
   Serial.println();
   Serial.println("========== ALL SERVO TEST ==========");
   Serial.println("Watch each horn. No move = wrong S pin / no 5V servo power.");
-  Serial.println("Order: ENTRANCE → GATE → PUSH → SORT → QUALITY");
+  Serial.println("Order: ENTRANCE ? GATE ? PUSH ? SORT ? QUALITY");
   Serial.println("====================================");
   if (!servoDriverOk) servoDriverInit();
   rejectedEgg = false;
@@ -4678,18 +4898,18 @@ void testAllServos() {
   pushArmed = false;
   pushReturn = false;
 
-  // 1) ENTRANCE P13 — RIGHT ~30° then MIDDLE
+  // 1) ENTRANCE P13 ï¿½ RIGHT ~30ï¿½ then MIDDLE
   Serial.println();
-  Serial.println("[1/5] ENTRANCE P13 — RIGHT 30° then MIDDLE");
-  entranceServoWrite(ENTRANCE_OPEN_US);  // does RIGHT → MIDDLE itself
+  Serial.println("[1/5] ENTRANCE P13 ï¿½ RIGHT 30ï¿½ then MIDDLE");
+  entranceServoWrite(ENTRANCE_OPEN_US);  // does RIGHT ? MIDDLE itself
   entranceOpen = false;
   entranceAt = millis();
   delay(300);
-  Serial.println("      ENTRANCE done — did P13 go right ~30° then middle?");
+  Serial.println("      ENTRANCE done ï¿½ did P13 go right ~30ï¿½ then middle?");
 
-  // 2) GATE P14 — middle → Clean LEFT → Crack RIGHT → middle
+  // 2) GATE P14 ï¿½ middle ? Clean LEFT ? Crack RIGHT ? middle
   Serial.println();
-  Serial.println("[2/5] GATE P14 — middle → LEFT(Clean) → RIGHT(Crack) → middle");
+  Serial.println("[2/5] GATE P14 ï¿½ middle ? LEFT(Clean) ? RIGHT(Crack) ? middle");
   camServoWrite(GATE_CENTER_US);
   gateAngle = 0;
   delay(700);
@@ -4701,35 +4921,35 @@ void testAllServos() {
   gateAngle = 0;
   gateLatchedSide = 0;
   delay(500);
-  Serial.println("      GATE done — did P14 swing left+right?");
+  Serial.println("      GATE done ï¿½ did P14 swing left+right?");
 
-  // 3) PUSH P25 — slow to limit, snap MIDDLE
+  // 3) PUSH P25 ï¿½ slow to limit, snap MIDDLE
   Serial.println();
-  Serial.println("[3/5] PUSH P25 — jump (no steps) → instant MIDDLE");
+  Serial.println("[3/5] PUSH P25 ï¿½ jump (no steps) ? instant MIDDLE");
   pushDoStrokeAndHome();
-  Serial.println("      PUSH done — slow out, snap home?");
+  Serial.println("      PUSH done ï¿½ slow out, snap home?");
 
-  // 4) SORT P26 — HOME → SMALL(L) → MED → LARGE → JUMBO(R) → HOME
+  // 4) SORT P26 ï¿½ HOME ? SMALL(L) ? MED ? LARGE ? JUMBO(R) ? HOME
   Serial.println();
-  Serial.println("[4/5] SORT P26 — HOME → SMALL(LEFT) → MED → LARGE → JUMBO(RIGHT) → HOME");
+  Serial.println("[4/5] SORT P26 ï¿½ HOME ? SMALL(LEFT) ? MED ? LARGE ? JUMBO(RIGHT) ? HOME");
   servoHold(SERVO_REJECT_PIN, SORT_HOME_US, 600);
   servoHold(SERVO_REJECT_PIN, SORT_SMALL_US, 700);
   servoHold(SERVO_REJECT_PIN, SORT_MEDIUM_US, 700);
   servoHold(SERVO_REJECT_PIN, SORT_LARGE_US, 700);
   servoHold(SERVO_REJECT_PIN, SORT_JUMBO_US, 700);
   servoHold(SERVO_REJECT_PIN, SORT_HOME_US, 700);
-  Serial.println("      SORT done — bins L→R SMALL/MEDIUM/LARGE/JUMBO; park HOME");
+  Serial.println("      SORT done ï¿½ bins L?R SMALL/MEDIUM/LARGE/JUMBO; park HOME");
 
-  // 5) QUALITY P27 — Crack RIGHT → Dirty LEFT → middle
+  // 5) QUALITY P27 ï¿½ Crack RIGHT ? Dirty LEFT ? middle
   Serial.println();
-  Serial.println("[5/5] QUALITY P27 — Crack RIGHT → Dirty LEFT → MIDDLE");
+  Serial.println("[5/5] QUALITY P27 ï¿½ Crack RIGHT ? Dirty LEFT ? MIDDLE");
   qualityServoWrite(QUALITY_CRACK_US);
   delay(1500);
   qualityServoWrite(QUALITY_DIRTY_US);
   delay(1500);
   qualityServoWrite(QUALITY_CENTER_US);
   delay(800);
-  Serial.println("      QUALITY done — did P27 move ±35°?");
+  Serial.println("      QUALITY done ï¿½ did P27 move ï¿½35ï¿½?");
 
   // Park everything quiet at MIDDLE
   parkAllServosMiddle();
@@ -4741,7 +4961,7 @@ void testAllServos() {
   Serial.println("=========================================");
 }
 
-// Sample empty pad: PASS if quiet enough to see a ~50g egg (d≈200 @ factor 4).
+// Sample empty pad: PASS if quiet enough to see a ~50g egg (dï¿½200 @ factor 4).
 int hxStabilityCheck(const char* tag) {
   long buf[24];
   int n = 0;
@@ -4753,7 +4973,7 @@ int hxStabilityCheck(const char* tag) {
     delay(15);
   }
   if (n < 8) {
-    Serial.printf("HX711 HEALTH [%s]: FAIL — few samples (%d)\n", tag, n);
+    Serial.printf("HX711 HEALTH [%s]: FAIL ï¿½ few samples (%d)\n", tag, n);
     return 0;
   }
   for (int i = 0; i < n; i++) {
@@ -4779,7 +4999,7 @@ int hxStabilityCheck(const char* tag) {
   int grade = 2;
   if (iqr > 800 || span > 5000) grade = 0;
   else if (iqr > 200 || span > 1200) grade = 1;
-  else if (d > 800) grade = 1;  // offset hop — WARN, not FAIL if iqr quiet
+  else if (d > 800) grade = 1;  // offset hop ï¿½ WARN, not FAIL if iqr quiet
   // Boot tare already proved wiring (iqr=28 in your log)
   if (lastTareSpan > 0 && lastTareSpan <= 80 && iqr <= 400) {
     if (grade == 0) grade = 1;
@@ -4793,13 +5013,13 @@ int hxStabilityCheck(const char* tag) {
   Serial.printf("%s  samples=%d  iqr=%ld  span=%ld  |d|=%ld  tareSpan=%ld  factor=%.2f\n",
                 word, n, iqr, span, d, lastTareSpan, scaleFactorNow());
   if (grade == 2) {
-    Serial.println("Cell OK — empty is quiet; egg ~50g should show ~d 150–300");
+    Serial.println("Cell OK ï¿½ empty is quiet; egg ~50g should show ~d 150ï¿½300");
   } else if (grade == 1) {
-    Serial.println("Mostly OK — if d jumps ~30k after ENTRANCE, firmware will re-zero hop");
+    Serial.println("Mostly OK ï¿½ if d jumps ~30k after ENTRANCE, firmware will re-zero hop");
   } else {
     Serial.println("NOT stable enough to weigh:");
     Serial.println("  1) DT=32 SCK=33 VCC=3.3V GND solid (short wires)");
-    Serial.println("  2) Wood only on weighing end — no bind/rub");
+    Serial.println("  2) Wood only on weighing end ï¿½ no bind/rub");
     Serial.println("  3) LM2596 5V servos separate from HX711 3V3");
     Serial.println("  4) Keep pad empty & still during this check");
   }
@@ -4826,11 +5046,11 @@ bool bootComponentCheck(bool hxOk) {
     ok = false;
   } else {
 #if !SIMPLE_CELL_UI
-    Serial.println("[OK]   SERVO driver — quiet park (no horn test dance)");
+    Serial.println("[OK]   SERVO driver ï¿½ quiet park (no horn test dance)");
 #endif
   }
 
-  // Quiet rest only — NO GPIO blink / FULL LEFT-RIGHT / all-servo tests.
+  // Quiet rest only ï¿½ NO GPIO blink / FULL LEFT-RIGHT / all-servo tests.
   servoWriteUs(SERVO_SIZE_PIN, PUSH_HOME_US);
   servoWriteUs(SERVO_REJECT_PIN, SORT_MID_US);
   servoWriteUs(SERVO_CAM_PIN, GATE_CENTER_US);
@@ -4850,7 +5070,7 @@ bool bootComponentCheck(bool hxOk) {
   if (hxOk) {
     Serial.printf("[OK]   HX711 idle=%ld factor=%.2f\n", idleAdc, factor);
   } else {
-    Serial.println("[..]   HX711 — tare after this check");
+    Serial.println("[..]   HX711 ï¿½ tare after this check");
   }
 
   Serial.println("When eggs run:");
@@ -4909,13 +5129,13 @@ void sizeSweep(const String& cls, bool force) {
     name = "LARGE";
   }
   pendingSize = use;
-  // 1) Aim SORT diverter at the matching TOP bin (L→R: S M L J), then hold once.
+  // 1) Aim SORT diverter at the matching TOP bin (L?R: S M L J), then hold once.
   sortCycleBusy = true;
   sortCycleStartedAt = millis();
   servoHold(SERVO_REJECT_PIN, us, (int)SORT_AIM_HOLD_MS);
 #if !SERIAL_WEIGHT_ONLY
   Serial.printf(
-    "SORT P26 → lane %d %s  us=%d  (bins L→R: SMALL/MEDIUM/LARGE/JUMBO)\n",
+    "SORT P26 ? lane %d %s  us=%d  (bins L?R: SMALL/MEDIUM/LARGE/JUMBO)\n",
     lane, name, us);
 #endif
   // 2) Short extra settle, then PUSH (was aim 1s + settle 1.2s = double wait).
@@ -5099,7 +5319,7 @@ void runInspect() {
     int d = farmDecide();
     if (d < 0) {
       if (millis() - inspectAt > 6500) {
-        // Scale may have the egg while the camera never saw it — keep gate, do not wipe weight.
+        // Scale may have the egg while the camera never saw it ï¿½ keep gate, do not wipe weight.
 #if !SERIAL_WEIGHT_ONLY
         Serial.println("Inspect timeout â€” no camera egg, gate stays");
 #endif
@@ -5107,7 +5327,7 @@ void runInspect() {
           inspectedEgg = true;
           inspect = I_DONE;
 #if !SERIAL_WEIGHT_ONLY
-          Serial.println("Egg still on station (scale) — lift for next, or fix camera view");
+          Serial.println("Egg still on station (scale) ï¿½ lift for next, or fix camera view");
 #endif
         } else {
           inspectedEgg = false;
@@ -5213,7 +5433,7 @@ bool hxStuck(long v);
 
 bool hxReadOnce(long* out) {
   // HX711 @10SPS needs ~100ms between samples. 40ms caused endless pr=0.
-  // Give the chip enough time — short waits + constant wake made Serial look dead.
+  // Give the chip enough time ï¿½ short waits + constant wake made Serial look dead.
   latchSckLow();
   if (!scale.is_ready() && !scale.wait_ready_timeout(180, 2)) return false;
   *out = hxShift24();
@@ -5263,7 +5483,7 @@ bool hxStuck(long v) {
   return (u & 0x0FFFFFUL) == 0x0FFFFFUL;
 }
 // Soft cell empty can sit ~2k OR ~80k (your board locked at raw=79971).
-// Only reject rails / stuck — NEVER drop a live offset outside the old 20k cap
+// Only reject rails / stuck ï¿½ NEVER drop a live offset outside the old 20k cap
 // (that made boot tare n=0 while openLoadCell still said OK).
 const long HX_RAW_LO = -4000000L;
 const long HX_RAW_HI = 4000000L;
@@ -5334,7 +5554,7 @@ int pollAdc(long* out) {
     }
   }
   long med = s[n / 2];
-  // Soft wood / 1kg cell: placement bounce can scatter >400 — do not drop whole batch (pr=0 storm).
+  // Soft wood / 1kg cell: placement bounce can scatter >400 ï¿½ do not drop whole batch (pr=0 storm).
 #if LOAD_CELL_KG == 1
   const long clusterR = 2500L;
 #else
@@ -5351,7 +5571,7 @@ int pollAdc(long* out) {
   if (k >= 1) {
     *out = tight[k / 2];
   } else {
-    *out = med;  // still return something — Serial + weigh keep moving
+    *out = med;  // still return something ï¿½ Serial + weigh keep moving
   }
   hxLastRaw = *out;
   return 1;
@@ -5451,7 +5671,7 @@ bool openLoadCell() {
 #endif
 #endif
 #if SIMPLE_CELL_UI || SCALE_ONLY
-  const uint8_t gains[1] = { 128 };  // fast — skip 64/32 probe
+  const uint8_t gains[1] = { 128 };  // fast ï¿½ skip 64/32 probe
 #else
   const uint8_t gains[3] = { 128, 64, 32 };
 #endif
@@ -5467,14 +5687,14 @@ bool openLoadCell() {
   hxGain = 128;
   hxArm(HX711_DT, HX711_SCK);
 #if !SIMPLE_CELL_UI && !SCALE_ONLY
-  Serial.println("[FAIL] HX711 — check DT=P32 SCK=P33 3V3/GND, then type t");
+  Serial.println("[FAIL] HX711 ï¿½ check DT=P32 SCK=P33 3V3/GND, then type t");
 #endif
   return false;
 }
 
 bool readAdc(long* out) {
   // Soft cell at raw~70k: take more hits, median, then cluster (wide enough for flicker).
-  // SIMPLE boot/UI: few samples — 24×HX711 was multi-second boot lag.
+  // SIMPLE boot/UI: few samples ï¿½ 24ï¿½HX711 was multi-second boot lag.
   long samples[12];
   int n = 0;
 #if SIMPLE_CELL_UI
@@ -5509,7 +5729,7 @@ bool readAdc(long* out) {
       }
     }
   }
-  // Trim ends then median — kills EMI spikes that inflated tare IQR to 3000+.
+  // Trim ends then median ï¿½ kills EMI spikes that inflated tare IQR to 3000+.
   int lo = (n >= 7) ? 1 : 0;
   int hi = (n >= 7) ? (n - 1) : n;
   long med = samples[(lo + hi - 1) / 2];
@@ -5644,8 +5864,8 @@ bool eggStill() {
   return (millis() - stillSince) >= 80;
 }
 
-// Boot tare often locked while raw was still climbing (quiet~2400 → idle~3100).
-// Then empty bar looks like d=500 → fake 200g. Track settled raw and snap zero.
+// Boot tare often locked while raw was still climbing (quiet~2400 ? idle~3100).
+// Then empty bar looks like d=500 ? fake 200g. Track settled raw and snap zero.
 // CRITICAL: never lock tare onto ENTRANCE EMI (your log idle=-513751 / -852199).
 bool applyEmptyZero(long adc, const char* why) {
   if (!hxRawOk(adc) || hxStuck(adc)) return false;
@@ -5658,7 +5878,7 @@ bool applyEmptyZero(long adc, const char* why) {
     // Empty pad stays near boot tare. Mid EMI (~30k) must NEVER become tare.
     if (drift > 8000L) {
 #if !SIMPLE_CELL_UI
-      Serial.printf("REJECT bad tare %s raw=%ld (boot=%ld) — EMI/hop ignored\n",
+      Serial.printf("REJECT bad tare %s raw=%ld (boot=%ld) ï¿½ EMI/hop ignored\n",
                     why ? why : "?", adc, bootTareAdc);
 #endif
       return false;
@@ -5687,7 +5907,7 @@ bool applyEmptyZero(long adc, const char* why) {
   weightSince = 0;
   eggResultPrinted = false;
   announceEggRemoved = false;
-  // Do NOT set needIdlePrint here — iot auto-zero was spamming SCALE IDLE forever.
+  // Do NOT set needIdlePrint here ï¿½ iot auto-zero was spamming SCALE IDLE forever.
   wasEmpty = true;
   scale.set_offset(adc);
 #if !SERIAL_WEIGHT_ONLY
@@ -5752,7 +5972,7 @@ void healEmptyZero(long adc) {
     long drift = emptyAdc - clearEmptyAdc;
     if (drift < 0) drift = -drift;
 #if LOAD_CELL_KG == 1
-    // 1 kg raw is ~±250k; only repair absurd jumps (not egg / ENTRANCE wobble).
+    // 1 kg raw is ~ï¿½250k; only repair absurd jumps (not egg / ENTRANCE wobble).
     if (drift > 50000L) {
       applyEmptyZero(clearEmptyAdc, "zero repaired");
     }
@@ -5769,8 +5989,8 @@ void maybeAutoZero(long adc) {
   if (!hxRawOk(adc) || hxStuck(adc)) return;
   if (eggSession || weightShown || announceEggRemoved || eggResultPrinted) return;
 #if EGG_DEVKIT
-  if (padArrivalSeen) return;   // egg landed — freeze zero until weigh/remove
-  if (padEmptyLatched) return;  // freeze — egg/press must raise d
+  if (padArrivalSeen) return;   // egg landed ï¿½ freeze zero until weigh/remove
+  if (padEmptyLatched) return;  // freeze ï¿½ egg/press must raise d
 #endif
 #if !GATE_FROM_FARM
   if (!haveIdle) return;
@@ -5800,14 +6020,14 @@ void maybeAutoZero(long adc) {
 #if GATE_FROM_FARM
     // BEFORE empty latch: only fix SMALL empty drift. Never absorb an egg.
 #if LOAD_CELL_KG == 1
-  const long eggFloor = AUTO_CAL_MIN_D / 2;  // ~40 — egg-sized bend
+  const long eggFloor = AUTO_CAL_MIN_D / 2;  // ~40 ï¿½ egg-sized bend
 #else
   const long eggFloor = 28;
 #endif
   // Only heal SMALL empty drift. Do NOT chase d=thousands (that blocked empty
-  // latch forever and prevented weighing — your log empty=0 d=41430).
-  if (preD >= eggFloor) return;  // looks loaded / hop — freeze zero
-  if (span > 80) return;         // motion — wait
+  // latch forever and prevented weighing ï¿½ your log empty=0 d=41430).
+  if (preD >= eggFloor) return;  // looks loaded / hop ï¿½ freeze zero
+  if (span > 80) return;         // motion ï¿½ wait
   long med = sum / settleN;
   if (emptyAdc == 0) {
     // first zero only
@@ -5822,8 +6042,8 @@ void maybeAutoZero(long adc) {
   tareSuspect = false;
   forceResetDEma = true;
 #else
-    // SCALE_ONLY / no farm: NEVER auto re-zero on high d — that ate the egg
-    // (log: "Scale re-zero was d~33985" while egg on pad → empty=0 forever).
+    // SCALE_ONLY / no farm: NEVER auto re-zero on high d ï¿½ that ate the egg
+    // (log: "Scale re-zero was d~33985" while egg on pad ? empty=0 forever).
 #if SCALE_ONLY
   (void)preD;
   (void)span;
@@ -5882,7 +6102,7 @@ void loadFactor() {
 #if EGG_DEVKIT
   long cr = (long)prefs.getInt("cal_rest", 0);
 #if LOAD_CELL_KG == 1
-  // This cell’s egg bend is ~35k–55k counts (old 20k cap dropped the save).
+  // This cellï¿½s egg bend is ~35kï¿½55k counts (old 20k cap dropped the save).
   if (cr >= 30 && cr <= 200000) calRestD = cr;
 #else
   if (cr >= 12 && cr <= 80) calRestD = cr;
@@ -5894,7 +6114,7 @@ void loadFactor() {
   bool badCal = false;
 #if EGG_DEVKIT && LOAD_CELL_KG == 1
 #if SIMPLE_CELL_UI
-  // Automated station: ignore old NVS c50 leftovers — fixed factor, no typing.
+  // Automated station: ignore old NVS c50 leftovers ï¿½ fixed factor, no typing.
   (void)s;
   factor = CELL_COUNTS_PER_GRAM;
   calRestD = 0;
@@ -5902,12 +6122,12 @@ void loadFactor() {
   calIsSoftAuto = false;
   badCal = false;
 #else
-  // 1 kg: NEVER /12.5 migrate — that turned factor~7.2 into bogus 0.5775 (under-read).
+  // 1 kg: NEVER /12.5 migrate ï¿½ that turned factor~7.2 into bogus 0.5775 (under-read).
   if (s >= FACTOR_MIN && s <= FACTOR_MAX) factor = s;
   // Prefer saved cal_rest ratio when valid.
   if (calRestD >= 200 && calKnownG >= 40.0f && calKnownG <= 100.0f) {
     float fCal = (float)calRestD / calKnownG;
-    // 1kg egg factor is hundreds of counts/g — never accept ~1.0 leftovers.
+    // 1kg egg factor is hundreds of counts/g ï¿½ never accept ~1.0 leftovers.
     if (fCal >= 200.0f && fCal <= 2500.0f) {
       factor = fCal;
       calIsSoftAuto = false;
@@ -5917,9 +6137,9 @@ void loadFactor() {
     }
   }
 #endif
-  // Wipe soft-0.36 / factor=1 (counts-as-grams → empty shows 85g jumbo).
+  // Wipe soft-0.36 / factor=1 (counts-as-grams ? empty shows 85g jumbo).
   if ((factor > 0.15f && factor < 0.80f) || (factor >= 0.80f && factor < 1.5f && calRestD < 60) || (factor >= 0.80f && factor <= 1.25f && calRestD < 60)) {
-    Serial.printf("Clearing bad 1kg factor %.4f — use %.1f\n", factor,
+    Serial.printf("Clearing bad 1kg factor %.4f ï¿½ use %.1f\n", factor,
                   FACTOR_DEFAULT);
     factor = FACTOR_DEFAULT;
     calRestD = 0;
@@ -5932,7 +6152,7 @@ void loadFactor() {
   }
   // Keep a real 1kg factor (yours ~770). Only replace tiny/soft leftovers.
   if (factor >= 50.0f && factor <= FACTOR_MAX) {
-    // learned / CELL_COUNTS_PER_GRAM — keep
+    // learned / CELL_COUNTS_PER_GRAM ï¿½ keep
     calIsSoftAuto = false;
   } else if (factor < 1.5f || calIsSoftAuto || badCal) {
     factor = CELL_COUNTS_PER_GRAM;
@@ -5943,7 +6163,7 @@ void loadFactor() {
     Serial.printf("1kg working factor=%.2f (measured grams)\n", factor);
   }
 #else
-  // Old station used factor~4.64 with DISPLAY_SCALE 12.5 — convert to Bogde.
+  // Old station used factor~4.64 with DISPLAY_SCALE 12.5 ï¿½ convert to Bogde.
   if (s > 2.0f && s < 40.0f) {
     s = s / 12.5f;
     Serial.printf("Migrated old scale factor -> Bogde %.4f\n", s);
@@ -5956,14 +6176,14 @@ void loadFactor() {
     badCal = true;
   }
   if (factor > 4.0f) {
-    Serial.printf("Bad saved factor %.4f — reset %.4f\n", factor, FACTOR_DEFAULT);
+    Serial.printf("Bad saved factor %.4f ï¿½ reset %.4f\n", factor, FACTOR_DEFAULT);
     factor = FACTOR_DEFAULT;
     badCal = true;
   }
 #endif
 #endif
   if (factor > 0.0f && factor < 0.12f) {
-    Serial.printf("Bad saved factor %.4f — reset %.4f\n", factor, FACTOR_DEFAULT);
+    Serial.printf("Bad saved factor %.4f ï¿½ reset %.4f\n", factor, FACTOR_DEFAULT);
     factor = FACTOR_DEFAULT;
     badCal = true;
   }
@@ -5999,27 +6219,32 @@ void saveFactor() {
 }
 
 // Egg exposure (declared early for Serial "aecNN").
-// Low fixed exposure — LED on white shell blooms hard if aec is mid/high.
+// Low fixed exposure ï¿½ LED on white shell blooms hard if aec is mid/high.
 #ifndef CAM_AEC_VALUE
-// Indoor LED baseline. Sun / washout: host HB or adapt drops toward 0.
-#define CAM_AEC_VALUE 5
+// Indoor soft-JPEG (GC2145) baseline. Too low + AGC=0 ? black Live / no SCAN.
+#define CAM_AEC_VALUE 12
 #endif
 #ifndef CAM_AEC_MIN
-// 0 = shortest exposure (needed when sunlight blows out Live).
-#define CAM_AEC_MIN 0
+// Keep a floor so soft RGB never sticks at true black indoors.
+#define CAM_AEC_MIN 2
 #endif
 #ifndef CAM_AEC_MAX
-// Cap — leave headroom for dark eggs without climbing into washout.
-#define CAM_AEC_MAX 14
+// Soft path uses the same 0..80 Serial scale (was 14 ? stuck underexposed).
+#define CAM_AEC_MAX 80
 #endif
 static int camAecValue = CAM_AEC_VALUE;
 // true = keep shell detail (phone-like). Serial "auto" turns AEC back on.
-static bool camManualExposure = true;
+// Defined near camIdentifySensor() so the sensor profile can set the boot mode:
+//   OV2640/OV3660 -> sensor AEC/AGC + AE bias + 2X ceiling (automatic exposure)
+//   OV5640        -> sensor AEC/AGC + AE bias + 4X ceiling, sharpness 1
+//   GC2145        -> manual/host closed loop (proven stable under white LEDs)
 static uint32_t camAecAdaptAt = 0;
 // Laptop /aec or HB "aec" owns exposure until this millis (then onboard resume).
 static uint32_t camAecHostUntil = 0;
 static void camApplyEggExposure(sensor_t* s);
 static void camSetAecValue(int v, bool fromHost);
+static int camSampleBrightLuma(camera_fb_t* fb);
+static void camAdaptEggExposureFromBright(int bright);
 static void camAdaptEggExposureFromFb(camera_fb_t* fb);
 static void camApplyAecFromJson(const char* body);
 
@@ -6070,17 +6295,17 @@ void runSerialLine(String line) {
   Serial.printf("> %s\n", line.c_str());
 #if EGG_DEVKIT
   if (line == "servo" || line == "cam" || line == "gate") {
-    Serial.println("TEST GATE P14 — middle → Clean LEFT → Crack RIGHT → middle");
+    Serial.println("TEST GATE P14 ï¿½ middle ? Clean LEFT ? Crack RIGHT ? middle");
     servoDriverInit();
     gatePwmPaused = false;
     camServoWrite(GATE_CENTER_US);
     gateAngle = 0;
     delay(800);
-    Serial.println("  Clean → GATE LEFT");
+    Serial.println("  Clean ? GATE LEFT");
     gateAndQualityTogether(GATE_LEFT_US, QUALITY_CENTER_US);
     gateAngle = -1;
     delay(1500);
-    Serial.println("  Crack → GATE RIGHT");
+    Serial.println("  Crack ? GATE RIGHT");
     gateAndQualityTogether(GATE_RIGHT_US, QUALITY_CRACK_US);
     gateAngle = 1;
     delay(1500);
@@ -6088,11 +6313,11 @@ void runSerialLine(String line) {
     qualityServoWrite(QUALITY_CENTER_US);
     gateAngle = 0;
     delay(800);
-    Serial.println("TEST GATE done — P14 must swing LEFT then RIGHT");
+    Serial.println("TEST GATE done ï¿½ P14 must swing LEFT then RIGHT");
     return;
   }
   if (line == "clean") {
-    Serial.println("FORCE Clean — GATE LEFT (same as camera Clean)");
+    Serial.println("FORCE Clean ï¿½ GATE LEFT (same as camera Clean)");
     servoDriverInit();
     gatePwmPaused = false;
     gateAndQualityTogether(GATE_LEFT_US, QUALITY_CENTER_US);
@@ -6104,11 +6329,11 @@ void runSerialLine(String line) {
     gateReturnAt = millis() + 5000UL;
     gateHoldUntil = gateReturnAt;
     camGateDown = false;
-    Serial.println("GATE P14 holding LEFT — type mid to park");
+    Serial.println("GATE P14 holding LEFT ï¿½ type mid to park");
     return;
   }
   if (line == "push") {
-    Serial.println("TEST PUSH P25 — jump (no steps) → instant MIDDLE");
+    Serial.println("TEST PUSH P25 ï¿½ 45ï¿½?180ï¿½?45ï¿½");
     servoDriverInit();
     pushDoStrokeAndHome();
     return;
@@ -6124,7 +6349,7 @@ void runSerialLine(String line) {
   }
   if (line == "qcrack" || line == "crackbin") {
 #if EGG_DEVKIT
-    Serial.printf("TEST QUALITY P27 CRACK %dus (~%d°) LEDC 3s→mid\n",
+    Serial.printf("TEST QUALITY P27 CRACK %dus (~%dï¿½) LEDC 3s?mid\n",
                   QUALITY_CRACK_US, QUALITY_SIDE_DEG);
     if (!servoDriverOk) servoDriverInit();
     qualityServoWrite(QUALITY_CRACK_US);
@@ -6133,7 +6358,7 @@ void runSerialLine(String line) {
   }
   if (line == "qdirty" || line == "dirtybin") {
 #if EGG_DEVKIT
-    Serial.printf("TEST QUALITY P27 DIRTY %dus (~%d°) LEDC 3s→mid\n",
+    Serial.printf("TEST QUALITY P27 DIRTY %dus (~%dï¿½) LEDC 3s?mid\n",
                   QUALITY_DIRTY_US, QUALITY_SIDE_DEG);
     if (!servoDriverOk) servoDriverInit();
     qualityServoWrite(QUALITY_DIRTY_US);
@@ -6149,8 +6374,8 @@ void runSerialLine(String line) {
     return;
   }
   if (line == "sort") {
-    Serial.println("TEST SORT P26 — HOME→SMALL(L)→MED→LARGE→JUMBO(R)→HOME");
-    Serial.printf("  us: home=%d  S=%d(%d°) M=%d(%d°) L=%d(+%d°) J=%d(+%d°)\n",
+    Serial.println("TEST SORT P26 ï¿½ HOME?SMALL(L)?MED?LARGE?JUMBO(R)?HOME");
+    Serial.printf("  us: home=%d  S=%d(%dï¿½) M=%d(%dï¿½) L=%d(+%dï¿½) J=%d(+%dï¿½)\n",
                   SORT_HOME_US,
                   SORT_SMALL_US, SORT_SMALL_DEG,
                   SORT_MEDIUM_US, SORT_MEDIUM_DEG,
@@ -6177,7 +6402,7 @@ void runSerialLine(String line) {
 #if EGG_DEVKIT
     testAllServos();
 #else
-    Serial.println("all/servos is DevKit only — set EGG_DEVKIT 1, upload COM5");
+    Serial.println("all/servos is DevKit only ï¿½ set EGG_DEVKIT 1, upload COM5");
 #endif
     return;
   }
@@ -6185,7 +6410,7 @@ void runSerialLine(String line) {
 #if EGG_DEVKIT
     parkAllServosMiddle();
 #else
-    Serial.println("mid/park is DevKit only — set EGG_DEVKIT 1, upload COM5");
+    Serial.println("mid/park is DevKit only ï¿½ set EGG_DEVKIT 1, upload COM5");
 #endif
     return;
   }
@@ -6202,7 +6427,7 @@ void runSerialLine(String line) {
     return;
   }
   if (line == "ir") {
-    Serial.println("IR removed — entrance auto MIDDLE only (no P19)");
+    Serial.println("IR removed ï¿½ entrance auto MIDDLE only (no P19)");
     return;
   }
   if (line == "entrance" || line == "ent" || line == "p13") {
@@ -6211,17 +6436,17 @@ void runSerialLine(String line) {
     irEgg = false;
     eggLatched = false;
     entranceDownReq = false;
-    Serial.printf("ENTRANCE TEST GPIO%d — RIGHT then auto MIDDLE (no IR)\n", ENTRANCE_PIN);
-    Serial.printf("  MIDDLE %d → RIGHT 30° %d → MIDDLE %d\n",
+    Serial.printf("ENTRANCE TEST GPIO%d ï¿½ RIGHT then auto MIDDLE (no IR)\n", ENTRANCE_PIN);
+    Serial.printf("  MIDDLE %d ? RIGHT 30ï¿½ %d ? MIDDLE %d\n",
                   ENTRANCE_STOP_US, ENTRANCE_OPEN_US, ENTRANCE_STOP_US);
     entranceServoWrite(ENTRANCE_STOP_US);  // park middle first
     delay(300);
-    entranceServoWrite(ENTRANCE_OPEN_US);  // RIGHT 30° then auto MIDDLE
+    entranceServoWrite(ENTRANCE_OPEN_US);  // RIGHT 30ï¿½ then auto MIDDLE
     entranceOpen = false;
     entranceAt = millis() - ENTRANCE_EVERY_MS + ENTRANCE_BOOT_DELAY_MS;
-    Serial.println("ENTRANCE TEST done — must go right ~30° then middle. No move = GPIO13 / 5V");
+    Serial.println("ENTRANCE TEST done ï¿½ must go right ~30ï¿½ then middle. No move = GPIO13 / 5V");
 #else
-    Serial.println("entrance test is DevKit only — this build is CAM (EGG_DEVKIT 0)");
+    Serial.println("entrance test is DevKit only ï¿½ this build is CAM (EGG_DEVKIT 0)");
 #endif
     return;
   }
@@ -6253,10 +6478,10 @@ void runSerialLine(String line) {
       Serial.println("Next: put egg on wood, then type egg to weigh");
       return;
     }
-    // NEVER auto-tare here — taring with egg on pad zeros the egg.
+    // NEVER auto-tare here ï¿½ taring with egg on pad zeros the egg.
     // c50 optional but recommended for accurate S/M/L/J.
     if (scaleMotionBusy()) {
-      Serial.println("Scale busy (servo moving) — wait for PUSH home, then type egg");
+      Serial.println("Scale busy (servo moving) ï¿½ wait for PUSH home, then type egg");
       return;
     }
     needIdlePrint = false;
@@ -6272,21 +6497,21 @@ void runSerialLine(String line) {
     motionN = 0;
     stillSince = 0;
     if (!haveIdle) {
-      Serial.println("No zero yet — EMPTY pad, type t! then egg");
+      Serial.println("No zero yet ï¿½ EMPTY pad, type t! then egg");
       return;
     }
     if (tareSuspect || lastTareSpan > 180) {
-      Serial.println("NOTE: weak/noisy tare — still weighing (re-zero later with t!)");
+      Serial.println("NOTE: weak/noisy tare ï¿½ still weighing (re-zero later with t!)");
     }
-    Serial.println("Weighing — egg CENTER on wood, hands OFF, hold STILL…");
+    Serial.println("Weighing ï¿½ egg CENTER on wood, hands OFF, hold STILLï¿½");
     long peak = 0;
     long useLock = sampleRestDelta(56, 1500UL, &peak);
     if (useLock == -2) {
-      Serial.printf("UNSTABLE (peak=%ld) — hands off, hold STILL, type egg\n", peak);
+      Serial.printf("UNSTABLE (peak=%ld) ï¿½ hands off, hold STILL, type egg\n", peak);
       return;
     }
     if (useLock < 0) {
-      Serial.println("Scale read fail — EMPTY pad type t! then egg on pad → egg");
+      Serial.println("Scale read fail ï¿½ EMPTY pad type t! then egg on pad ? egg");
       return;
     }
     long emptyMax = emptyNoiseD + 4;
@@ -6296,7 +6521,7 @@ void runSerialLine(String line) {
     }
     if (emptyMax < 10) emptyMax = 10;
     if (useLock < emptyMax) {
-      Serial.printf("EMPTY / too light — rest d=%ld peak=%ld (need d>=%ld)\n",
+      Serial.printf("EMPTY / too light ï¿½ rest d=%ld peak=%ld (need d>=%ld)\n",
                     useLock, peak, emptyMax);
       Serial.println("Put egg CENTER on WOOD pad, hold STILL, type egg again");
       return;
@@ -6309,18 +6534,18 @@ void runSerialLine(String line) {
     float shown = displayGrams(lockG);
     Serial.println("========== REAL EGG WEIGHT ==========");
     Serial.printf("grams = d / factor\n");
-    Serial.printf("d=%.2f  factor=%.4f  →  %.1f g\n", dF, useF, shown);
+    Serial.printf("d=%.2f  factor=%.4f  ?  %.1f g\n", dF, useF, shown);
     if (calRestD >= 12) {
       Serial.printf("cal: %ldg = %.0fg (c50)\n", calRestD, calKnownG);
     } else {
-      Serial.println("UNCALIBRATED soft factor — put 50g, type c50 for real grams");
+      Serial.println("UNCALIBRATED soft factor ï¿½ put 50g, type c50 for real grams");
     }
     Serial.printf("class: %s  peak=%ld\n", gradeOf(sizeClassOf(lockG)).c_str(), peak);
     Serial.println("====================================");
     weighArmedClean = true;
     weighArmedUntil = millis() + 5000UL;
     if (!commitEggResult(lockG)) {
-      Serial.println("Reject — center egg, hold still, type egg again");
+      Serial.println("Reject ï¿½ center egg, hold still, type egg again");
     }
     return;
 #else
@@ -6369,7 +6594,7 @@ void runSerialLine(String line) {
     Serial.printf("weighArm=%d padEmpty=%d arrived=%d cam=%s\n",
                   weighArmedClean ? 1 : 0, padEmptyLatched ? 1 : 0,
                   padArrivalSeen ? 1 : 0, farmCamResult);
-    Serial.println("TEST: empty→t | egg on pad→egg | Camera Clean=auto");
+    Serial.println("TEST: empty?t | egg on pad?egg | Camera Clean=auto");
     Serial.println("======================================");
 #else
     Serial.println("hx is DevKit only");
@@ -6379,9 +6604,9 @@ void runSerialLine(String line) {
   if (line == "help" || line == "?" || line == "calhelp") {
 #if EGG_DEVKIT
     Serial.println("SERVO TEST: all | servos | horn  (moves P13/P14/P25/P26/P27)");
-    Serial.println("PARK MIDDLE: mid | home | park  (all horns → middle)");
+    Serial.println("PARK MIDDLE: mid | home | park  (all horns ? middle)");
     Serial.println("ONE HORN: entrance | gate | push | sort | qcrack | qdirty | qmid");
-    Serial.println("WEIGH: empty→t | egg on pad→egg | now | hx | c50 | v50");
+    Serial.println("WEIGH: empty?t | egg on pad?egg | now | hx | c50 | v50");
     Serial.println("OTHER: m | s | rev | ir | wifi Name,password");
 #if !ARDUINO_LOCAL
     Serial.println("CAM (other board): auto | aec8..aec80");
@@ -6394,15 +6619,21 @@ void runSerialLine(String line) {
   }
   if (line.equalsIgnoreCase("auto")) {
     camManualExposure = false;
+    camExposureUserLocked = true;  // do not let a later re-init override Serial choice
     camApplyEggExposure(esp_camera_sensor_get());
-    Serial.println("CAM exposure AUTO (stock AEC/AGC)");
+    Serial.println("CAM exposure AUTO (AEC/AGC + sensor AWB)");
     return;
   }
-  // Optional manual exposure (AEC/AGC off).
+  // Optional manual exposure (AEC/AGC off) - also used by the laptop /aec loop.
   if (line.startsWith("aec") && line.length() >= 4) {
+    camExposureUserLocked = true;
     int v = line.substring(3).toInt();
     camSetAecValue(v, true);
-    Serial.printf("CAM aec=%d MANUAL (AEC/AGC off)\n", camAecValue);
+    if (camSensorKind == CAM_SENSOR_OV5640) {
+      Serial.printf("CAM aec=%d MANUAL (AEC off, AGC auto)\n", camAecValue);
+    } else {
+      Serial.printf("CAM aec=%d MANUAL (AEC/AGC off)\n", camAecValue);
+    }
     return;
   }
   if (line == "v50" || line == "verify") {
@@ -6558,7 +6789,7 @@ void runSerialLine(String line) {
         dd = probe - z;
         if (dd < 0) dd = -dd;
       }
-      // Soft cell residual often d=20–80 — do not absorb that into baseline.
+      // Soft cell residual often d=20ï¿½80 ï¿½ do not absorb that into baseline.
 #if SCALE_ONLY
       long tareBlockD = 25;
 #else
@@ -6566,14 +6797,14 @@ void runSerialLine(String line) {
 #endif
       if (dd >= tareBlockD) {
         Serial.printf(
-          "TARE BLOCKED — pad not empty (d=%ld ≈ %.1fg). Clear pad, or type t!\n",
+          "TARE BLOCKED ï¿½ pad not empty (d=%ld ï¿½ %.1fg). Clear pad, or type t!\n",
           dd, serialGramsFromD(dd));
         return;
       }
     } else if (line != "t!") {
-      Serial.println("Tare recover — forcing zero on current empty pad…");
+      Serial.println("Tare recover ï¿½ forcing zero on current empty padï¿½");
     }
-    Serial.println("Empty pad — taring (servos paused)…");
+    Serial.println("Empty pad ï¿½ taring (servos paused)ï¿½");
     if (tareMedianNow(forceTare ? "force" : "manual")) {
       tareSuspect = false;
       Serial.println("NEXT: put egg on WOOD center, STILL, type: egg");
@@ -6594,7 +6825,7 @@ void runSerialLine(String line) {
       delay(25);
     }
     if (n < 3) {
-      Serial.println("TARE FAIL — check DT=P32 SCK=P33 3V3/GND, then t!");
+      Serial.println("TARE FAIL ï¿½ check DT=P32 SCK=P33 3V3/GND, then t!");
       return;
     }
     for (int i = 0; i < n; i++) {
@@ -6625,7 +6856,7 @@ void runSerialLine(String line) {
     lastGoodG = 0;
     lastGoodAt = 0;
     lowStreak = 0;
-    Serial.printf("TARE SNAP idle=%ld (noisy cell) — type egg with egg on pad\n", adc);
+    Serial.printf("TARE SNAP idle=%ld (noisy cell) ï¿½ type egg with egg on pad\n", adc);
     eggHits = 0;
     lastStableG = 0;
     wasEmpty = true;
@@ -6697,13 +6928,13 @@ void runSerialLine(String line) {
         // Soft flicker must NOT lock out egg forever (was tareSuspect on hi>25).
         tareSuspect = false;
         if (g <= 0.05f) {
-          Serial.println("OK — empty is 0 g (tare locked)");
+          Serial.println("OK ï¿½ empty is 0 g (tare locked)");
           if (hi >= 18) {
-            Serial.println("NOTE: soft flicker spikes high — eggs still weigh via type egg");
+            Serial.println("NOTE: soft flicker spikes high ï¿½ eggs still weigh via type egg");
           }
-          Serial.println("Zero quality: ready — type egg with egg on pad");
+          Serial.println("Zero quality: ready ï¿½ type egg with egg on pad");
         } else {
-          Serial.println("NOT ZERO — clear pad, wait 2s, type t! again");
+          Serial.println("NOT ZERO ï¿½ clear pad, wait 2s, type t! again");
         }
         Serial.println("========================================");
       }
@@ -6823,7 +7054,7 @@ void runSerialLine(String line) {
     }
 #endif
     if (!haveIdle) {
-      Serial.println("Empty pad → type t first, then put known weight, then c50");
+      Serial.println("Empty pad ? type t first, then put known weight, then c50");
       return;
     }
 #if EGG_DEVKIT
@@ -6832,7 +7063,7 @@ void runSerialLine(String line) {
       return;
     }
 #endif
-    Serial.printf("Calibrating %.1fg — keep reference STILL (no hands)…\n", known);
+    Serial.printf("Calibrating %.1fg ï¿½ keep reference STILL (no hands)ï¿½\n", known);
     Serial.println("1kg formula: scale_factor = raw_delta / known_grams");
     Serial.println("             grams        = raw_delta / scale_factor");
 #if EGG_DEVKIT
@@ -6854,7 +7085,7 @@ void runSerialLine(String line) {
       calRestD = savedCal;
     }
     if (d < 0) {
-      Serial.printf("CAL fail — few samples (peak=%ld). Hold still, type c70.4\n", peak);
+      Serial.printf("CAL fail ï¿½ few samples (peak=%ld). Hold still, type c70.4\n", peak);
       return;
     }
 #else
@@ -6876,30 +7107,30 @@ void runSerialLine(String line) {
       delay(55);
     }
     if (dn < 8) {
-      Serial.printf("CAL fail — only %d samples (peak=%ld). Hold %.0fg STILL, c50\n", dn, peak, known);
+      Serial.printf("CAL fail ï¿½ only %d samples (peak=%ld). Hold %.0fg STILL, c50\n", dn, peak, known);
       return;
     }
     long d = softCalD(dbuf, dn);
     long span = softTrimSpanD(dbuf, dn);
 #endif
-    // 1kg pad bend is ~30k–60k counts; old d>8000 blocked real c70.4 cal.
+    // 1kg pad bend is ~30kï¿½60k counts; old d>8000 blocked real c70.4 cal.
 #if LOAD_CELL_KG == 1
     if (d < 5 || d > 200000L) {
 #else
     if (d < 5 || d > 8000) {
 #endif
-      Serial.printf("CAL fail — d=%ld (peak=%ld). Rest %.0fg gently, retry c70.4\n", d, peak, known);
+      Serial.printf("CAL fail ï¿½ d=%ld (peak=%ld). Rest %.0fg gently, retry c70.4\n", d, peak, known);
       return;
     }
     if (d < 8) {
-      Serial.printf("CAL REJECTED d=%ld — signal too weak for %.0fg\n", d, known);
+      Serial.printf("CAL REJECTED d=%ld ï¿½ signal too weak for %.0fg\n", d, known);
       Serial.println("Check mount/wiring/A+/A-");
       return;
     }
     if (d < 18) {
-      Serial.printf("WARNING: soft cal d=%ld — stiffen mount for better egg accuracy\n", d);
+      Serial.printf("WARNING: soft cal d=%ld ï¿½ stiffen mount for better egg accuracy\n", d);
     }
-    // |d| / known → positive factor. Signed wiring is handled by abs(raw-baseline).
+    // |d| / known ? positive factor. Signed wiring is handled by abs(raw-baseline).
     // If your cell reads inverted, tare still works; factor stays positive and valid.
     factor = (float)d / known;
     if (factor < 0) factor = -factor;  // retain magnitude if a signed d is ever used
@@ -6926,11 +7157,11 @@ void runSerialLine(String line) {
       float errPct = pctErrorG(shown, known);
       Serial.printf("%% error:             %.2f %%\n", errPct);
       (void)span;
-      if (errPct > 2.0f) Serial.println("WARNING: %%error > 2% — repeat c50 with still reference");
+      if (errPct > 2.0f) Serial.println("WARNING: %%error > 2% ï¿½ repeat c50 with still reference");
     }
 #endif
     Serial.println("Sizes: S50-55 M55-60 L60-70 J70-85");
-    Serial.println("NEXT: remove weight → t → put egg on pad (auto weigh)");
+    Serial.println("NEXT: remove weight ? t ? put egg on pad (auto weigh)");
     Serial.println("====================================");
     needIdlePrint = false;
     idleShownOk = true;
@@ -7056,11 +7287,65 @@ static bool jpegHasEoi(const uint8_t* p, size_t n) {
 }
 
 // Lighter JPEG on tunnel so live hand-motion does not stall on TLS uploads.
+// On LAN we start sharp (Q20); if the encoder cannot keep up the diag loop
+// raises Q once to CAM_SOFT_JPEG_Q_DEGRADE so Live stays responsive.
 static int camSoftJpegQNow() {
-  return farmBackendIsHttps() ? CAM_SOFT_JPEG_Q_TUNNEL : CAM_SOFT_JPEG_Q;
+  if (farmBackendIsHttps()) return CAM_SOFT_JPEG_Q_TUNNEL;
+  return CAM_SOFT_JPEG_Q + (int)camSoftQDegrade;
 }
 
-// GC2145: never JPEG-encode YUV directly — wrong UV → olive/mustard blotches.
+// Allocate once while heap is still contiguous (before fat FreeRTOS stacks).
+// Prefer PSRAM for CIF soft-JPEG ï¿½ a 16KB DRAM buf can overflow and corrupt
+// the heap ? InstrFetchProhibited (PC=0) a few frames later.
+static bool camSoftJpgWorkEnsure() {
+  const bool havePsram = psramFound() && ESP.getPsramSize() >= 1024UL * 1024UL;
+  const size_t need = havePsram ? CAM_SOFT_JPG_WORK_PSRAM : 8192;
+  if (camSoftJpgWork && camSoftJpgWorkCap >= need) return true;
+  if (camSoftJpgWork) {
+    free(camSoftJpgWork);
+    camSoftJpgWork = nullptr;
+    camSoftJpgWorkCap = 0;
+  }
+  if (havePsram) {
+    const size_t wantPs[] = { CAM_SOFT_JPG_WORK_PSRAM, 32768, CAM_SOFT_JPG_WORK_BYTES };
+    for (size_t i = 0; i < sizeof(wantPs) / sizeof(wantPs[0]); i++) {
+      uint8_t* p =
+        (uint8_t*)heap_caps_malloc(wantPs[i], MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (p) {
+        camSoftJpgWork = p;
+        camSoftJpgWorkCap = wantPs[i];
+        Serial.printf("CAM soft-JPG work buf=%u (PSRAM)\n", (unsigned)wantPs[i]);
+        return true;
+      }
+    }
+  }
+  const size_t want[] = { CAM_SOFT_JPG_WORK_BYTES, 12288, 8192 };
+  for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+    uint8_t* p =
+      (uint8_t*)heap_caps_malloc(want[i], MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!p) p = (uint8_t*)malloc(want[i]);
+    if (p) {
+      camSoftJpgWork = p;
+      camSoftJpgWorkCap = want[i];
+      Serial.printf("CAM soft-JPG work buf=%u\n", (unsigned)want[i]);
+      return true;
+    }
+  }
+  Serial.println("CAM soft-JPG work buf FAILED");
+  return false;
+}
+
+static size_t camSoftJpgCb(void* /*arg*/, size_t index, const void* data, size_t len) {
+  if (!camSoftJpgWork || !data || len == 0) return 0;
+  if (index + len > camSoftJpgWorkCap) return 0;  // overflow ? encoder aborts cleanly
+  memcpy(camSoftJpgWork + index, data, len);
+  camSoftJpgWorkLen = index + len;
+  return len;
+}
+
+// GC2145: never JPEG-encode YUV directly ï¿½ wrong UV ? olive/mustard blotches.
+// RGB565 encodes in-place via fmt2jpg_cb into a prealloc buffer (fmt2jpg's
+// internal ~64KB malloc dies on DRAM-only boards ? jpg=0 forever).
 static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
   if (!fb || !fb->buf || fb->width < 16 || fb->height < 16 || !outJpg || !outLen) {
     return false;
@@ -7068,20 +7353,39 @@ static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
   *outJpg = NULL;
   *outLen = 0;
   const int softQ = camSoftJpegQNow();
-  size_t rgbLen = (size_t)fb->width * (size_t)fb->height * 3u;
-  uint8_t* rgb =
-    (uint8_t*)heap_caps_malloc(rgbLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!rgb) rgb = (uint8_t*)malloc(rgbLen);
-  if (!rgb) {
-    return frame2jpg(fb, softQ, outJpg, outLen) && *outJpg && *outLen >= 200 && jpegHasEoi(*outJpg, *outLen);
+  if (!camSoftJpgWorkEnsure()) return false;
+
+  bool ok = false;
+  camSoftJpgWorkLen = 0;
+  if (fb->format == PIXFORMAT_RGB565) {
+    ok = fmt2jpg_cb(fb->buf, fb->len, fb->width, fb->height, PIXFORMAT_RGB565,
+                    softQ, camSoftJpgCb, nullptr);
+  } else {
+    size_t rgbLen = (size_t)fb->width * (size_t)fb->height * 3u;
+    uint8_t* rgb =
+      (uint8_t*)heap_caps_malloc(rgbLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rgb) rgb = (uint8_t*)malloc(rgbLen);
+    if (!rgb) return false;
+    ok = fmt2rgb888(fb->buf, fb->len, fb->format, rgb);
+    if (ok) {
+      camSoftJpgWorkLen = 0;
+      ok = fmt2jpg_cb(rgb, rgbLen, fb->width, fb->height, PIXFORMAT_RGB888,
+                      softQ, camSoftJpgCb, nullptr);
+    }
+    free(rgb);
   }
-  bool ok = fmt2rgb888(fb->buf, fb->len, fb->format, rgb);
-  if (ok) {
-    ok = fmt2jpg(rgb, rgbLen, fb->width, fb->height, PIXFORMAT_RGB888,
-                 softQ, outJpg, outLen);
+  if (!ok || camSoftJpgWorkLen < 200 ||
+      !jpegHasEoi(camSoftJpgWork, camSoftJpgWorkLen)) {
+    return false;
   }
-  free(rgb);
-  return ok && *outJpg && *outLen >= 200 && jpegHasEoi(*outJpg, *outLen);
+  uint8_t* copy =
+    (uint8_t*)heap_caps_malloc(camSoftJpgWorkLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!copy) copy = (uint8_t*)malloc(camSoftJpgWorkLen);
+  if (!copy) return false;
+  memcpy(copy, camSoftJpgWork, camSoftJpgWorkLen);
+  *outJpg = copy;
+  *outLen = camSoftJpgWorkLen;
+  return true;
 }
 
 static void camPublishTask(void*) {
@@ -7094,7 +7398,7 @@ static void camPublishTask(void*) {
   vTaskDelay(pdMS_TO_TICKS(250));
   diagAt = millis();
   for (;;) {
-    // NEVER skip encode while TLS is busy — that froze the live picture.
+    // NEVER skip encode while TLS is busy ï¿½ that froze the live picture.
     // Keep filling the JPEG ring; push task owns the socket.
     if (!cameraOn || camReiniting) {
       vTaskDelay(pdMS_TO_TICKS(40));
@@ -7128,8 +7432,9 @@ static void camPublishTask(void*) {
         continue;
       }
     }
-    // Bright egg → lower aec (darker). Dark egg → raise aec (brighter).
-    camAdaptEggExposureFromFb(fb);
+    // Sample brightness now; apply AEC only AFTER fb_return ï¿½ SCCB during an
+    // active GC2145 DMA frame is a common InstrFetchProhibited (PC=0) crash.
+    const int adaptBright = camSampleBrightLuma(fb);
 
     uint8_t* outJpg = NULL;
     size_t outLen = 0;
@@ -7158,7 +7463,7 @@ static void camPublishTask(void*) {
         camStreamErrs++;
       }
     } else {
-      // Soft JPEG: ALWAYS RGB888→jpg. Direct YUV frame2jpg on GC2145 paints
+      // Soft JPEG: ALWAYS RGB888?jpg. Direct YUV frame2jpg on GC2145 paints
       // olive/mustard chroma blocks on skin and eggs (false color, kills cracks).
       ok = camSoftJpegRgb(fb, &outJpg, &outLen);
       if (!ok) {
@@ -7175,8 +7480,9 @@ static void camPublishTask(void*) {
         camState = 0;
       }
     }
-    // Always return the DMA buffer before touching Wiâ€‘Fi / ring swap.
+    // Always return the DMA buffer before SCCB / Wiâ€‘Fi / ring swap.
     esp_camera_fb_return(fb);
+    camAdaptEggExposureFromBright(adaptBright);
 
     if (ok && outJpg && camJpgLock && xSemaphoreTake(camJpgLock, pdMS_TO_TICKS(30)) == pdTRUE) {
       uint8_t* old = camJpg;
@@ -7216,6 +7522,23 @@ static void camPublishTask(void*) {
       uint32_t span = millis() - diagAt;
       if (span < 1) span = 1;
       camEncFpsX10 = (encCount * 10000UL) / span;
+      // Adaptive soft-JPEG safety valve: start sharp (Q20), but if three
+      // consecutive 2s windows run below 3.5 FPS on LAN, relax to Q26 once.
+      // This protects MJPEG smoothness without any fake sharpening or resizing.
+      if (!isHwJpeg && !farmBackendIsHttps() && camSoftQDegrade == 0) {
+        static uint8_t slowWindows = 0;
+        if (camEncFpsX10 > 0 && camEncFpsX10 < 35 && camFailStreak == 0) {
+          if (++slowWindows >= 3) {
+            int bump = CAM_SOFT_JPEG_Q_DEGRADE - CAM_SOFT_JPEG_Q;
+            camSoftQDegrade = (uint8_t)(bump > 0 ? bump : 0);
+            slowWindows = 0;
+            Serial.printf("CAM soft Q %d -> %d (keep Live smooth)\n",
+                          (int)CAM_SOFT_JPEG_Q, camSoftJpegQNow());
+          }
+        } else if (camEncFpsX10 >= 60) {
+          slowWindows = 0;
+        }
+      }
       uint32_t avgMs = encCount ? (encMsSum / encCount) : 0;
       Serial.printf(
         "CAM diag enc_fps=%.1f enc_ms=%u jpg=%u seq=%u pushed=%u err=%u "
@@ -7230,13 +7553,29 @@ static void camPublishTask(void*) {
       diagAt = millis();
     }
 
+    // OOM / soft-JPG fail: do NOT tear down the sensor ï¿½ re-init on DRAM-only
+    // GC2145 fragments further and panics (InstrFetchProhibited). Back off instead.
     if (camFailStreak >= 50) {
-      Serial.println("cam encode fail streak â€” request re-init");
-      cameraOn = false;
-      camFailStreak = 0;
+      size_t largest =
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+      if (largest < 20480 || !psramFound()) {
+        Serial.printf("cam encode fail streak ï¿½ hold (largest_int=%u)\n",
+                      (unsigned)largest);
+        camFailStreak = 0;
+        vTaskDelay(pdMS_TO_TICKS(250));
+      } else {
+        Serial.println("cam encode fail streak ï¿½ request re-init");
+        cameraOn = false;
+        camFailStreak = 0;
+      }
     }
-    // Hardware JPEG is fast â€” shorter yield. Soft JPEG needs more Wiâ€‘Fi time.
-    vTaskDelay(pdMS_TO_TICKS(isHwJpeg ? CAM_PUBLISH_GAP_JPEG_MS : CAM_PUBLISH_GAP_MS));
+    // Hold ~10 FPS: subtract encode time so we do not flood Wi-Fi / backend.
+    {
+      uint32_t targetGap = isHwJpeg ? CAM_PUBLISH_GAP_JPEG_MS : CAM_PUBLISH_GAP_MS;
+      if (targetGap < 1) targetGap = 1;
+      uint32_t waitMs = (encMs < targetGap) ? (targetGap - encMs) : 1;
+      vTaskDelay(pdMS_TO_TICKS(waitMs));
+    }
   }
 }
 
@@ -7258,10 +7597,10 @@ static void camPushTask(void*) {
       if (pr == 0) pushOk++;
       else if (pr == -2) pushBusy++;
       else camStreamErrs++;
-      // Cloudflare: fire-and-forget POST — zero gap, keep newest JPEG flowing.
-      uint32_t gap = farmBackendIsHttps() ? 0 : CAM_LIVE_PUSH_MS;
+      // Pace ~10 FPS on LAN and tunnel ï¿½ unbounded TLS POSTs caused live lag.
+      uint32_t gap = CAM_LIVE_PUSH_MS;
       if (pr == -2) gap = 1;
-      else if (pr != 0) gap = farmBackendIsHttps() ? 12 : CAM_LIVE_PUSH_MAX_MS;
+      else if (pr != 0) gap = CAM_LIVE_PUSH_MAX_MS;
       if (millis() - pushDiagAt >= CAM_DIAG_MS) {
         uint32_t span = millis() - pushDiagAt;
         if (span < 1) span = 1;
@@ -7278,17 +7617,22 @@ static void camPushTask(void*) {
       vTaskDelay(pdMS_TO_TICKS(gap));
       continue;
     }
-    vTaskDelay(pdMS_TO_TICKS(farmBackendIsHttps() ? 1 : CAM_LIVE_PUSH_MS));
+    vTaskDelay(pdMS_TO_TICKS(CAM_LIVE_PUSH_MS));
   }
 }
 
 // Start AFTER camera DMA is claimed (call from camBootTask / keep-alive).
 static void camPushStartEarly() {
   static bool started = false;
+  static uint32_t lastFailLog = 0;
   if (started || camPushRunning) return;
   if (!camJpgLock) camJpgLock = xSemaphoreCreateMutex();
-  // LAN needs less than tunnel TLS; still try larger stacks first when free.
-  const uint32_t stacks[CAM_PUSH_STACK_TRIES] = { 28672, 24576, 20480, 16384 };
+  // DRAM-only: LAN HTTP POST fits in ~6ï¿½8KB. Fat stacks steal the only
+  // contiguous block and then soft-JPG / push both starve.
+  const bool dramOnly = !(psramFound() && ESP.getPsramSize() >= 1024UL * 1024UL);
+  const uint32_t stacksDram[CAM_PUSH_STACK_TRIES] = { 12288, 10240, 8192, 6144, 4096 };
+  const uint32_t stacksPsram[CAM_PUSH_STACK_TRIES] = { 28672, 24576, 20480, 16384, 12288 };
+  const uint32_t* stacks = dramOnly ? stacksDram : stacksPsram;
   size_t largest =
     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   for (int i = 0; i < CAM_PUSH_STACK_TRIES; i++) {
@@ -7301,8 +7645,12 @@ static void camPushStartEarly() {
       return;
     }
   }
-  Serial.printf("CAM push task FAILED largest_int=%u free=%u\n",
-                (unsigned)largest, (unsigned)ESP.getFreeHeap());
+  // Keep-alive retries this every ~1.5s ï¿½ log once per 10s, not a flood.
+  if (millis() - lastFailLog >= 10000UL) {
+    lastFailLog = millis();
+    Serial.printf("CAM push task FAILED largest_int=%u free=%u\n",
+                  (unsigned)largest, (unsigned)ESP.getFreeHeap());
+  }
 }
 #endif
 
@@ -7310,9 +7658,14 @@ static void camPublishStart() {
   if (!camJpgLock) camJpgLock = xSemaphoreCreateMutex();
   static bool encStarted = false;
   if (encStarted) return;
-  // Soft JPEG needs a fat stack — HVGA/VGA fmt2jpg overflowed 24k (double exception).
-  const uint32_t stacks[] = { 32768, 28672, 24576, 20480, 16384 };
-  const int nStacks = (int)(sizeof(stacks) / sizeof(stacks[0]));
+  camSoftJpgWorkEnsure();
+  // DRAM-only QQVGA soft encode: jpge via callback ï¿½ 12ï¿½16KB stack is enough.
+  // Old 32ï¿½40KB stacks left largest_intï¿½3KB ? push dead + to_jpg malloc fail.
+  const bool dramOnly = !(psramFound() && ESP.getPsramSize() >= 1024UL * 1024UL);
+  const uint32_t stacksDram[] = { 16384, 12288, 10240, 8192 };
+  const uint32_t stacksPsram[] = { 40960, 32768, 28672, 24576, 20480 };
+  const uint32_t* stacks = dramOnly ? stacksDram : stacksPsram;
+  const int nStacks = dramOnly ? 4 : 5;
   size_t largest =
     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   for (int i = 0; i < nStacks; i++) {
@@ -7434,7 +7787,7 @@ static esp_err_t servo_handler(httpd_req_t* req) {
   return httpd_resp_send(req, "SERVO", HTTPD_RESP_USE_STRLEN);
 }
 
-// Laptop egg-ROI brightness → GET /aec?v=8..80 (bright egg = low, dark = high).
+// Laptop egg-ROI brightness ? GET /aec?v=8..80 (bright egg = low, dark = high).
 static esp_err_t aec_handler(httpd_req_t* req) {
   char q[48] = { 0 };
   char vbuf[16] = { 0 };
@@ -7454,6 +7807,33 @@ static esp_err_t aec_handler(httpd_req_t* req) {
   return httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
 }
 
+// GET /sensor ï¿½ identify the module and current capture profile without Serial Monitor.
+// PID 0x26/0x2642 = OV2640, 0x5640 = OV5640 (HW JPEG), 0x2145/0x2155 = GC2145.
+static esp_err_t sensor_handler(httpd_req_t* req) {
+  char out[768];
+  int n = snprintf(out, sizeof(out),
+    "{\"pid\":\"0x%04x\",\"pidName\":\"%s\",\"ver\":\"0x%02x\","
+    "\"mode\":\"%s\",\"hwJpeg\":%s,\"frame\":\"%dx%d\","
+    "\"softQ\":%d,\"softQNow\":%d,\"hwQ\":%d,\"exposure\":\"%s\","
+    "\"encFps\":%.1f,\"pushFps\":%.1f,"
+    "\"encMs\":%u,\"xclk\":%u,\"psram\":%s,\"zoom\":%.2f,"
+    "\"cameraOn\":%s}",
+    (unsigned)camSensorPid, camSensorName(), (unsigned)camSensorVer,
+    camSensorTag, camSkipHwJpeg ? "false" : "true",
+    (int)resolution[camLiveSize].width, (int)resolution[camLiveSize].height,
+    (int)CAM_SOFT_JPEG_Q, camSoftJpegQNow(), (int)CAM_JPEG_QUALITY,
+    camManualExposure ? "manual" : "auto",
+    camEncFpsX10 / 10.0f, camPushFpsX10 / 10.0f,
+    (unsigned)camLastEncMs, (unsigned)camXclkHz,
+    psramFound() ? "true" : "false", camZoom,
+    cameraOn ? "true" : "false");
+  if (n < 0 || (size_t)n >= sizeof(out)) n = sizeof(out) - 1;
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, out, n > 0 ? n : 0);
+}
+
 void startHttp() {
   httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
   cfg.server_port = 81;
@@ -7471,11 +7851,13 @@ void startHttp() {
   httpd_uri_t e = { .uri = "/stream", .method = HTTP_GET, .handler = index_handler, .user_ctx = NULL };
   httpd_uri_t d = { .uri = "/servo", .method = HTTP_GET, .handler = servo_handler, .user_ctx = NULL };
   httpd_uri_t aec = { .uri = "/aec", .method = HTTP_GET, .handler = aec_handler, .user_ctx = NULL };
+  httpd_uri_t sensor = { .uri = "/sensor", .method = HTTP_GET, .handler = sensor_handler, .user_ctx = NULL };
   httpd_register_uri_handler(httpd, &a);
   httpd_register_uri_handler(httpd, &c);
   httpd_register_uri_handler(httpd, &d);
   httpd_register_uri_handler(httpd, &e);
   httpd_register_uri_handler(httpd, &aec);
+  httpd_register_uri_handler(httpd, &sensor);
 
   httpd_handle_t snaps = NULL;
   httpd_config_t snap = HTTPD_DEFAULT_CONFIG();
@@ -7488,32 +7870,95 @@ void startHttp() {
   snap.send_wait_timeout = 2;
   httpd_uri_t b = { .uri = "/jpg", .method = HTTP_GET, .handler = jpg_handler, .user_ctx = NULL };
   httpd_uri_t aec82 = { .uri = "/aec", .method = HTTP_GET, .handler = aec_handler, .user_ctx = NULL };
+  httpd_uri_t sensor82 = { .uri = "/sensor", .method = HTTP_GET, .handler = sensor_handler, .user_ctx = NULL };
   if (httpd_start(&snaps, &snap) == ESP_OK) {
     httpd_register_uri_handler(snaps, &b);
     httpd_register_uri_handler(snaps, &aec82);
+    httpd_register_uri_handler(snaps, &sensor82);
   } else {
     httpd_register_uri_handler(httpd, &b);
+    httpd_register_uri_handler(httpd, &sensor82);
   }
-  Serial.println("HTTP :81 stream /aec  :82 /jpg /aec");
+  Serial.println("HTTP :81 stream /aec /sensor  :82 /jpg /aec /sensor");
 }
 
 void applyCameraZoom(sensor_t* s) {
   camZoom = 1.0f;
   if (!s) return;
   if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
-  // OV2640 PCLK divider only — GC2145 has no set_res_raw; never bounce SVGA↔QVGA.
-  if (s->set_res_raw && s->set_reg) s->set_reg(s, 0xD3, 0xFF, 10);
+  // OV2640 PCLK divider only. OV5640/GC2145 have different register maps;
+  // writing 0xD3 to them can corrupt unrelated sensor settings.
+  if (camSensorKind == CAM_SENSOR_OV2640 && s->set_res_raw && s->set_reg) {
+    s->set_reg(s, 0xD3, 0xFF, 10);
+  }
   if (s->set_framesize) s->set_framesize(s, camLiveSize);
   Serial.printf("Camera FOV %dx%d (before zoom-in)\n",
                 resolution[camLiveSize].width, resolution[camLiveSize].height);
 }
 
-// Sensor zoom is a no-op on this hardware. Laptop applies LIVE_ZOOM_PCT.
+// OV5640 supports a real sensor window (crop) through set_res_raw(). Use it to
+// make the egg bigger and remove unlit frame edges before JPEG encoding.
+// Full 4:3 active window comes from esp32-camera ov5640_settings.h:
+//   start (0,0), end (2623,1951), offset (32,16), total (2844,1968).
+// With binning (SVGA/VGA/QVGA) the driver halves total/offset instead.
 static bool zoomCameraIn(sensor_t* s) {
-  if (s && s->set_framesize) s->set_framesize(s, camLiveSize);
-  if (s && s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
   camZoom = 1.0f;
-  Serial.println("CAM FOV=QVGA — zoom is LIVE_ZOOM_PCT on laptop (not ESP)");
+  if (!s) return false;
+  if (s->set_framesize) s->set_framesize(s, camLiveSize);
+  if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
+
+  int w = (int)resolution[camLiveSize].width;
+  int h = (int)resolution[camLiveSize].height;
+  float z = CAM_OV5640_ZOOM;
+  // Only OV5640 4:3 modes are supported here. Other sensors keep full FOV.
+  if (camSensorKind != CAM_SENSOR_OV5640 || !s->set_res_raw ||
+      z <= 1.01f || w <= 0 || h <= 0 || w * 3 != h * 4) {
+    Serial.printf("CAM FOV=%dx%d - full FOV (no sensor crop)\n", w, h);
+    return true;
+  }
+  if (z > 2.0f) z = 2.0f;
+
+  const int fullSx = 0, fullSy = 0;
+  const int fullEx = 2623, fullEy = 1951;
+  const int activeW = fullEx - fullSx + 1;  // 2624
+  const int activeH = fullEy - fullSy + 1;  // 1952
+  const bool binning = (w <= 1280 && h <= 960);
+  const int totalX = binning ? 2060 : 2844;
+  const int totalY = binning ?  984 : 1968;
+  const int offsetX = binning ? 16 : 32;
+  const int offsetY = binning ?  8 : 16;
+
+  int cw = (int)((activeW / z) + 0.5f);
+  int ch = (int)((activeH / z) + 0.5f);
+  cw &= ~1;  // Bayer window start/end must stay even/odd pairs
+  ch &= ~1;
+  if (cw < 320 || ch < 240) cw = 320, ch = 240;
+  int cx = (fullSx + fullEx) / 2;
+  int cy = (fullSy + fullEy) / 2;
+  int sx = (cx - cw / 2) & ~1;
+  int sy = (cy - ch / 2) & ~1;
+  if (sx < fullSx) sx = fullSx;
+  if (sy < fullSy) sy = fullSy;
+  int ex = sx + cw - 1;
+  int ey = sy + ch - 1;
+  if (ex > fullEx) ex = fullEx;
+  if (ey > fullEy) ey = fullEy;
+
+  int rc = s->set_res_raw(s, sx, sy, ex, ey, offsetX, offsetY,
+                          totalX, totalY, w, h, true, binning);
+  if (rc != 0) {
+    Serial.printf("CAM OV5640 crop failed (%d) - full FOV\n", rc);
+    if (s->set_framesize) s->set_framesize(s, camLiveSize);
+    if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
+    camZoom = 1.0f;
+    return false;
+  }
+  if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
+  camZoom = (float)activeW / (float)(ex - sx + 1);
+  Serial.printf("CAM OV5640 crop %.2fx out=%dx%d win=(%d,%d)-(%d,%d) "
+                "FOV=full->%.0f%% heartbeat zoom=%.2f\n",
+                z, w, h, sx, sy, ex, ey,
+                100.0f * (ex - sx + 1) / (float)activeW, camZoom);
   return true;
 }
 
@@ -7523,6 +7968,12 @@ static void camPowerCycle() {
   delay(20);
   digitalWrite(PWDN_GPIO_NUM, LOW);
   delay(80);
+}
+
+static void camFlashOff() {
+  // AI Thinker flash LED shares GPIO 4 ï¿½ force low, never PWM/glare on eggs.
+  pinMode(CAM_FLASH_GPIO, OUTPUT);
+  digitalWrite(CAM_FLASH_GPIO, LOW);
 }
 
 static void camFillPins(camera_config_t* cfg) {
@@ -7557,38 +8008,151 @@ static void camSafeDeinit() {
   delay(120);
 }
 
-// Egg station: FIXED exposure so white shell is not clipped (cracks stay visible).
-// Auto AEC on black belt is what made Live look Clean while a phone still saw cracks.
-// Adaptive: bright egg → lower aec; dark egg → higher aec (see camAdaptEggExposureFromFb).
+// Read the real sensor PID once using a cheap RGB565 QVGA init. This lets the
+// init candidate list be sensor-specific instead of guessing from the board
+// silkscreen. QVGA RGB565 works on OV2640/OV3660/OV5640 and GC2145 clones.
+static void camDiscoverSensorOnce() {
+  if (camSensorPid != 0) return;
+  camXclkHz = CAM_XCLK_HZ;
+  camera_config_t cfg;
+  camFillPins(&cfg);
+  cfg.pixel_format = PIXFORMAT_RGB565;
+  cfg.frame_size = FRAMESIZE_QVGA;
+  cfg.fb_location = CAMERA_FB_IN_DRAM;
+  cfg.fb_count = 1;
+  cfg.grab_mode = CAMERA_GRAB_LATEST;
+  camSafeDeinit();
+  esp_err_t err = esp_camera_init(&cfg);
+  if (err == ESP_OK) {
+    sensor_t* s = esp_camera_sensor_get();
+    if (s) camIdentifySensor(s);
+    camSafeDeinit();
+  } else {
+    Serial.printf("Sensor discovery init failed (%s) - using generic profile\n",
+                  esp_err_to_name(err));
+  }
+}
+
+// Per-sensor image profile implementation (lambda: avoids Arduino's
+// auto-prototype generator inserting a CamImageProfile prototype too early).
+static auto camImageProfile = []() -> CamImageProfile {
+  switch (camSensorKind) {
+    case CAM_SENSOR_OV2640:
+      return CamImageProfile{ -2, 1, 0, 1, -2, 0, GAINCEILING_2X, 0 };
+    case CAM_SENSOR_OV3660:
+      return CamImageProfile{ -2, 1, 0, 1, -2, 1, GAINCEILING_2X, 0 };
+    case CAM_SENSOR_OV5640:
+      // 5MP sensor: mild in-sensor sharpness, no denoise (keeps crack edges).
+      // Brighter indoor profile: OV5640 maps AE -2 to a 35/255 AEC target, so
+      // keep SDE neutral (brightness 0) and lift the AEC target with AE +2
+      // (75/255). Night mode (set_aec2) is enabled in camApplyEggExposure().
+      // The 16X analog gain ceiling is applied via raw register below because
+      // the bundled driver's set_gainceiling() writes an enum ordinal.
+      return CamImageProfile{ 0, 1, 0, 1, CAM_OV5640_AE_LEVEL, 0, GAINCEILING_16X, 0 };
+    case CAM_SENSOR_GC2145:
+      return CamImageProfile{ 0, 1, 0, 0, 0, 0, GAINCEILING_8X, 4 };
+    default:
+      // Unknown silicon: follow the active pixel path, stay conservative.
+      return camSkipHwJpeg ? CamImageProfile{ 0, 1, 0, 0, 0, 0, GAINCEILING_8X, 4 }
+                           : CamImageProfile{ -2, 1, 0, 0, -2, 0, GAINCEILING_2X, 0 };
+  }
+};
+
 static void camApplyEggExposure(sensor_t* s) {
   if (!s) return;
-  // Darken bias for sunlight / LED glare; contrast helps shell detail.
-  if (s->set_brightness) s->set_brightness(s, -2);
-  if (s->set_contrast) s->set_contrast(s, 1);
-  if (s->set_saturation) s->set_saturation(s, 0);
-  if (s->set_sharpness) s->set_sharpness(s, 0);
-  if (s->set_special_effect) s->set_special_effect(s, 0);
+  const CamImageProfile p = camImageProfile();
+  // EVERY setter must be null-checked: GC2145 leaves some ptrs NULL ->
+  // InstrFetchProhibited PC=0 (was crashing right after "CAM adapt aec=").
+  if (s->set_brightness) s->set_brightness(s, p.brightness);
+  if (s->set_contrast) s->set_contrast(s, p.contrast);
+  if (s->set_saturation) s->set_saturation(s, p.saturation);
+  if (s->set_sharpness) s->set_sharpness(s, p.sharpness);
+  if (s->set_denoise) s->set_denoise(s, p.denoise);
+  if (s->set_special_effect) s->set_special_effect(s, 0);  // no fake colour effects
+  // Automatic white balance, always (sensor AWB + gain), fixed auto mode.
   if (s->set_whitebal) s->set_whitebal(s, 1);
   if (s->set_awb_gain) s->set_awb_gain(s, 1);
-  if (s->set_wb_mode) s->set_wb_mode(s, 0);
-  if (s->set_aec2) s->set_aec2(s, 0);  // off so host/manual aec sticks
-  if (s->set_ae_level) s->set_ae_level(s, -1);
-  if (s->set_gainceiling) s->set_gainceiling(s, (gainceiling_t)GAINCEILING_2X);
-  if (s->set_bpc) s->set_bpc(s, 1);
-  if (s->set_wpc) s->set_wpc(s, 1);
-  if (s->set_raw_gma) s->set_raw_gma(s, 1);
-  if (s->set_lenc) s->set_lenc(s, 1);
+  // OV5640 mixed-light fix: fixed daylight/LED WB stops AWB hunting. 0 = auto.
+  if (s->set_wb_mode) {
+    s->set_wb_mode(s, camSensorKind == CAM_SENSOR_OV5640 ? CAM_OV5640_WB_MODE : 0);
+  }
+  // IMPORTANT: in the installed ESP32-Camera OV5640 driver, set_aec2() is
+  // labelled "night mode enable" and writes 0x3A00 bit 2. Disabling it was a
+  // direct cause of the almost-black low-light feed. Keep it ON for OV5640 so
+  // AEC may use longer exposure in dim light; other sensors keep old behaviour.
+  if (s->set_aec2) {
+    s->set_aec2(s, camSensorKind == CAM_SENSOR_OV5640 ? CAM_OV5640_AEC2 : 0);
+  }
+  if (s->set_ae_level) s->set_ae_level(s, p.aeLevel);
+  if (camSensorKind == CAM_SENSOR_OV5640) {
+    // ESP32-CAMERA DRIVER BUG (ov5640.c): set_gainceiling() writes the
+    // gainceiling_t enum ordinal (0..6) straight into 10-bit register 0x3A18/19.
+    // GAINCEILING_4X == 1 => 0x3A19=1 => 0.06X ceiling => sensor cannot use
+    // analog gain => BLACK Live feed. Even the largest enum (128X == 6) is only
+    // 0.375X, i.e. below unity. OV2640 maps the enum correctly; OV5640 does not.
+    // Write the real 10-bit 6.4-bit-fixed-point ceiling value:
+    //   16X = 16<<4 = 0x100 => 0x3A18[1:0]=1, 0x3A19=0x00.
+    // Driver default is 0x0F8 (15.5X); the previous 0x080 (8X) was half as
+    // sensitive as stock and made dim LED scenes unnecessarily dark.
+    uint16_t gainCeilRaw = (uint16_t)CAM_OV5640_GAIN_CEILING_RAW;
+    if (gainCeilRaw > 0x03FF || gainCeilRaw < 0x0010) gainCeilRaw = 0x0100;
+    if (s->set_reg) {
+      s->set_reg(s, 0x3A18, 0x03, (gainCeilRaw >> 8) & 0x03);
+      s->set_reg(s, 0x3A19, 0xFF, gainCeilRaw & 0xFF);
+      int hi = s->get_reg ? s->get_reg(s, 0x3A18, 0x03) : -1;
+      int lo = s->get_reg ? s->get_reg(s, 0x3A19, 0xFF) : -1;
+      Serial.printf("CAM OV5640 gain ceiling 0x%03X=%.1fX nightAEC2=%d "
+                    "(readback 0x3A18=%d 0x3A19=%d)\n",
+                    (unsigned)gainCeilRaw, gainCeilRaw / 16.0f,
+                    (int)CAM_OV5640_AEC2, hi, lo);
+    }
+  } else if (s->set_gainceiling) {
+    s->set_gainceiling(s, p.gainCeiling);
+  }
+  if (s->set_bpc) s->set_bpc(s, 1);      // bad pixels off
+  if (s->set_wpc) s->set_wpc(s, 1);      // white specks off
+  if (s->set_raw_gma) s->set_raw_gma(s, 1);  // linear response, no crushed highlights
+  if (s->set_lenc) s->set_lenc(s, 1);    // lens shading / corner vignetting
   if (camManualExposure) {
     int v = camAecValue;
     if (v < CAM_AEC_MIN) v = CAM_AEC_MIN;
     if (v > CAM_AEC_MAX) v = CAM_AEC_MAX;
     camAecValue = v;
-    s->set_exposure_ctrl(s, 0);
+    if (s->set_exposure_ctrl) s->set_exposure_ctrl(s, 0);
     if (s->set_aec_value) s->set_aec_value(s, camAecValue);
-    s->set_gain_ctrl(s, 0);
-    if (s->set_agc_gain) s->set_agc_gain(s, 0);
+    if (camSensorKind == CAM_SENSOR_OV5640) {
+      // OV5640 manualAgcGain is 0. Disabling AGC here used to write gain=0,
+      // making aecNN overrides darker than auto. Keep AGC automatic.
+      if (s->set_gain_ctrl) s->set_gain_ctrl(s, 1);
+    } else {
+      if (s->set_gain_ctrl) s->set_gain_ctrl(s, 0);
+      if (s->set_agc_gain) s->set_agc_gain(s, p.manualAgcGain);
+    }
   } else {
-    s->set_exposure_ctrl(s, 1);
+    // Automatic exposure and gain from the sensor, bounded by the profile
+    // ceiling so a white shell under LEDs still keeps crack/dirt detail.
+    if (s->set_exposure_ctrl) s->set_exposure_ctrl(s, 1);
+    if (s->set_gain_ctrl) s->set_gain_ctrl(s, 1);
+  }
+  Serial.printf("CAM profile %s bright=%d contrast=%d sharp=%d denoise=%d "
+                "AE=%d gainCap=%d AGCmanual=%d exposure=%s\n",
+                camSensorName(), (int)p.brightness, (int)p.contrast,
+                (int)p.sharpness, (int)p.denoise, (int)p.aeLevel,
+                (int)p.gainCeiling, (int)p.manualAgcGain,
+                camManualExposure ? "manual" : "auto");
+}
+
+// Live AEC nudge ï¿½ ONLY touch aec_value. Full camApplyEggExposure during
+// streaming races GC2145 DMA and panics (PC=0) even with null checks.
+static void camApplyAecValueOnly(sensor_t* s, int v) {
+  if (!s || !s->set_aec_value) return;
+  if (v < CAM_AEC_MIN) v = CAM_AEC_MIN;
+  if (v > CAM_AEC_MAX) v = CAM_AEC_MAX;
+  camAecValue = v;
+  if (s->set_exposure_ctrl) s->set_exposure_ctrl(s, 0);
+  s->set_aec_value(s, camAecValue);
+  // A live aecNN override must not leave OV5640 stuck with AGC off/gain 0.
+  if (camSensorKind == CAM_SENSOR_OV5640 && s->set_gain_ctrl) {
     s->set_gain_ctrl(s, 1);
   }
 }
@@ -7601,9 +8165,14 @@ static void camSetAecValue(int v, bool fromHost) {
     if (fromHost) camAecHostUntil = millis() + 3000UL;
     return;
   }
-  camAecValue = v;
   if (fromHost) camAecHostUntil = millis() + 3000UL;
-  camApplyEggExposure(esp_camera_sensor_get());
+  sensor_t* s = esp_camera_sensor_get();
+  // While Live is running, only poke aec_value ï¿½ full apply panics GC2145.
+  if (cameraOn && !camReiniting) camApplyAecValueOnly(s, v);
+  else {
+    camAecValue = v;
+    camApplyEggExposure(s);
+  }
 }
 
 // Mean luma of pale/bright pixels (egg shell on dark belt). -1 = can't sample, -2 = empty.
@@ -7640,45 +8209,47 @@ static int camSampleBrightLuma(camera_fb_t* fb) {
       }
     }
   } else {
-    return -1;  // hardware JPEG — laptop egg-ROI AEC drives exposure
+    return -1;  // hardware JPEG ï¿½ laptop egg-ROI AEC drives exposure
   }
   if (n < 50) return -2;
   return (int)(sum / n);
 }
 
-static void camAdaptEggExposureFromFb(camera_fb_t* fb) {
-  if (!camManualExposure || !fb) return;
-  // Host /aec or HB owns the value briefly — don't fight it.
+// Apply AEC from a previously sampled luma. Call ONLY after esp_camera_fb_return.
+static void camAdaptEggExposureFromBright(int bright) {
+  if (!camManualExposure) return;
+  if (camReiniting || !cameraOn) return;
+  // Host /aec or HB owns the value briefly ï¿½ don't fight it.
   if ((int32_t)(millis() - camAecHostUntil) < 0) return;
-  if (millis() - camAecAdaptAt < 220UL) return;
+  if (millis() - camAecAdaptAt < 800UL) return;  // was 220 ï¿½ SCCB spam crashed GC2145
   camAecAdaptAt = millis();
-  int bright = camSampleBrightLuma(fb);
   int want = camAecValue;
   if (bright == -1) {
-    return;  // JPEG path — laptop HB "aec" drives exposure
+    return;  // JPEG path ï¿½ laptop HB "aec" drives exposure
   }
   if (bright == -2) {
-    // Empty pad — drift back to dark baseline.
+    // Empty pad ï¿½ drift back to dark baseline.
     if (want > CAM_AEC_VALUE) want--;
     else if (want < CAM_AEC_VALUE) want++;
   } else if (bright >= 175) {
-    // Sun / specular washout — shortest exposure.
-    want = 0;
+    // Soft RGB: do not slam to 0 (washed shell / "filter" look). Floor at MIN.
+    want = CAM_AEC_MIN;
   } else if (bright >= 155) {
-    want -= 4;
-  } else if (bright >= 135) {
     want -= 2;
+  } else if (bright >= 135) {
+    want -= 1;
   } else if (bright <= 85) {
-    want += 2;  // truly dark egg — lift a little (capped by MAX)
+    want += 2;  // truly dark egg ï¿½ lift a little (capped by MAX)
   } else if (bright <= 100) {
     want += 1;
   }
-  // else 106..139 = sweet spot — hold
+  // else 106..139 = sweet spot ï¿½ hold
   if (want < CAM_AEC_MIN) want = CAM_AEC_MIN;
   if (want > CAM_AEC_MAX) want = CAM_AEC_MAX;
   if (want != camAecValue) {
-    camAecValue = want;
-    camApplyEggExposure(esp_camera_sensor_get());
+    sensor_t* s = esp_camera_sensor_get();
+    if (!s || !s->set_aec_value) return;
+    camApplyAecValueOnly(s, want);
     static uint32_t lastLog = 0;
     if (millis() - lastLog > 1500UL) {
       lastLog = millis();
@@ -7687,18 +8258,15 @@ static void camAdaptEggExposureFromFb(camera_fb_t* fb) {
   }
 }
 
+static void camAdaptEggExposureFromFb(camera_fb_t* fb) {
+  if (!fb) return;
+  camAdaptEggExposureFromBright(camSampleBrightLuma(fb));
+}
+
 static void camApplyAecFromJson(const char* body) {
   if (!body || !body[0]) return;
-  // Farm asks for soft reboot when Live stays black (jpg=0 / push dead).
-  if (strstr(body, "\"rebootCam\":true") || strstr(body, "\"rebootCam\": true")) {
-    static uint32_t lastFarmRebootAt = 0;
-    if (lastFarmRebootAt == 0 || millis() - lastFarmRebootAt > 90000UL) {
-      lastFarmRebootAt = millis();
-      Serial.println("Farm rebootCam — soft restart for Live");
-      delay(150);
-      esp_restart();
-    }
-  }
+  // rebootCam from the laptop is ignored ï¿½ that watchdog restarted the CAM
+  // even when the tunnel/internet path was fine.
   const char* p = strstr(body, "\"aec\"");
   if (!p) return;
   p = strchr(p, ':');
@@ -7706,25 +8274,74 @@ static void camApplyAecFromJson(const char* body) {
   p++;
   while (*p == ' ' || *p == '\t') p++;
   int v = atoi(p);
-  // Accept 0..MAX so sunlight slam from farm can darken Live.
-  if (v >= 0 && v <= CAM_AEC_MAX) {
+  // Accept 0..MAX only for the old GC2145 soft-JPEG closed loop. OV5640 and
+  // other OmniVision sensors use their own AEC/AGC + AE bias profile here;
+  // the backend aec value must not force them into manual exposure.
+  // IMPORTANT: do not fail open when PID discovery failed. An unknown sensor
+  // that still accepts HW JPEG must stay on sensor AEC, otherwise a low "aec"
+  // from the laptop turns the OV5640 feed black. Allow unknown only when the
+  // active path is soft JPEG (the known no-HW-JPEG GC2145 clone case).
+  // Explicit Serial "aecNN" and HTTP GET /aec?v=NN remain available overrides.
+  const bool softOnlySensor = camSensorKind == CAM_SENSOR_GC2145 ||
+                              (camSensorKind == CAM_SENSOR_UNKNOWN && camSkipHwJpeg);
+  if (v >= 0 && v <= CAM_AEC_MAX && softOnlySensor) {
     camSetAecValue(v, true);
   }
 }
 
 static void camTuneSensor(sensor_t* s) {
   if (!s) return;
-  s->set_framesize(s, camLiveSize);
+  camIdentifySensor(s);  // profile depends on real PID, not the board label
+  // A re-init after a failed/partial discovery must not inherit a stale manual
+  // exposure from the old (wrong) profile. Serial "auto"/"aecNN" is explicit and
+  // still wins via camExposureUserLocked.
+  if (!camExposureUserLocked) {
+    camManualExposure = camSensorKind == CAM_SENSOR_GC2145 ||
+                        (camSensorKind == CAM_SENSOR_UNKNOWN && camSkipHwJpeg);
+  }
+  // Sensor register tables are reloaded by set_framesize/set_res_raw. Apply
+  // zoom/window FIRST, then exposure so the OV5640 AE target, night AEC2 and
+  // raw gain ceiling are the last values written before streaming starts.
+  if (s->set_framesize) s->set_framesize(s, camLiveSize);
   if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
-  camManualExposure = true;
-  camAecValue = CAM_AEC_VALUE;
-  camApplyEggExposure(s);
   if (s->set_hmirror) s->set_hmirror(s, 0);
   if (s->set_vflip) s->set_vflip(s, 0);
   if (s->set_colorbar) s->set_colorbar(s, 0);
   applyCameraZoom(s);
-  Serial.printf("CAM ANTI-GLARE brightness=-2 contrast=2 aec=%d AGC=off (Serial aec2..aec24 | auto)\n",
-                camAecValue);
+  camAecValue = CAM_AEC_VALUE;
+  camApplyEggExposure(s);
+  Serial.printf("CAM TUNED %s %dx%d q=%d aec=%d exposure=%s (Serial auto | aec2..aec80)\n",
+                camSensorName(), (int)resolution[camLiveSize].width,
+                (int)resolution[camLiveSize].height, (int)CAM_JPEG_QUALITY,
+                camAecValue, camManualExposure ? "manual" : "auto");
+}
+
+// Init-time "highest stable resolution" test. Only called while camReiniting
+// is true, so the publish task cannot compete for the DMA buffers. A mode is
+// accepted only if it can actually sustain CAM_MIN_PROBE_FPS; otherwise we
+// fall through to the next (smaller) candidate instead of shipping a feed that
+// looks sharp in /jpg but stutters or drops frames in /mjpeg.
+static bool camFrameRateProbe(const char* tag) {
+  delay(120);  // let the sensor settle after framesize/quality change
+  const int kProbeFrames = 5;
+  uint32_t t0 = millis();
+  int got = 0;
+  for (int i = 0; i < kProbeFrames; i++) {
+    camera_fb_t* f = esp_camera_fb_get();
+    if (!f || !f->buf || f->len < 200 || f->width < 16 || f->height < 16) {
+      if (f) esp_camera_fb_return(f);
+      Serial.printf("CAM probe %s: bad frame %d\n", tag, i);
+      return false;
+    }
+    esp_camera_fb_return(f);
+    got++;
+  }
+  uint32_t ms = millis() - t0;
+  if (ms < 1) ms = 1;
+  float fps = (got * 1000.0f) / (float)ms;
+  Serial.printf("CAM probe %s: %d frames/%ums = %.1f FPS (min %d)\n",
+                tag, got, (unsigned)ms, fps, (int)CAM_MIN_PROBE_FPS);
+  return fps >= (float)CAM_MIN_PROBE_FPS;
 }
 
 bool initCamera(bool force = false) {
@@ -7747,7 +8364,7 @@ bool initCamera(bool force = false) {
   camReiniting = true;
   // camInitBusy cleared on every exit path below.
   // Board must be "AI Thinker ESP32-CAM" with PSRAM Enabled â€” "ESP32 Dev Module"
-  // leaves PSRAM off. DRAM JPEG still works without PSRAM IF the OV2640 probes.
+  // leaves PSRAM off. DRAM JPEG still works without PSRAM IF a HW-JPEG sensor probes.
   psramInit();
   delay(50);
   size_t psramBytes = ESP.getPsramSize();
@@ -7761,8 +8378,8 @@ bool initCamera(bool force = false) {
     Serial.println("Port: CAM USB (not DevKit). Still trying JPEG-in-DRAMâ€¦");
   }
 
-  // Prefer YUV (software JPEG via frame2jpg). Hardware JPEG only if sensor allows it.
-  // Log "JPEG format is not supported on this sensor" â‰  dead ribbon â€” try YUV/RGB next.
+  // Hardware JPEG is preferred for OV2640/OV3660/OV5640. Soft RGB/YUV
+  // only as fallback (M21-45 / GC2145 clones reject HW JPEG).
   struct CamTry {
     pixformat_t fmt;
     framesize_t size;
@@ -7775,10 +8392,12 @@ bool initCamera(bool force = false) {
   camSensorUnsupported = false;
   bool sawJpegRejected = false;
   bool sawProbeFail = false;
+  camFlashOff();
+  camDiscoverSensorOnce();  // PID first: OV5640/OV2640 SVGA, OV3660 SXGA
 
   for (int xi = 0; xi < nXclk; xi++) {
     if (sawProbeFail && xi > 0) {
-      Serial.println("Skip 2nd XCLK — SCCB already dead");
+      Serial.println("Skip 2nd XCLK ï¿½ SCCB already dead");
       break;
     }
     camXclkHz = xclkList[xi];
@@ -7786,44 +8405,68 @@ bool initCamera(bool force = false) {
 
     CamTry tries[16];
     int nTry = 0;
-    // CIF first (fast soft-JPEG). VGA only as fallback — it starved live FPS.
+    // HW JPEG candidate order is now sensor-specific (PID known from discovery).
+    //   OV5640 / OV2640 / unknown: SVGA 800x600 first - sharp but still smooth.
+    //   OV3660: SXGA 1280x1024 first, FPS probe demotes to SVGA/VGA if slow.
+    //   GC2145: JPEG init is refused -> soft RGB-QVGA (fast live) instead.
     if (havePsram) {
-      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_CIF, CAMERA_FB_IN_PSRAM, "RGB-CIF-PSRAM" };
-      tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_CIF, CAMERA_FB_IN_PSRAM, "YUV-CIF-PSRAM" };
-      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, "RGB-QVGA-PSRAM" };
-      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_VGA, CAMERA_FB_IN_PSRAM, "RGB-VGA-PSRAM" };
-      tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_VGA, CAMERA_FB_IN_PSRAM, "YUV-VGA-PSRAM" };
       if (!camSkipHwJpeg) {
+        // TLS tunnel: cap at VGA so POSTs do not starve Live (consistent size).
+        if (!farmBackendIsHttps()) {
+          // Buffers are allocated at each candidate size during init; a failed
+          // FPS probe simply deinits and tries the next smaller mode.
+          if (camSensorKind == CAM_SENSOR_OV3660) {
+            tries[nTry++] = { PIXFORMAT_JPEG, CAM_HW_FRAME_SIZE_OV3660, CAMERA_FB_IN_PSRAM, "JPEG-SXGA-PSRAM" };
+          }
+          tries[nTry++] = { PIXFORMAT_JPEG, CAM_HW_FRAME_SIZE_OV5640, CAMERA_FB_IN_PSRAM, "JPEG-SVGA-PSRAM" };  // OV2640/OV5640/default
+        }
+        tries[nTry++] = { PIXFORMAT_JPEG, farmBackendIsHttps() ? CAM_HW_FRAME_SIZE_TUNNEL : FRAMESIZE_VGA, CAMERA_FB_IN_PSRAM, "JPEG-VGA-PSRAM" };
         tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_CIF, CAMERA_FB_IN_PSRAM, "JPEG-CIF-PSRAM" };
-        tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_VGA, CAMERA_FB_IN_PSRAM, "JPEG-VGA-PSRAM" };
-      }
-      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_HQVGA, CAMERA_FB_IN_PSRAM, "RGB-HQVGA-PSRAM" };
-      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, "RGB-QVGA-PSRAM" };
-      tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, "YUV-QVGA-PSRAM" };
-      if (!camSkipHwJpeg) {
         tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, "JPEG-QVGA-PSRAM" };
       }
+      // Soft: QVGA first (motion + detect). CIF last (sharper but ~2 FPS lag).
+      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, "RGB-QVGA-PSRAM" };
+      tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, "YUV-QVGA-PSRAM" };
+      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_HQVGA, CAMERA_FB_IN_PSRAM, "RGB-HQVGA-PSRAM" };
+      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_CIF, CAMERA_FB_IN_PSRAM, "RGB-CIF-PSRAM" };
+      tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_CIF, CAMERA_FB_IN_PSRAM, "YUV-CIF-PSRAM" };
     }
     if (!camSkipHwJpeg) {
+      tries[nTry++] = { PIXFORMAT_JPEG, CAM_HW_FRAME_SIZE_NOPSRAM, CAMERA_FB_IN_DRAM, "JPEG-VGA-DRAM" };
       tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_CIF, CAMERA_FB_IN_DRAM, "JPEG-CIF-DRAM" };
       tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_QVGA, CAMERA_FB_IN_DRAM, "JPEG-QVGA-DRAM" };
     }
-    tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QVGA, CAMERA_FB_IN_DRAM, "RGB-QVGA-DRAM" };
+    // No PSRAM: skip RGB-QVGA (320x240x2ï¿½150KB) ï¿½ malloc fails and fragments heap
+    // so QQVGA + soft-JPG later starve. Go straight to QQVGA on DRAM-only boards.
+    if (havePsram) {
+      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QVGA, CAMERA_FB_IN_DRAM, "RGB-QVGA-DRAM" };
+    }
     tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QQVGA, CAMERA_FB_IN_DRAM, "RGB-QQVGA-DRAM" };
     tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_QQVGA, CAMERA_FB_IN_DRAM, "YUV-QQVGA-DRAM" };
 
     for (int ti = 0; ti < nTry; ti++) {
+      // After first JPEG 0x106, skip the rest of the JPEG attempts this pass.
+      if (camSkipHwJpeg && tries[ti].fmt == PIXFORMAT_JPEG) continue;
+      // Soft RGB/YUV at VGA panics this board ï¿½ CIF/QVGA only for soft encode.
+      if (tries[ti].fmt != PIXFORMAT_JPEG && tries[ti].size >= FRAMESIZE_VGA) {
+        continue;
+      }
       camLiveSize = tries[ti].size;
       camSafeDeinit();
       camPowerCycle();
+      camFlashOff();
 
       camera_config_t cfg;
       camFillPins(&cfg);
       cfg.pixel_format = tries[ti].fmt;
       cfg.frame_size = tries[ti].size;
-      // Dual buffers + GRAB_LATEST = always the newest frame when the egg moves.
-      // One FB in tunnel/DRAM-tight builds â€” dual buffers + TLS starve internal heap.
-      cfg.fb_count = 1;
+      // Dual FB + GRAB_LATEST = newest frame only (drop stale). PSRAM + HW JPEG
+      // is stable with 2; soft RGB / DRAM stay on 1 to avoid heap thrash.
+      {
+        bool dualOk = havePsram && tries[ti].loc == CAMERA_FB_IN_PSRAM &&
+                      tries[ti].fmt == PIXFORMAT_JPEG;
+        cfg.fb_count = dualOk ? 2 : 1;
+      }
       cfg.fb_location = tries[ti].loc;
       cfg.grab_mode = CAMERA_GRAB_LATEST;
       if (tries[ti].fmt == PIXFORMAT_JPEG) {
@@ -7838,12 +8481,12 @@ bool initCamera(bool force = false) {
           if (tries[ti].fmt == PIXFORMAT_JPEG) {
             sawJpegRejected = true;
             camSkipHwJpeg = true;
-            Serial.println("JPEG 0x106 — try YUV/RGB once (may be probe fail, not JPEG)");
+            Serial.println("JPEG 0x106 ï¿½ GC2145/no-HW-JPEG; soft RGB-QVGA next");
           } else {
-            // Non-JPEG 0x106 = SCCB/I2C dead — more formats only fragment heap → pbuf crash.
+            // Non-JPEG 0x106 = SCCB/I2C dead ï¿½ more formats only fragment heap ? pbuf crash.
             sawProbeFail = true;
             camSensorUnsupported = true;
-            Serial.println("Sensor SCCB/I2C dead — stop format storm (check FPC + 5V)");
+            Serial.println("Sensor SCCB/I2C dead ï¿½ stop format storm (check FPC + 5V)");
             break;
           }
         }
@@ -7853,13 +8496,20 @@ bool initCamera(bool force = false) {
       digitalWrite(PWDN_GPIO_NUM, LOW);
       sensor_t* s = esp_camera_sensor_get();
       if (s) {
-        Serial.printf("Sensor PID=0x%04x VER=0x%02x (%s)\n",
-                      (unsigned)s->id.PID, (unsigned)s->id.VER, tries[ti].tag);
-        // GC2145 clones report 0x2145 and never support HW JPEG.
-        if (s->id.PID == 0x2145 || s->id.PID == 0x2155) camSkipHwJpeg = true;
+        camSensorTag = tries[ti].tag;
+        camIdentifySensor(s);  // real PID -> profile; never guess from silkscreen
+        // GC2145 clones have no HW JPEG. Cap soft size at QVGA - CIF/VGA soft
+        // is too slow for Live/detect and has crashed this board before.
+        if (camSensorKind == CAM_SENSOR_GC2145) {
+          if (tries[ti].fmt != PIXFORMAT_JPEG && tries[ti].size > CAM_SOFT_FRAME_SIZE) {
+            Serial.println("GC2145 soft >QVGA - skip (keep Live responsive)");
+            camSafeDeinit();
+            continue;
+          }
+        }
       }
       camTuneSensor(s);
-      Serial.printf("Camera init %s â€” waiting for frameâ€¦\n", tries[ti].tag);
+      Serial.printf("Camera init %s ï¿½ waiting for frameï¿½\n", tries[ti].tag);
 
       camera_fb_t* test = NULL;
       for (int attempt = 0; attempt < 8 && !test; attempt++) {
@@ -7875,34 +8525,60 @@ bool initCamera(bool force = false) {
                     test->width, test->height, (unsigned)test->format,
                     (unsigned)test->len, tries[ti].tag);
       esp_camera_fb_return(test);
-      // Zoom IN on the egg (center crop). Never SVGA-bounce GC2145.
+      // Reject a resolution that cannot sustain a stable stream. Only HW JPEG
+      // is probed: the soft GC2145 path is already pinned to its safe QVGA.
+      if (tries[ti].fmt == PIXFORMAT_JPEG && !camFrameRateProbe(tries[ti].tag)) {
+        Serial.printf("CAM %s below %d FPS - try smaller frame\n",
+                      tries[ti].tag, (int)CAM_MIN_PROBE_FPS);
+        camSafeDeinit();
+        continue;
+      }
+      // OV5640 sensor crop after the mode is proven stable. Other sensors
+      // keep the full FOV; GC2145 is never SVGA-bounced.
       if (s && s->set_res_raw) {
         zoomCameraIn(s);
-        if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
+        if (camZoom > 1.01f && !camFrameRateProbe("ZOOM")) {
+          Serial.println("Zoom FPS too low - restore full FOV");
+          if (s->set_framesize) s->set_framesize(s, camLiveSize);
+          if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
+          camZoom = 1.0f;
+        }
         delay(120);
         camera_fb_t* check = esp_camera_fb_get();
         if (!check || !check->buf || check->len < 200) {
           if (check) esp_camera_fb_return(check);
-          Serial.println("Zoom-in killed frames — fall back to plain FOV");
+          Serial.println("Zoom-in killed frames - fall back to plain FOV");
           if (s->set_framesize) s->set_framesize(s, camLiveSize);
+          if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
           camZoom = 1.0f;
           check = esp_camera_fb_get();
         }
         if (!check || !check->buf || check->len < 200) {
           if (check) esp_camera_fb_return(check);
-          Serial.printf("Post-init frame dead (%s) — next mode\n", tries[ti].tag);
+          Serial.printf("Post-init frame dead (%s) - next mode\n", tries[ti].tag);
           camSafeDeinit();
           continue;
         }
-        Serial.printf("Post-zoom frame %dx%d len=%u\n",
-                      check->width, check->height, (unsigned)check->len);
+        Serial.printf("Post-zoom frame %dx%d len=%u zoom=%.2f\n",
+                      check->width, check->height, (unsigned)check->len, camZoom);
         esp_camera_fb_return(check);
       } else {
-        Serial.println("Stable FOV locked — no digital zoom on CAM");
+        Serial.println("Stable FOV locked - no sensor crop available");
         camZoom = 1.0f;
       }
-      Serial.printf("Camera OK %s zoom=%.2f xclk=%u\n",
-                    tries[ti].tag, camZoom, (unsigned)camXclkHz);
+      // set_res_raw()/set_framesize() reload OV5640 register tables. Re-assert
+      // the full exposure profile last so crop/fallback cannot silently undo
+      // night AEC2, AE +2 or the raw 16X gain ceiling.
+      if (s) {
+        camApplyEggExposure(s);
+        if (camSensorKind == CAM_SENSOR_OV5640) {
+          Serial.println("CAM OV5640 exposure re-applied after sensor window");
+        }
+      }
+      Serial.printf("Camera OK %s zoom=%.2f xclk=%u q=%d fb=%u grab=LATEST\n",
+                    tries[ti].tag, camZoom, (unsigned)camXclkHz,
+                    CAM_JPEG_QUALITY, (unsigned)cfg.fb_count);
+      camFlashOff();
       camJpgOkAt = millis();
       camProbeFailStreak = 0;
       camSensorUnsupported = false;
@@ -7960,24 +8636,16 @@ void serviceCamKeepAlive() {
                     (int)WiFi.RSSI(), (unsigned)wifiDisconnectCount);
     }
     unsigned long lostMs = millis() - wifiLostAt;
-    if (millis() - lastWifiKickAt >= 3000UL) {
+    // Kick sooner ï¿½ extender drops were leaving Live black too long.
+    if (millis() - lastWifiKickAt >= 2000UL) {
       lastWifiKickAt = millis();
-      Serial.printf("WiFi DOWN %lus â€” reconnect (always-on)\n", lostMs / 1000UL);
+      Serial.printf("WiFi DOWN %lus ï¿½ reconnect (always-on)\n", lostMs / 1000UL);
       wifiSwitching = true;
-      connectSavedWifi();
-    }
-    // Hard radio bounce if stuck offline > 45s.
-    if (lostMs > 45000UL && millis() - lastWifiKickAt >= 2000UL) {
-      Serial.println("WiFi stuck â€” radio bounce");
-      WiFi.disconnect(true, false);
-      delay(150);
-      WiFi.mode(WIFI_OFF);
-      delay(200);
-      WiFi.mode(WIFI_STA);
       WiFi.setSleep(false);
       connectSavedWifi();
-      wifiLostAt = millis();
     }
+    // No radio-off bounce and no esp_restart here ï¿½ those watchdogs
+    // crashed the CAM while internet was still up. Reconnect only.
   }
 
   // 2) Laptop URL â€” never yank tunnel back to LAN (extender isolation).
@@ -8017,37 +8685,36 @@ void serviceCamKeepAlive() {
     }
   } else if (camJpgLen < 200) {
     if (jpgZeroSince == 0) jpgZeroSince = millis();
-    // Encode task may have failed on first try — retry before tearing down sensor.
+    // Encode/push may have failed on first try ï¿½ retry before tearing down sensor.
     if (millis() - jpgZeroSince > 1500UL) {
-      camPublishStart();
+      camSoftJpgWorkEnsure();
 #if CAM_PUSH_ENABLE
       camPushStartEarly();
 #endif
+      camPublishStart();
     }
-    if (millis() - jpgZeroSince > 8000UL) {
+    // DRAM-only GC2145: force re-init while soft-JPG is OOM ? InstrFetch panic.
+    // Prefer wait/retry; only re-init when PSRAM exists (or after a long wait).
+    const bool dramOnly = !(psramFound() && ESP.getPsramSize() >= 1024UL * 1024UL);
+    const uint32_t reinitAfter = dramOnly ? 45000UL : 8000UL;
+    if (millis() - jpgZeroSince > reinitAfter) {
       jpgZeroSince = millis();
-      Serial.println("jpg=0 for 8s â€” force camera re-init (no picture otherwise)");
+      Serial.printf("jpg=0 for %us ï¿½ force camera re-init\n",
+                    (unsigned)(reinitAfter / 1000UL));
       if (!initCamera(true)) {
         // Do not ESP.restart() on probe fail â€” that caused reboot loops + pbuf assert.
         Serial.println("Re-init failed â€” keep Wiâ€‘Fi, retry later");
         camReinitAt = millis() + 30000UL;
       } else {
-        camPublishStart();
+        camSoftJpgWorkEnsure();
 #if CAM_PUSH_ENABLE
         camPushStartEarly();
 #endif
+        camPublishStart();
       }
     }
-    // Re-init alone can leave Live black (cam=7 jpg=0) — soft reboot recovers.
-    static uint32_t jpgZeroBootAt = 0;
-    if (WiFi.status() == WL_CONNECTED && millis() - jpgZeroSince > 20000UL) {
-      if (jpgZeroBootAt == 0 || millis() - jpgZeroBootAt > 90000UL) {
-        jpgZeroBootAt = millis();
-        Serial.println("jpg=0 for 20s — soft reboot (Live black)");
-        delay(200);
-        esp_restart();
-      }
-    }
+    // No soft reboot on jpg=0 ï¿½ re-init only. A restart loop killed Live
+    // while the tunnel was still reachable.
   } else if (camTlsBusy) {
     // Encode pauses during HTTPS â€” do not treat that as a dead camera.
     jpgZeroSince = 0;
@@ -8079,14 +8746,10 @@ void serviceCamKeepAlive() {
         pushStallSince = millis();
       } else if (millis() - pushStallSince > 12000UL) {
         if (!farmBackendIsHttps() && FARM_PUBLIC_URL[0]) {
-          Serial.println("PUSH stall 12s - force tunnel");
+          Serial.println("PUSH stall ï¿½ switch to tunnel (no reboot)");
           lanPushFailStreak = 8;
           farmUseTunnel("push stall");
           pushStallSince = millis();
-        } else if (millis() - pushStallSince > 25000UL) {
-          Serial.println("PUSH stall 25s on tunnel - soft reboot");
-          delay(200);
-          esp_restart();
         }
       }
     }
@@ -8101,14 +8764,18 @@ static void camBootTask(void*) {
     heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   Serial.printf("CAM boot largest_int=%u (need ~30720 DMA)\n", (unsigned)before);
   cameraOn = initCamera();
-  // Never start encode/push on a dead sensor — races HB and asserts lwIP pbuf_free.
+  // Never start encode/push on a dead sensor ï¿½ races HB and asserts lwIP pbuf_free.
   if (cameraOn) {
-    camPublishStart();
+    // Order matters on DRAM-only GC2145:
+    // 1) soft-JPG work buf  2) push (small)  3) encode (medium)
+    // Old order (encode 32K first) left largest_intï¿½3KB ? push + to_jpg both dead.
+    camSoftJpgWorkEnsure();
 #if !EGG_DEVKIT && CAM_PUSH_ENABLE
     camPushStartEarly();
 #endif
+    camPublishStart();
   } else {
-    Serial.println("Camera offline — encode/push deferred until sensor answers");
+    Serial.println("Camera offline ï¿½ encode/push deferred until sensor answers");
     camReinitAt = millis() + 30000UL;
   }
   vTaskDelete(NULL);
@@ -8176,16 +8843,16 @@ void findLaptopStep() {
   // Extender isolation often answers TCP once then black-screens Live again.
   if (farmBackendIsHttps()) {
     static unsigned long lastLanRetry = 0;
-    // Only retry LAN when secrets still prefer LAN (http://…). Tunnel-first
-    // secrets never leave HTTPS — that was the black Live loop.
+    // Only retry LAN when secrets still prefer LAN (http://ï¿½). Tunnel-first
+    // secrets never leave HTTPS ï¿½ that was the black Live loop.
     if (farmPreferLan() && millis() - lastLanRetry > 60000UL && WiFi.status() == WL_CONNECTED && !wifiSwitching) {
       lastLanRetry = millis();
       int a = 0, b = 0, c = 0, d = 0;
       const char* p = strstr(FARM_BACKEND_URL, "://");
       p = p ? p + 3 : FARM_BACKEND_URL;
       if (sscanf(p, "%d.%d.%d.%d", &a, &b, &c, &d) == 4 && probeLaptop(IPAddress(a, b, c, d))) {
-        // Probe alone is not enough — stay on tunnel unless secrets are LAN.
-        Serial.println("LAN probe ok — stay on tunnel (extender safe)");
+        // Probe alone is not enough ï¿½ stay on tunnel unless secrets are LAN.
+        Serial.println("LAN probe ok ï¿½ stay on tunnel (extender safe)");
       }
     }
     return;
@@ -8253,11 +8920,12 @@ void goOnline() {
   bool cellOk = openLoadCell();
   scale.set_scale(factor);
 #if !SCALE_ONLY
-  // Quiet servo bring-up — NO entrance/gate bursts before HX711 tare.
+  // Quiet servo bring-up ï¿½ NO entrance/gate bursts before HX711 tare.
   if (!servoDriverOk) servoDriverInit();
   servoWriteUs(SERVO_SIZE_PIN, PUSH_HOME_US);
   servoWriteUs(SERVO_REJECT_PIN, SORT_MID_US);
   gatePwmUs = GATE_CENTER_US;
+  gateTargetUs = GATE_CENTER_US;
   digitalWrite(ENTRANCE_PIN, LOW);
   entranceAt = 0;
   entranceOpen = false;
@@ -8291,19 +8959,19 @@ void goOnline() {
   eggCount = 0;
   settleN = 0;
   lastAutoZeroAt = millis();
-  // Fast boot — no settle delay before tare.
+  // Fast boot ï¿½ no settle delay before tare.
   bool hxOk = cellOk;
 #if GATE_FROM_FARM
   applyBackend(FARM_BACKEND_URL);
-  // WiFi already begun in setup (or will retry in loop) — do not block here.
+  // WiFi already begun in setup (or will retry in loop) ï¿½ do not block here.
   WiFi.setSleep(false);
 #endif
 #if !SCALE_ONLY && !SIMPLE_CELL_UI
   delay(50);
 #endif
 #if SCALE_ONLY
-  // ---- Boot: wiring map → prove empty is quiet → ZERO → ready ----
-  // 4658 g / -55000 g in your log = raw mode-hop (loose E+/E−/A+/A− or pad rub),
+  // ---- Boot: wiring map ? prove empty is quiet ? ZERO ? ready ----
+  // 4658 g / -55000 g in your log = raw mode-hop (loose E+/E-/A+/A- or pad rub),
   // not an egg. Refuse "ready" until empty span is small.
   scaleBenchReady = false;
   pinMode(ENTRANCE_PIN, OUTPUT);
@@ -8377,9 +9045,9 @@ void goOnline() {
     Serial.println("current weight: 0.00 g");
   }
 #else
-  // Quiet tare — HX711 only.
+  // Quiet tare ï¿½ HX711 only.
 #if !SIMPLE_CELL_UI
-  Serial.println("HX711 quiet tare — wood EMPTY");
+  Serial.println("HX711 quiet tare ï¿½ wood EMPTY");
   delay(800);
 #endif
   bool tare2 = tareMedianNow("boot");
@@ -8393,12 +9061,12 @@ void goOnline() {
     Serial.printf("[OK]   HX711 idle=%ld factor=%.2f tareSpan=%ld%s\n",
                   idleAdc, factor, lastTareSpan, tareSuspect ? " WEAK" : "");
     if (tareSuspect || lastTareSpan > 120) {
-      Serial.println("*** Soft tare — IoT will keep auto-zeroing empty pad ***");
+      Serial.println("*** Soft tare ï¿½ IoT will keep auto-zeroing empty pad ***");
     }
 #endif
   } else {
 #if !SIMPLE_CELL_UI
-    Serial.println("*** HX711 weak — keep pad empty; type t ***");
+    Serial.println("*** HX711 weak ï¿½ keep pad empty; type t ***");
 #endif
 #if AUTO_TARE_C50
     autoSoftC50IfNeeded();
@@ -8406,7 +9074,7 @@ void goOnline() {
   }
 
 #if SIMPLE_CELL_UI
-  // Instant ready — one quick sample then UI (no multi-second wait).
+  // Instant ready ï¿½ one quick sample then UI (no multi-second wait).
   {
     long a = 0;
     if (readAdc(&a) && hxRawOk(a) && !hxStuck(a)) hxLastRaw = a;
@@ -8438,15 +9106,15 @@ void goOnline() {
     entranceScaleQuietUntil = 0;
     scaleUiPhase = 0;
     scaleUiBoot(preG);
-    lastWt = millis();  // boot tare succeeded — allow live poll
+    lastWt = millis();  // boot tare succeeded ï¿½ allow live poll
   }
 #else
   {
     unsigned long t0 = millis();
     int good = 0;
     Serial.println();
-    Serial.println("HX711 ready check…");
-    Serial.flush();
+    Serial.println("HX711 ready checkï¿½");
+    EGG_FLUSH();
     while (millis() - t0 < 10000UL && good < 6) {
       long a = 0;
       if (readAdc(&a) && hxRawOk(a) && !hxStuck(a)) {
@@ -8462,11 +9130,11 @@ void goOnline() {
     if (haveIdle && good >= 4) {
       Serial.println("========== HX711 READY ==========");
       Serial.printf("idle=%ld  raw=%ld  factor=%.4f\n", idleAdc, hxLastRaw, factor);
-      Serial.println("Put egg on CELL → ARRIVE → WEIGH → RESULT");
+      Serial.println("Put egg on CELL ? ARRIVE ? WEIGH ? RESULT");
       Serial.println("=================================");
     } else {
       Serial.println("========== HX711 READY (weak) ==========");
-      Serial.printf("lastRaw=%ld — auto-zero will keep trying\n", hxLastRaw);
+      Serial.printf("lastRaw=%ld ï¿½ auto-zero will keep trying\n", hxLastRaw);
       Serial.println("========================================");
 #if AUTO_TARE_C50
       autoSoftC50IfNeeded();
@@ -8484,7 +9152,7 @@ void goOnline() {
     if (hxGrade == 0 && lastTareSpan > 120) {
       Serial.println("*** Fix HX711 mount/wiring before trusting Weight ***");
     } else if (hxGrade >= 1 && lastTareSpan <= 80) {
-      Serial.printf("Wiring OK (tare iqr=%ld) — ready to weigh\n", lastTareSpan);
+      Serial.printf("Wiring OK (tare iqr=%ld) ï¿½ ready to weigh\n", lastTareSpan);
     }
     padEmptyLatched = true;
     sawEmptySinceWeigh = true;
@@ -8493,8 +9161,8 @@ void goOnline() {
     padEmptyBaseD = 0;
     forceResetDEma = true;
     dEmaAbs = 0;
-    Serial.println("EMPTY armed (boot) — put egg on CELL to weigh");
-    Serial.flush();
+    Serial.println("EMPTY armed (boot) ï¿½ put egg on CELL to weigh");
+    EGG_FLUSH();
     delay(600);
   }
 #endif
@@ -8502,29 +9170,29 @@ void goOnline() {
   digitalWrite(ENTRANCE_PIN, LOW);
   entranceOpen = false;
   entranceMovingUp = false;
-  // Arm first stroke ~0.8s after READY (was full 10–60s wait).
+  // Arm first stroke ~0.8s after READY (was full 10ï¿½60s wait).
   entranceAt = millis() - ENTRANCE_EVERY_MS + ENTRANCE_BOOT_DELAY_MS;
   entranceScaleQuietUntil = millis() + (SIMPLE_CELL_UI ? 0UL : 800UL);
 #if !SIMPLE_CELL_UI
-  Serial.println("ENTRANCE armed — first stroke in <1s (paused only while CELL weighs)");
+  Serial.println("ENTRANCE armed ï¿½ first stroke in <1s (paused only while CELL weighs)");
   Serial.println();
   Serial.println("========== STATION READY ==========");
-  Serial.println("Serial Monitor 115200 — AUTO RUN");
+  Serial.println("Serial Monitor 115200 ï¿½ AUTO RUN");
   Serial.println("1) Leave pad EMPTY at boot");
   Serial.println("2) Put egg on CELL (no typing)");
-  Serial.println("3) Put egg → fast settle → Weight → SORT → PUSH");
+  Serial.println("3) Put egg ? fast settle ? Weight ? SORT ? PUSH");
   Serial.printf("Scale factor=%.6f\n", factor);
-  Serial.printf("Tare span=%ld %s — egg need d>=~150\n",
+  Serial.printf("Tare span=%ld %s ï¿½ egg need d>=~150\n",
                 lastTareSpan, tareSuspect ? "WEAK" : "OK");
 #if GATE_FROM_FARM
   Serial.printf("Farm URL %s\n", FARM_BACKEND_URL);
 #endif
   Serial.println("===================================");
-  Serial.flush();
+  EGG_FLUSH();
   delay(400);
   printIdleScale(0);
-  Serial.println(">>> System running — watch for Egg Detected <<<");
-  Serial.flush();
+  Serial.println(">>> System running ï¿½ watch for Egg Detected <<<");
+  EGG_FLUSH();
 #endif
 #endif
 #if SCALE_ONLY
@@ -8578,7 +9246,7 @@ void goOnline() {
         hbFails = 0;
         hbEverOk = true;
       } else if (FARM_PUBLIC_URL[0]) {
-        // Extender AP isolation — LAN probe fails but tunnel still works.
+        // Extender AP isolation ï¿½ LAN probe fails but tunnel still works.
         // Black camera forever is worse than tunnel lag.
         Serial.println("LAN quiet - using Cloudflare tunnel for live (will retry LAN)");
         applyBackend(FARM_PUBLIC_URL);
@@ -8594,14 +9262,14 @@ void goOnline() {
     }
   }
 #if !EGG_DEVKIT
-  // TLS object only before camera. Do NOT create push/encode stacks yet —
+  // TLS object only before camera. Do NOT create push/encode stacks yet ï¿½
   // DMA needs a contiguous ~30720B internal block; 32k+28k stacks left 30708
   // and every YUV mode failed (FW 2026-11-05c).
   tunnelTlsPrepareEarly();
 #endif
   Serial.println("Starting camera (DMA first; encode/push after)â€¦");
   delay(200);
-  // Small boot stack — frees as soon as camera + worker tasks are up.
+  // Small boot stack ï¿½ frees as soon as camera + worker tasks are up.
   xTaskCreatePinnedToCore(camBootTask, "camboot", 10240, NULL, 1, NULL, 1);
 #endif
 }
@@ -8615,60 +9283,78 @@ void loadPrefWifi() {
   String pass = prefs.getString("pass", "");
   prefs.end();
   if (!ssid.length() || ssid.length() > 32 || pass.length() > 64) return;
+  // Ignore stale NVS names that are not in secrets.h ï¿½ always prefer extender.
+  bool known = (WIFI_SSID && ssid == WIFI_SSID) ||
+               (WIFI_SSID_2 && WIFI_SSID_2[0] && ssid == WIFI_SSID_2) ||
+               (WIFI_SSID_3 && WIFI_SSID_3[0] && ssid == WIFI_SSID_3);
+  if (!known) return;
   ssid.toCharArray(prefSsid, sizeof(prefSsid));
   pass.toCharArray(prefPass, sizeof(prefPass));
   havePrefWifi = true;
 }
 
-// Try saved networks one at a time. A full scan crashes this board.
+// Stick to FTTx_1FC5-2.4G-ext (WIFI_SSID) first. Fallbacks only after retries.
 bool pickWifi(const char** ssid, const char** pass) {
   loadPrefWifi();
-  const char* names[4] = {
-    havePrefWifi ? prefSsid : "",
-    WIFI_SSID,
-    WIFI_SSID_2,
-    WIFI_SSID_3,
-  };
-  const char* passes[4] = {
-    havePrefWifi ? prefPass : "",
-    WIFI_PASSWORD,
-    WIFI_PASSWORD_2,
-    WIFI_PASSWORD_3,
-  };
-  for (int n = 0; n < 4; n++) {
-    int i = (wifiTry + n) % 4;
+  static uint8_t primaryTries = 0;
+  // First 4 attempts: always primary extender (or matching NVS pref = same SSID).
+  if (primaryTries < 4) {
+    primaryTries++;
+    if (havePrefWifi && prefSsid[0] && WIFI_SSID && strcmp(prefSsid, WIFI_SSID) == 0) {
+      *ssid = prefSsid;
+      *pass = prefPass;
+    } else {
+      *ssid = WIFI_SSID;
+      *pass = WIFI_PASSWORD;
+    }
+    return true;
+  }
+  const char* names[] = { WIFI_SSID, WIFI_SSID_2, WIFI_SSID_3 };
+  const char* passes[] = { WIFI_PASSWORD, WIFI_PASSWORD_2, WIFI_PASSWORD_3 };
+  for (int n = 0; n < 3; n++) {
+    int i = (wifiTry + n) % 3;
     if (!names[i] || !names[i][0]) continue;
     *ssid = names[i];
     *pass = passes[i] ? passes[i] : "";
-    wifiTry = (i + 1) % 4;
+    wifiTry = (i + 1) % 3;
     return true;
   }
-  return false;
+  *ssid = WIFI_SSID;
+  *pass = WIFI_PASSWORD;
+  return true;
 }
 
 void connectSavedWifi() {
   // Never re-begin while association is in progress (freezes HX711 / egg detect).
-  // Calling begin() mid-connect → "wifi:sta is connecting, cannot set config".
+  // Calling begin() mid-connect ? "wifi:sta is connecting, cannot set config".
   static unsigned long wifiBeginAt = 0;
   wl_status_t st = WiFi.status();
   if (st == WL_CONNECTED) {
     wifiAt = millis();
     wifiBeginAt = 0;
+    // Remember the live extender so reboot reconnects here first.
+    if (WiFi.SSID().length() && WiFi.SSID() == String(WIFI_SSID)) {
+      if (!prefs.begin("eggwifi", false)) {
+        /* ignore */
+      } else {
+        prefs.putString("ssid", WIFI_SSID);
+        prefs.putString("pass", WIFI_PASSWORD);
+        prefs.end();
+      }
+    }
     return;
   }
   // Hold off while STA is still associating (IDLE often means "connecting").
-  if (wifiBeginAt != 0 && (millis() - wifiBeginAt) < 25000UL) {
+  // 12s ï¿½ was 25s; long dots when extender is up but start was slow.
+  if (wifiBeginAt != 0 && (millis() - wifiBeginAt) < 12000UL) {
     wifiAt = millis();
     return;  // still trying previous begin
   }
   const char* ssid = WIFI_SSID;
   const char* pass = WIFI_PASSWORD;
-  if (!pickWifi(&ssid, &pass)) {
-    ssid = WIFI_SSID;
-    pass = WIFI_PASSWORD;
-  }
+  pickWifi(&ssid, &pass);
   latchSckLow();
-  // Clear in-flight associate before a new begin — avoids sta-is-connecting errors.
+  // Clear in-flight associate before a new begin ï¿½ avoids sta-is-connecting errors.
   if (wifiBeginAt != 0 || st == WL_IDLE_STATUS || st == WL_DISCONNECTED) {
     WiFi.disconnect(false /*wifioff*/, false /*eraseap*/);
     delay(80);
@@ -8691,32 +9377,36 @@ void connectSavedWifi() {
 }
 
 void setup() {
-  // Serial FIRST — prove firmware alive immediately (was stuck at ROM boot).
+  // Serial FIRST ï¿½ prove firmware alive immediately (was stuck at ROM boot).
   Serial.begin(115200);
   Serial.setDebugOutput(false);
   Serial.setTimeout(10);
   delay(50);
-  Serial.flush();
+  EGG_FLUSH();
 #if SCALE_ONLY
-  // Weight-only bench — no boot banner.
+  // Weight-only bench ï¿½ no boot banner.
 #elif SIMPLE_CELL_UI
   Serial.println("boot ok");
 #else
   Serial.println();
   Serial.println("========================================");
-  Serial.println(" SMARTSORT station — Serial OK");
+  Serial.println(" SMARTSORT station ï¿½ Serial OK");
   Serial.println(" Baud 115200 | AUTO (no typing)");
   Serial.println("========================================");
   Serial.println("boot ok");
-  Serial.println("FW 2026-11-13ai ONLINE — fast CELL boot");
+#if EGG_DEVKIT
+  Serial.println("FW 2026-11-23lan ONLINE ï¿½ fast CELL boot (DevKit HX711)");
+#else
+  Serial.println("FW 2026-11-24cam ONLINE - sensor-aware quality profile (no load cell)");
+#endif
 #endif
 #if EGG_DEVKIT
-  // Do NOT call heap_caps_malloc_extmem_enable(0xFFFFFFFF) — can hang DevKit w/o PSRAM.
+  // Do NOT call heap_caps_malloc_extmem_enable(0xFFFFFFFF) ï¿½ can hang DevKit w/o PSRAM.
 #endif
 #if !SIMPLE_CELL_UI
   eggEnableTlsPsram();
 #endif
-  Serial.flush();
+  EGG_FLUSH();
 #if EGG_DEVKIT
   holdSckLow();
   pinMode(MOTOR_PIN, OUTPUT);
@@ -8740,11 +9430,12 @@ void setup() {
     nvs_flash_init();
   }
 #if EGG_DEVKIT && !SCALE_ONLY
-  // Park servos quiet — no dance.
+  // Park servos quiet ï¿½ no dance.
   if (servoDriverInit()) {
     servoWriteUs(SERVO_SIZE_PIN, PUSH_HOME_US);
     servoWriteUs(SERVO_REJECT_PIN, SORT_MID_US);
     gatePwmUs = GATE_CENTER_US;
+    gateTargetUs = GATE_CENTER_US;
     digitalWrite(ENTRANCE_PIN, LOW);
     gateAngle = 0;
     entranceAt = 0;
@@ -8762,7 +9453,7 @@ void setup() {
   wifiDot = millis();
 #endif
 #if EGG_DEVKIT
-  // CRITICAL: do not wait for WiFi — that left Serial stuck after ROM boot.
+  // CRITICAL: do not wait for WiFi ï¿½ that left Serial stuck after ROM boot.
   goOnline();
 #if !SCALE_ONLY && !((ARDUINO_LOCAL && !GATE_FROM_FARM) || (EGG_DEVKIT && SCALE_ONLY))
   connectSavedWifi();  // non-blocking begin; HB later when linked
@@ -8865,7 +9556,7 @@ void serviceLatchedEgg() {
 #endif
 }
 
-// Live scale status. SIMPLE_CELL_UI streams grams from serviceCellFsm → scaleUiLive.
+// Live scale status. SIMPLE_CELL_UI streams grams from serviceCellFsm ? scaleUiLive.
 void reportLive() {
 #if SIMPLE_CELL_UI
   return;  // weight lines come from CELL FSM (scaleUiLive)
@@ -8919,7 +9610,7 @@ void reportLive() {
     Serial.println("HX711 raw stuck â€” check DT=P32 SCK=P33 and cell wires");
   }
 
-  // Always convert raw delta → grams for live line (was stuck at 0.0g empty).
+  // Always convert raw delta ? grams for live line (was stuck at 0.0g empty).
   bool afterResult = weightShown || eggResultPrinted;
 #if EGG_DEVKIT
   bool padIdle = !eggSession && !padArrivalSeen && !weightShown && !eggResultPrinted;
@@ -8930,7 +9621,7 @@ void reportLive() {
     if (bootTareAdc != 0 && hxRawOk(hxLastRaw)) {
       long fb = hxLastRaw - bootTareAdc;
       if (fb < 0) fb = -fb;
-      // Hop/EMI plateau — show hop size so you see why grams look huge.
+      // Hop/EMI plateau ï¿½ show hop size so you see why grams look huge.
       if (fb > 12000L) showD = fb;
     }
     shown = gramsFromDelta(showD);
@@ -8983,18 +9674,18 @@ void reportLive() {
   const char* beamWord = beam ? "egg" : "clear";
   const char* moveWord = still ? "still" : "moving";
   if (afterResult) {
-    Serial.printf("RESULT hold — lift egg (d=%ld) then next\n", delta);
+    Serial.printf("RESULT hold ï¿½ lift egg (d=%ld) then next\n", delta);
   } else {
 #if USE_CELL_FSM
-    // Always print grams from raw — never "0.0g empty" while d is high.
+    // Always print grams from raw ï¿½ never "0.0g empty" while d is high.
     String cls = sizeClassOf(shown);
     Serial.printf("scale %.1fg %s  d=%ld beam %s %s\n",
                   shown, cls.length() ? cls.c_str() : "(no class)", delta,
                   beamWord, moveWord);
 #else
     if (waitingCell) {
-      String preview = (shown >= EGG_G) ? sizeClassOf(shown) : String("—");
-      Serial.printf("weighing… %.1fg → %s  (hold still)  d=%ld span=%ld beam %s\n",
+      String preview = (shown >= EGG_G) ? sizeClassOf(shown) : String("ï¿½");
+      Serial.printf("weighingï¿½ %.1fg ? %s  (hold still)  d=%ld span=%ld beam %s\n",
                     shown, preview.c_str(), holdPeakD, motionSpan(), beamWord);
     } else if (!padIdle && shown >= EGG_G) {
       Serial.printf("scale %.1fg (%s) beam %s %s\n",
@@ -9011,25 +9702,36 @@ void reportLive() {
 #if USE_CELL_FSM
 // Last 8 raw samples flat and not trending = egg resting on the pad.
 static bool cellPadResting(const long* buf, int n, float factor, float* outG) {
-  if (!buf || !outG || n < 8 || factor < 0.5f) return false;
-  int i0 = n - 8;
+  if (!buf || !outG || n < 6 || factor < 0.5f) return false;
+#if SIMPLE_CELL_UI
+  const int need = (n >= 8) ? 8 : 6;
+  const float maxSpanG = 3.5f;   // soft wood + belt noise
+  const float maxTrendG = 1.2f;
+#else
+  const int need = 8;
+  const float maxSpanG = 1.6f;
+  const float maxTrendG = 0.8f;
+#endif
+  if (n < need) return false;
+  int i0 = n - need;
   long mn = buf[i0], mx = buf[i0];
   long sum = 0, older = 0, newer = 0;
-  for (int i = 0; i < 8; i++) {
+  int half = need / 2;
+  for (int i = 0; i < need; i++) {
     long v = buf[i0 + i];
     if (v < mn) mn = v;
     if (v > mx) mx = v;
     sum += v;
-    if (i < 4) older += v;
+    if (i < half) older += v;
     else newer += v;
   }
   float spanG = (float)(mx - mn) / factor;
-  float trendG = (float)(older - newer) / (4.0f * factor);
+  float trendG = (float)(older - newer) / ((float)half * factor);
   if (trendG < 0) trendG = -trendG;
   // Reject bounce AND rising mass (hand still pressing).
-  if (spanG > 1.6f) return false;
-  if (trendG > 0.8f) return false;
-  *outG = ((float)sum / 8.0f) / factor;
+  if (spanG > maxSpanG) return false;
+  if (trendG > maxTrendG) return false;
+  *outG = ((float)sum / (float)need) / factor;
   return true;
 }
 
@@ -9042,8 +9744,8 @@ static float cellTailGrams(const long* buf, int n, float factor) {
 }
 
 // =============================================================================
-// SMART CELL FSM — IoT-grade HX711 egg weigh (DevKit station)
-// States: EMPTY → DETECT → SETTLE → SAMPLE → RESULT → (lift) → EMPTY
+// SMART CELL FSM ï¿½ IoT-grade HX711 egg weigh (DevKit station)
+// States: EMPTY ? DETECT ? SETTLE ? SAMPLE ? RESULT ? (lift) ? EMPTY
 // One line only: the grams while the egg is sitting still. Never tare the egg.
 // =============================================================================
 bool serviceCellFsm(long adc) {
@@ -9070,17 +9772,17 @@ bool serviceCellFsm(long adc) {
 
   bool pushBusy = pushArmed || pushReturn;
 
-  // Skip samples while ENTRANCE motor is spinning (EMI → wrong grams).
+  // Skip samples while ENTRANCE motor is spinning (EMI ? wrong grams).
   if (entranceDownBusy || entranceMovingUp || entranceStrokeActive) {
     return true;
   }
-  // Short post-move quiet — do not block DETECT forever, only weigh states.
+  // Short post-move quiet ï¿½ do not block DETECT forever, only weigh states.
   if (millis() < entranceScaleQuietUntil && (st == SC_SETTLE || st == SC_SAMPLE || st == SC_RESULT)) {
     return true;
   }
 
   // Far from boot tare: either transient EMI OR a stable WiFi/power baseline hop.
-  // SIMPLE weigh UI: NEVER hop-re-tare — a real egg can look like a "hop" and
+  // SIMPLE weigh UI: NEVER hop-re-tare ï¿½ a real egg can look like a "hop" and
   // get absorbed into zero (weight keeps changing, no RESULT).
 #if SIMPLE_CELL_UI
   if (false && bootTareAdc != 0) {
@@ -9122,7 +9824,7 @@ bool serviceCellFsm(long adc) {
         }
         long span = mx - mn;
         if (span < 0) span = -span;
-        // Stable plateau (not wild EMI) → this IS the new empty baseline.
+        // Stable plateau (not wild EMI) ? this IS the new empty baseline.
         if (span <= 900L) {
           long med = sum / hopN;
           bootTareAdc = med;
@@ -9134,14 +9836,14 @@ bool serviceCellFsm(long adc) {
           hopAt = 0;
           cellEmiQuietUntil = millis() + 1500UL;
 #if !SIMPLE_CELL_UI
-          Serial.printf("CELL hop re-tare → idle=%ld span=%ld (WiFi/power) — put egg\n",
+          Serial.printf("CELL hop re-tare ? idle=%ld span=%ld (WiFi/power) ï¿½ put egg\n",
                         med, span);
 #endif
           // SIMPLE UI: silent hop re-tare (do not spam zero/ready)
-          // Fall through with new zero — do not return.
+          // Fall through with new zero ï¿½ do not return.
           fromBoot = 0;
         } else {
-          // Noisy — reset window and keep waiting.
+          // Noisy ï¿½ reset window and keep waiting.
           if (span > 5000L) {
             hopN = 0;
             hopAt = millis();
@@ -9165,14 +9867,14 @@ bool serviceCellFsm(long adc) {
       }
       if (fromBoot > 12000L) return true;
     } else {
-      // Near boot — clear hop collector.
+      // Near boot ï¿½ clear hop collector.
       // (static hop state left as-is until next spike)
     }
   }
 
   long zero = emptyAdc != 0 ? emptyAdc : idleAdc;
   if (zero == 0 && bootTareAdc != 0) zero = bootTareAdc;
-  // Use |d| for grams — soft 1kg pads can read either side of tare.
+  // Use |d| for grams ï¿½ soft 1kg pads can read either side of tare.
   long dSigned = adc - zero;
   long d = (dSigned < 0) ? -dSigned : dSigned;
 
@@ -9180,12 +9882,12 @@ bool serviceCellFsm(long adc) {
   float g = cellGramsFromD(d);
   (void)lastHopAt;
 
-  // Egg band from grams→counts so factor changes stay consistent.
+  // Egg band from grams?counts so factor changes stay consistent.
   const float fNow = scaleFactorNow();
   const long D_LO = (long)(WEIGH_ACCEPT_MIN_G * fNow + 0.5f);  // ~30g
   const long D_HI = (long)(WEIGH_ACCEPT_MAX_G * fNow + 0.5f);  // ~85g
   // 1kg soft pad: never treat a real egg bend as EMI (wrong/small factor used to
-  // set EMI_D ~25k and swallow ~45k egg deltas → Serial stuck at 0.00 g).
+  // set EMI_D ~25k and swallow ~45k egg deltas ? Serial stuck at 0.00 g).
 #if LOAD_CELL_KG == 1
   long emiNeed = D_HI + (long)(40.0f * fNow);
   if (emiNeed < 120000L) emiNeed = 120000L;
@@ -9224,7 +9926,7 @@ bool serviceCellFsm(long adc) {
   static unsigned long emaStableAt = 0;
 
 #if SIMPLE_CELL_UI
-  // Live weight BEFORE EMI bail — otherwise egg samples never print.
+  // Live weight BEFORE EMI bail ï¿½ otherwise egg samples never print.
   {
     float liveShow = g;
     if (liveShow > LIVE_MAX_G) liveShow = LIVE_MAX_G;
@@ -9281,7 +9983,7 @@ bool serviceCellFsm(long adc) {
   }
   if (now < emiQuietUntil) return true;
 
-  // Quiet servos while egg is on / settling / sampling (EMI → wrong grams).
+  // Quiet servos while egg is on / settling / sampling (EMI ? wrong grams).
   if (eggPresent || st == SC_SETTLE || st == SC_SAMPLE || st == SC_DETECT) {
     servoPausePulses();
   }
@@ -9317,14 +10019,14 @@ bool serviceCellFsm(long adc) {
             st = SC_DETECT;
             stAt = now;
 #if !SIMPLE_CELL_UI
-            Serial.println("CELL EMPTY ok — put egg on pad");
+            Serial.println("CELL EMPTY ok ï¿½ put egg on pad");
 #endif
           }
         } else if (eggPresent) {
           emptyHits = 0;
           long dd = (stableD > 0) ? (d - stableD) : 0;
           if (dd < 0) dd = -dd;
-          // Soft wood wobbles ~±50 counts (your 150↔198) — allow that.
+          // Soft wood wobbles ~ï¿½50 counts (your 150?198) ï¿½ allow that.
           if (stableD == 0 || dd <= 80) {
             stableD = (stableD == 0) ? d : (stableD * 3 + d) / 4;
             stableHits++;
@@ -9354,7 +10056,7 @@ bool serviceCellFsm(long adc) {
 #if SIMPLE_CELL_UI
             scaleUiWeighingEgg();
 #else
-            Serial.printf("CELL egg on pad d=%ld — settling…\n", keepD);
+            Serial.printf("CELL egg on pad d=%ld ï¿½ settlingï¿½\n", keepD);
 #endif
           }
         } else {
@@ -9387,7 +10089,7 @@ bool serviceCellFsm(long adc) {
         }
 #endif
         if (looksEmpty) {
-          // Soft pad / EMI briefly reads 0g — do not wipe a half-built egg detect.
+          // Soft pad / EMI briefly reads 0g ï¿½ do not wipe a half-built egg detect.
           if (stableHits >= 3 || (eggHoldAt > 0 && now - eggHoldAt < 1500UL)) {
             if (++goneHits < 12) break;
           }
@@ -9414,8 +10116,10 @@ bool serviceCellFsm(long adc) {
           }
           keepD = stableD;
           keepEggD = keepD;
-          bool held = (eggHoldAt > 0) && (now - eggHoldAt >= 600UL);
-          bool enough = (stableHits >= 6) && held;
+          unsigned long holdNeed = SIMPLE_CELL_UI ? 280UL : 600UL;
+          int hitsNeed = SIMPLE_CELL_UI ? 3 : 6;
+          bool held = (eggHoldAt > 0) && (now - eggHoldAt >= holdNeed);
+          bool enough = (stableHits >= hitsNeed) && held;
           if (enough) {
             eggHits = 0;
             stableHits = 0;
@@ -9433,7 +10137,7 @@ bool serviceCellFsm(long adc) {
 #if SIMPLE_CELL_UI
             scaleUiWeighingEgg();
 #else
-            Serial.printf("CELL egg YES d=%ld — settling…\n", keepD);
+            Serial.printf("CELL egg YES d=%ld ï¿½ settlingï¿½\n", keepD);
 #endif
           }
         } else if (!(stableHits >= 3 || (eggHoldAt > 0 && now - eggHoldAt < 1200UL))) {
@@ -9445,7 +10149,7 @@ bool serviceCellFsm(long adc) {
         if (now - pulseAt > 2000UL) {
           pulseAt = now;
 #if !SIMPLE_CELL_UI
-          Serial.printf("CELL detect… d=%ld stable=%ld hits=%d (need %ld–%ld)\n",
+          Serial.printf("CELL detectï¿½ d=%ld stable=%ld hits=%d (need %ldï¿½%ld)\n",
                         d, stableD, stableHits, D_LO, D_HI);
 #endif
         }
@@ -9454,7 +10158,7 @@ bool serviceCellFsm(long adc) {
     case SC_SETTLE:
       {
         if (eggPresent) {
-          // Heavy EMA — soft wood raw jumps 10–20g; average like a kitchen scale.
+          // Heavy EMA ï¿½ soft wood raw jumps 10ï¿½20g; average like a kitchen scale.
           if (emaD < 1.0f) emaD = (float)d;
           else emaD = emaD * 0.88f + (float)d * 0.12f;
           keepD = d;
@@ -9472,12 +10176,12 @@ bool serviceCellFsm(long adc) {
             if (scaleUiPhase == 2) scaleUiPhase = 1;
 #endif
 #if !SERIAL_WEIGHT_ONLY
-            Serial.println("CELL false start — back to EMPTY");
+            Serial.println("CELL false start ï¿½ back to EMPTY");
 #endif
             break;
           }
         } else if (now - stAt >= 6000UL) {
-          // Out-of-band forever — abort settle (was stuck with no advance).
+          // Out-of-band forever ï¿½ abort settle (was stuck with no advance).
           keepD = 0;
           emaD = 0;
           padArrivalSeen = false;
@@ -9488,24 +10192,30 @@ bool serviceCellFsm(long adc) {
           break;
         }
         (void)looksGone;
-        // ~1.0s of EMA then sample — a bit longer = stabler grams.
-        if (now - stAt >= 1000UL && keepD >= D_LO && keepD <= D_HI) {
-          sampleN = 0;
-          emaStableAt = 0;
-          emaLockG = cellGramsFromD(keepD);
-          eggSession = true;
-          eggSessionAt = now;
-          commitRefuseN = 0;
-          st = SC_SAMPLE;
-          stAt = now;
+        // Fast cell: short settle then sample. Advance on eggPresent (grams),
+        // not only raw d in D_LO..D_HI (wrong factor used to block forever).
+        {
+          unsigned long settleNeed = SIMPLE_CELL_UI ? 350UL : 1000UL;
+          bool bandOk = (keepD >= D_LO && keepD <= D_HI);
+          bool gramsOk = eggPresent && keepD >= (D_LO / 3);
+          if (now - stAt >= settleNeed && (bandOk || gramsOk)) {
+            sampleN = 0;
+            emaStableAt = 0;
+            emaLockG = cellGramsFromD(keepD);
+            eggSession = true;
+            eggSessionAt = now;
+            commitRefuseN = 0;
+            st = SC_SAMPLE;
+            stAt = now;
 #if !SERIAL_WEIGHT_ONLY
-          Serial.printf("CELL WEIGH settle d=%ld\n", keepD);
+            Serial.printf("CELL WEIGH settle d=%ld\n", keepD);
 #endif
-        } else if (now - pulseAt > 700UL) {
-          pulseAt = now;
+          } else if (now - pulseAt > 700UL) {
+            pulseAt = now;
 #if !SERIAL_WEIGHT_ONLY
-          Serial.printf("CELL settling… d=%ld keep=%ld\n", d, keepD);
+            Serial.printf("CELL settlingï¿½ d=%ld keep=%ld\n", d, keepD);
 #endif
+          }
         }
         break;
       }
@@ -9543,22 +10253,36 @@ bool serviceCellFsm(long adc) {
           }
         }
         float restG = 0;
-        bool flat = (sampleN >= 10) && (now - stAt >= 1800UL) && cellPadResting(sampleD, sampleN, fNow, &restG);
+#if SIMPLE_CELL_UI
+        const int flatNeedN = 6;
+        const unsigned long flatNeedMs = 700UL;
+        const unsigned long giveUpMs = 3500UL;
+        const unsigned long unstableMs = 7000UL;
+        const float tailQuietG = 3.0f;
+#else
+        const int flatNeedN = 10;
+        const unsigned long flatNeedMs = 1800UL;
+        const unsigned long giveUpMs = 8000UL;
+        const unsigned long unstableMs = 14000UL;
+        const float tailQuietG = 1.8f;
+#endif
+        bool flat = (sampleN >= flatNeedN) && (now - stAt >= flatNeedMs) &&
+                    cellPadResting(sampleD, sampleN, fNow, &restG);
         // Soft pad sags for several seconds after the landing hit. Do not average that fall.
         bool tailQuiet = false;
-        if (sampleN >= 8 && fNow >= 0.5f) {
-          int k = 8;
+        if (sampleN >= flatNeedN && fNow >= 0.5f) {
+          int k = (sampleN < 8) ? sampleN : 8;
           long mn = sampleD[sampleN - k], mx = mn;
           for (int i = sampleN - k; i < sampleN; i++) {
             if (sampleD[i] < mn) mn = sampleD[i];
             if (sampleD[i] > mx) mx = sampleD[i];
           }
-          tailQuiet = ((float)(mx - mn) / fNow) <= 1.8f;
+          tailQuiet = ((float)(mx - mn) / fNow) <= tailQuietG;
         }
-        // Only lock when quiet — never SORT an unstable 12s force-lock.
-        bool giveUp = (sampleN >= 8) && (now - stAt) >= 8000UL && tailQuiet;
+        // Only lock when quiet ï¿½ never SORT an unstable force-lock.
+        bool giveUp = (sampleN >= flatNeedN) && (now - stAt) >= giveUpMs && tailQuiet;
         bool timedOutUnstable =
-          (sampleN >= 8) && (now - stAt) >= 14000UL && !flat && !tailQuiet;
+          (sampleN >= flatNeedN) && (now - stAt) >= unstableMs && !flat && !tailQuiet;
         if (timedOutUnstable) {
           eggSession = false;
           padArrivalSeen = false;
@@ -9575,12 +10299,12 @@ bool serviceCellFsm(long adc) {
           if (scaleUiPhase == 2) scaleUiPhase = 1;
 #endif
 #if !SERIAL_WEIGHT_ONLY
-          Serial.println("CELL unstable — no SORT (hold egg still)");
+          Serial.println("CELL unstable ï¿½ no SORT (hold egg still)");
 #endif
           break;
         }
         if (flat || giveUp) {
-          // True pad mass = resting Δraw / calibration factor (kitchen-scale style).
+          // True pad mass = resting ?raw / calibration factor (kitchen-scale style).
           float lockG = flat ? restG : cellTailGrams(sampleD, sampleN, fNow);
           long med = (long)(lockG * fNow + 0.5f);
           if (med < 1) med = keepD;
@@ -9658,7 +10382,7 @@ bool serviceCellFsm(long adc) {
         } else if (now - pulseAt > 600UL) {
           pulseAt = now;
 #if !SIMPLE_CELL_UI
-          Serial.printf("CELL sampling… n=%d d=%ld\n", sampleN, d);
+          Serial.printf("CELL samplingï¿½ n=%d d=%ld\n", sampleN, d);
 #endif
         }
         break;
@@ -9699,11 +10423,11 @@ bool serviceCellFsm(long adc) {
             eggHoldAt = 0;
             armAfter = now + 600UL;
 #if !SERIAL_WEIGHT_ONLY
-            Serial.println("CELL ready — confirm EMPTY for next egg");
+            Serial.println("CELL ready ï¿½ confirm EMPTY for next egg");
 #endif
           }
         } else if (now - stAt >= 20000UL && !sortCycleBusy && !pushArmed && !pushReturn) {
-          // Residual stuck high after PUSH — force re-arm empty (was forever).
+          // Residual stuck high after PUSH ï¿½ force re-arm empty (was forever).
           goneHits = 0;
           keepD = 0;
           keepEggD = 0;
@@ -9718,14 +10442,14 @@ bool serviceCellFsm(long adc) {
           needForceRezero = true;
           forceRezeroAfter = now + 400UL;
 #if !SERIAL_WEIGHT_ONLY
-          Serial.println("CELL RESULT timeout — re-arm EMPTY");
+          Serial.println("CELL RESULT timeout ï¿½ re-arm EMPTY");
 #endif
         } else {
           goneHits = 0;
           if (now - pulseAt > 2000UL) {
             pulseAt = now;
 #if !SERIAL_WEIGHT_ONLY
-            Serial.printf("CELL RESULT hold — lift egg (d=%ld)\n", d);
+            Serial.printf("CELL RESULT hold ï¿½ lift egg (d=%ld)\n", d);
 #endif
           }
         }
@@ -9733,7 +10457,7 @@ bool serviceCellFsm(long adc) {
       }
   }
 
-  // Always mirror raw → grams (never force 0g while d is live).
+  // Always mirror raw ? grams (never force 0g while d is live).
   serialLastD = (keepD > 0) ? keepD : d;
   {
     long useD = (keepD > 0) ? keepD : d;
@@ -9744,9 +10468,15 @@ bool serviceCellFsm(long adc) {
   dEmaAbs = (float)((keepD > 0) ? keepD : d);
 #if USE_CELL_FSM
   cellFsmState = st;
-  // Only pause ENTRANCE while weighing / holding result — NEVER sticky-true forever
-  // (old bug left cellFsmBusy=true and blocked P13 after first sample).
-  cellFsmBusy = (st == SC_SETTLE || st == SC_SAMPLE || st == SC_RESULT || eggSession || padArrivalSeen);
+  // Only pause ENTRANCE while weighing / holding result ï¿½ NEVER sticky-true forever
+  // ENTRANCE pause: settle/sample/result, or SIMPLE UI "weighing egg".
+  // (live grams =15 g also pauses in serviceEntrance ï¿½ covers DETECT-with-egg)
+  cellFsmBusy = (st == SC_SETTLE || st == SC_SAMPLE || st == SC_RESULT ||
+                 eggSession || padArrivalSeen)
+#if SIMPLE_CELL_UI
+                || (scaleUiPhase >= 2)
+#endif
+    ;
   // Quiet GATE/PUSH soft-PWM while settling / sampling only.
   if (st == SC_SETTLE || st == SC_SAMPLE) {
     static unsigned long lastServoQuiet = 0;
@@ -9870,18 +10600,18 @@ static void scaleAccuracyTest() {
     return;
   }
 
-  // Class directly from grams (bench UI) — same bands as sizeClassOf.
+  // Class directly from grams (bench UI) ï¿½ same bands as sizeClassOf.
   const char* label = nullptr;
   if (g >= JUMBO_MAX_G) label = "not weight";
   else if (g >= JUMBO_MIN_G) label = "JUMBO";
-  else if (g >= LARGE_MIN_G) label = "LARGE";  // 60.0–69.9
+  else if (g >= LARGE_MIN_G) label = "LARGE";  // 60.0ï¿½69.9
   else if (g >= MEDIUM_MIN_G) label = "MEDIUM";
   else if (g >= SMALL_MIN_G) label = "SMALL";
 
   if (g < EMPTY_THRESHOLD_G) {
     Serial.printf("current weight: %.2f g\n", g);
   } else if (label) {
-    Serial.printf("current weight: %.2f g  → %s\n", g, label);
+    Serial.printf("current weight: %.2f g  ? %s\n", g, label);
   } else {
     Serial.printf("current weight: %.2f g\n", g);  // < 47: grams only
   }
@@ -9892,7 +10622,7 @@ void loop() {
   handleSerial();
 #if EGG_DEVKIT
 #if SCALE_ONLY
-  // Feed the task WDT — a long HX711 wait must not TG0WDT_SYS_RESET the chip.
+  // Feed the task WDT ï¿½ a long HX711 wait must not TG0WDT_SYS_RESET the chip.
   yield();
   if (stationOn && scaleBenchReady) {
     scaleAccuracyTest();
@@ -10015,7 +10745,7 @@ void loop() {
         settleW[settleN] = w;
         settleD[settleN] = d;
         settleN = 1;
-        Serial.println("Egg spike — settling 3s…");
+        Serial.println("Egg spike ï¿½ settling 3sï¿½");
       } else if (giantHop) {
         applyEmptyZero(raw, "empty hop");
         idleAdc = raw;
@@ -10049,7 +10779,7 @@ void loop() {
       int sec = (int)(elapsed / 1000UL);
       if (sec != settleMsgSec && sec < 3) {
         settleMsgSec = sec;
-        Serial.printf("Settling… %d/3\n", sec + 1);
+        Serial.printf("Settlingï¿½ %d/3\n", sec + 1);
       }
 
       if (eggLike) {
@@ -10060,7 +10790,7 @@ void loop() {
           settleN++;
         }
       } else if (giantHop && keepD > 0) {
-        // Remap zero so egg delta survives the hop — do NOT tare to raw
+        // Remap zero so egg delta survives the hop ï¿½ do NOT tare to raw
         long zero = emptyAdc != 0 ? emptyAdc : idleAdc;
         long signedPrev = (raw - zero);
         // Keep same magnitude keepD relative to new raw
@@ -10107,14 +10837,14 @@ void loop() {
           emptyHits = 0;
           Serial.printf("Weight: %.2f g\n", resultG);
         } else {
-          // No egg-band samples in 3s — only then give up
+          // No egg-band samples in 3s ï¿½ only then give up
           st = ST_EMPTY;
           settleN = 0;
-          Serial.println("Settle timeout — no stable egg (try again)");
+          Serial.println("Settle timeout ï¿½ no stable egg (try again)");
           Serial.println("0.00 g");
         }
       }
-    } else {  // ST_RESULT — print once; hold until egg removed
+    } else {  // ST_RESULT ï¿½ print once; hold until egg removed
       if (eggLike) {
         emptyHits = 0;
         keepD = d;
@@ -10138,7 +10868,7 @@ void loop() {
           Serial.println("0.00 g  (ready)");
         }
       }
-      // Do not spam — result already printed once
+      // Do not spam ï¿½ result already printed once
       (void)resultAt;
     }
     delay(5);
@@ -10161,12 +10891,12 @@ void loop() {
       serialPulseAt = millis();
       serialState = st;
       if (st == 3) {
-        if (changed) Serial.println("Status: RESULT done — lift egg (not weighing)");
+        if (changed) Serial.println("Status: RESULT done ï¿½ lift egg (not weighing)");
       } else if (st == 2) {
-        Serial.printf("Status: WEIGHING… d=%ld\n", serialLastD);
+        Serial.printf("Status: WEIGHINGï¿½ d=%ld\n", serialLastD);
       } else if (st == 1) {
-        if (changed) Serial.println("Egg on pad — settling…");
-        else Serial.printf("Status: SETTLING… d=%ld\n", serialLastD);
+        if (changed) Serial.println("Egg on pad ï¿½ settlingï¿½");
+        else Serial.printf("Status: SETTLINGï¿½ d=%ld\n", serialLastD);
       } else {
         Serial.printf("WAITING empty=%d d=%ld need>=%ld\n",
                       padEmptyLatched ? 1 : 0, serialLastD, serialLastNeed);
@@ -10195,9 +10925,9 @@ void loop() {
         Serial.print(".");
       }
 #endif
-      if (millis() - wifiAt > 15000) {
+      if (millis() - wifiAt > 12000) {
 #if !SERIAL_WEIGHT_ONLY
-        Serial.println("\nNext saved WiFi");
+        Serial.println("\nRetry WiFi (prefer FTTx_1FC5-2.4G-ext)");
 #endif
         connectSavedWifi();
       }
@@ -10209,8 +10939,8 @@ void loop() {
   }
 
 #if EGG_DEVKIT && !SCALE_ONLY
-  serviceHornPwm();  // GATE soft-PWM only here — NOT blocking ENTRANCE stroke
-  // Do NOT call serviceEntrance() before HX711 — a 3s park blocked pollAdc forever.
+  serviceHornPwm();  // GATE soft-PWM only here ï¿½ NOT blocking ENTRANCE stroke
+  // Do NOT call serviceEntrance() before HX711 ï¿½ a 3s park blocked pollAdc forever.
   servicePush();
   serviceGate();
   if (!beltOn || inspect != I_IDLE) {
@@ -10255,12 +10985,12 @@ void loop() {
       wifiSwitching = false;
 #if EGG_DEVKIT && SCALE_ONLY
 #if !SERIAL_WEIGHT_ONLY
-      Serial.println("WiFi switch timeout — SCALE_ONLY");
+      Serial.println("WiFi switch timeout ï¿½ SCALE_ONLY");
 #endif
       wifiAt = millis();
 #else
 #if !SERIAL_WEIGHT_ONLY
-      Serial.println("Main WiFi not in range — try next saved WiFi");
+      Serial.println("Main WiFi not in range ï¿½ try next saved WiFi");
 #endif
       connectSavedWifi();
       findPauseUntil = millis() + 20000;
@@ -10273,13 +11003,13 @@ void loop() {
       wifiAt = millis();  // defer reconnect until egg done
     } else {
 #if !SERIAL_WEIGHT_ONLY
-      Serial.println("WiFi lost — trying next saved WiFi");
+      Serial.println("WiFi lost ï¿½ trying next saved WiFi");
 #endif
       connectSavedWifi();
     }
 #else
 #if !SERIAL_WEIGHT_ONLY
-    Serial.println("WiFi lost — trying the next saved WiFi");
+    Serial.println("WiFi lost ï¿½ trying the next saved WiFi");
 #endif
     connectSavedWifi();
 #endif
@@ -10300,14 +11030,14 @@ void loop() {
   // Load cell first. Wi-Fi and the entrance motor used to run before the
   // HX711 sample, shock the reading, and leave the monitor stuck on ready.
   {
-    // CELL first — never let GATE HB / entrance freeze Serial while weighing.
+    // CELL first ï¿½ never let GATE HB / entrance freeze Serial while weighing.
     bool entranceBlocking = entranceStrokeActive || entranceDownBusy || entranceMovingUp;
     long adcFirst = 0;
     int prFirst = 0;
     if (!entranceBlocking) {
       latchSckLow();
       prFirst = pollAdc(&adcFirst);
-      // One short hxReadOnce if poll is quiet — never full readAdc (can block ~1s).
+      // One short hxReadOnce if poll is quiet ï¿½ never full readAdc (can block ~1s).
       static unsigned long lastForceHx = 0;
       if (prFirst != 1 && (lastWt == 0 || millis() - lastWt > 350UL) && millis() - lastForceHx > 350UL) {
         lastForceHx = millis();
@@ -10327,25 +11057,26 @@ void loop() {
       serviceCellFsm(adcFirst);
     } else if (!entranceBlocking) {
       hxOkStreakAt = 0;
-      // Do not reprint from stale holdG here — that caused 0↔66 spam with FSM.
+      // Do not reprint from stale holdG here ï¿½ that caused 0?66 spam with FSM.
       static unsigned long hxDeadMsg = 0;
       unsigned long quietFor = (lastWt == 0) ? millis() : (millis() - lastWt);
       if (quietFor > 10000UL && millis() - hxDeadMsg > 10000UL) {
         hxDeadMsg = millis();
-        Serial.println("HX711 quiet — check DT=P32 SCK=P33 / 3V (egg will not weigh)");
+        Serial.println("HX711 quiet ï¿½ check DT=P32 SCK=P33 / 3V (egg will not weigh)");
         latchSckLow();
       }
     }
     bool scaleHealthy = (lastWt != 0 && millis() - lastWt < 3000UL);
     bool cellBusy = eggSession || (cellFsmState == 2 /*SETTLE*/ || cellFsmState == 3 /*SAMPLE*/) || millis() < cellEmiQuietUntil;
-    // Slow HB — LAN only most of the time; TLS was freezing the terminal.
+    // Slow HB ï¿½ LAN only most of the time; TLS was freezing the terminal.
     unsigned long hbGap = (hbFails >= 2) ? 5000UL : 3500UL;
     if (!cellBusy && !entranceBlocking && scaleHealthy && millis() - lastHb >= hbGap) {
       lastHb = millis();
       heartbeat(scaleG);
     }
-    // ENTRANCE only after scale is healthy — never starve weight/class.
-    if (!cellBusy && scaleHealthy && millis() >= entranceScaleQuietUntil && hxOkStreakAt != 0 && millis() - hxOkStreakAt > 5000UL) {
+    // ENTRANCE when pad idle + scale recently OK. Do NOT require a long unbroken
+    // hxOkStreak ï¿½ intermittent HX blips reset the streak and froze P13 forever.
+    if (!cellBusy && scaleHealthy && millis() >= entranceScaleQuietUntil && hxOkStreakAt != 0) {
       serviceEntrance();
 #if !ARDUINO_LOCAL
       runInspect();
@@ -10362,7 +11093,7 @@ void loop() {
     return;
   }
 #else
-  // GATE HB only when CELL idle — WiFi HB was causing d~34k EMI and hiding eggs.
+  // GATE HB only when CELL idle ï¿½ WiFi HB was causing d~34k EMI and hiding eggs.
   {
     bool cellBusy = padArrivalSeen || eggSession || weightShown || needForceRezero || announceEggRemoved;
     unsigned long hbGap = 4000UL;
@@ -10380,10 +11111,13 @@ void loop() {
   // Tunnel: rare HB so LIVE JPEG push owns Wiâ€‘Fi. LAN: normal cadence.
   {
     // Tunnel: rare HB so LIVE JPEG owns the TLS socket (lag killer).
-    // After boot, wait for first JPEG so campush owns Wi‑Fi before HB.
+    // After boot, wait for first JPEG so campush owns Wi-Fi before HB.
     unsigned long hbGap = farmBackendIsHttps() ? 60000UL
-        : ((camJpgLen < 200) ? 8000UL : (hbFails > 0 ? 5000UL : 4000UL));
-    if (!camReiniting && !camInitBusy && millis() - lastHb >= hbGap) {
+        : ((camJpgLen < 200) ? 8000UL : (hbFails > 0 ? 8000UL : 6000UL));
+    // Skip HB tick entirely while a JPEG is queued for push (avoids -2 lock fights).
+    if (camPushRunning && camJpgSeq != camJpgPushed) {
+      /* defer */
+    } else if (!camReiniting && !camInitBusy && millis() - lastHb >= hbGap) {
       lastHb = millis();
       heartbeat(scaleG);
       if (hbFails == 0) {
@@ -10415,7 +11149,7 @@ void loop() {
   long adc = 0;
   int pr = pollAdc(&adc);
   if (pr != 1 || hxStuck(adc) || !hxRawOk(adc)) {
-    // Do NOT print here — top-of-loop Serial already runs. Early return is OK.
+    // Do NOT print here ï¿½ top-of-loop Serial already runs. Early return is OK.
     reportLive();
     serviceLatchedEgg();
     delay(1);
@@ -10427,7 +11161,7 @@ void loop() {
   }
 
 #if USE_CELL_FSM
-  // Clean IoT CELL path — skip legacy detect/weigh spaghetti.
+  // Clean IoT CELL path ï¿½ skip legacy detect/weigh spaghetti.
   serviceCellFsm(adc);
   reportLive();
   serviceLatchedEgg();
@@ -10489,9 +11223,9 @@ void loop() {
       if (resultHoldAt == 0) resultHoldAt = millis();
       long lockRef = (lastEggLockD >= EGG_GOOD_D_MIN) ? lastEggLockD : 200;
       unsigned long holdMs = millis() - resultHoldAt;
-      // Egg still resting near lock — keep holding RESULT.
+      // Egg still resting near lock ï¿½ keep holding RESULT.
       bool stillOnEgg = (dNow >= 140) && (dNow <= 400) && (dNow >= (lockRef * 55L) / 100L) && (dNow <= lockRef + 120);
-      // Lift, hop, or anything outside egg lock band → count toward REMOVE.
+      // Lift, hop, or anything outside egg lock band ? count toward REMOVE.
       bool goneLike = !stillOnEgg;
       bool forceTime = (holdMs >= 3500UL);  // never block next egg forever
       if (holdMs < 400UL) {
@@ -10517,7 +11251,7 @@ void loop() {
           peakDelta = 0;
           keepEggD = 0;
           announceEggRemoved = true;
-          Serial.println("Clear after RESULT — confirm EMPTY, put next egg");
+          Serial.println("Clear after RESULT ï¿½ confirm EMPTY, put next egg");
           printEggRemoved(0);
         }
       } else {
@@ -10535,7 +11269,7 @@ void loop() {
     serialLastD = dNow;
   }
 
-  // Remap spike/hop while egg on pad — never treat hop as weight.
+  // Remap spike/hop while egg on pad ï¿½ never treat hop as weight.
   if ((padArrivalSeen || eggSession) && !weightShown && keepEggD >= EGG_GOOD_D_MIN && dNow >= EGG_HOP_D_MIN && dNow <= HX_MAX_DELTA && hxRawOk(adc)) {
     if (adc >= zeroNow) emptyAdc = adc - keepEggD;
     else emptyAdc = adc + keepEggD;
@@ -10544,7 +11278,7 @@ void loop() {
     dNow = keepEggD;
     forceResetDEma = true;
     dEmaAbs = (float)keepEggD;
-    Serial.printf("HX spike ignored → settle d=%ld\n", keepEggD);
+    Serial.printf("HX spike ignored ? settle d=%ld\n", keepEggD);
   }
 
   if (dNow > HX_MAX_DELTA) {
@@ -10559,7 +11293,7 @@ void loop() {
       dNow = keep;
       dEmaAbs = (float)keep;
     } else if (!padArrivalSeen && !eggSession && !weightShown && !eggResultPrinted && hxRawOk(adc) && dNow > 20000) {
-      // Only true ~30k mode hops — not egg-on d=700–2000.
+      // Only true ~30k mode hops ï¿½ not egg-on d=700ï¿½2000.
       static unsigned long lastHopZeroAt = 0;
       if (millis() - lastHopZeroAt > 2500UL) {
         lastHopZeroAt = millis();
@@ -10567,7 +11301,7 @@ void loop() {
         idleAdc = adc;
         emptyAdc = adc;
         scale.set_offset(adc);
-        Serial.println("Empty mode-hop → re-zero 0.00 g");
+        Serial.println("Empty mode-hop ? re-zero 0.00 g");
         padEmptyLatched = false;
         padEmptyHits = 0;
         sawEmptySinceWeigh = false;
@@ -10578,18 +11312,18 @@ void loop() {
       forceResetDEma = true;
       dEmaAbs = 0;
     } else if (eggResultPrinted || weightShown) {
-      // After RESULT: do not freeze on hop — REMOVE logic already ran above.
+      // After RESULT: do not freeze on hop ï¿½ REMOVE logic already ran above.
       dNow = 0;
       forceResetDEma = true;
       dEmaAbs = 0;
     } else {
-      // d=3k–20k glitch while idle: ignore sample.
+      // d=3kï¿½20k glitch while idle: ignore sample.
       reportLive();
       serviceLatchedEgg();
       return;
     }
   } else if (!padArrivalSeen && !eggSession && !weightShown && !eggResultPrinted && dNow >= 450 && dNow <= 2000 && motionSpan() <= 180 && hxRawOk(adc) && millis() >= eggDetectArmAfter) {
-    // Egg on pad after bad baseline → d stuck 700–1400. Remap into egg band.
+    // Egg on pad after bad baseline ? d stuck 700ï¿½1400. Remap into egg band.
     static int midLoadHits = 0;
     if (++midLoadHits >= 5) {
       midLoadHits = 0;
@@ -10607,15 +11341,15 @@ void loop() {
       sawEmptySinceWeigh = true;
       padEmptyBaseD = 0;
       mustSeeEmpty = false;
-      Serial.printf("Egg-on mid-load → remap d=%ld (was high)\n", guess);
+      Serial.printf("Egg-on mid-load ? remap d=%ld (was high)\n", guess);
     }
   } else {
     static int midLoadHits = 0;
     midLoadHits = 0;
   }
 #if SCALE_ONLY
-  // True corruption only: raw hops tens of thousands (e.g. -282k ↔ -248k).
-  // Do NOT treat d≈900–1500 post-tare drift as a jump (that was spam in your log).
+  // True corruption only: raw hops tens of thousands (e.g. -282k ? -248k).
+  // Do NOT treat dï¿½900ï¿½1500 post-tare drift as a jump (that was spam in your log).
   {
     static int jumpHits = 0;
     long jumpLim = 8000;  // ~far above egg/residual; needs real baseline hop
@@ -10638,7 +11372,7 @@ void loop() {
         if (millis() - jumpMsgAt > 5000UL) {
           jumpMsgAt = millis();
           Serial.printf(
-            "BASELINE JUMP d=%ld — clear pad, type: t\n", dNow);
+            "BASELINE JUMP d=%ld ï¿½ clear pad, type: t\n", dNow);
         }
       }
     } else {
@@ -10646,7 +11380,7 @@ void loop() {
     }
   }
 #endif
-  // Empty pad spikes to ~22; a real egg holds ~18–23. Use EMA, never one sample.
+  // Empty pad spikes to ~22; a real egg holds ~18ï¿½23. Use EMA, never one sample.
   if (forceResetDEma) {
     forceResetDEma = false;
     dEmaAbs = (float)dNow;
@@ -10671,7 +11405,7 @@ void loop() {
       forceResetDEma = true;
       dEmaAbs = 0;
       dNow = 0;
-      weighPrint("CELL ready after ENTRANCE — put egg on pad");
+      weighPrint("CELL ready after ENTRANCE ï¿½ put egg on pad");
     }
     (void)lastEntQuiet;
   }
@@ -10693,7 +11427,7 @@ void loop() {
       mustSeeEmpty = true;
       padEmptyLatched = false;
       sawEmptySinceWeigh = false;
-      Serial.printf("Tare wait canceled (d=%ld) — clear pad, watch WAITING\n", dNow);
+      Serial.printf("Tare wait canceled (d=%ld) ï¿½ clear pad, watch WAITING\n", dNow);
     }
 #else
     bool looksClear =
@@ -10720,11 +11454,11 @@ void loop() {
       nextEggArmAfter = millis() + 400UL;
       entranceAt = millis() - ENTRANCE_EVERY_MS + ENTRANCE_BOOT_DELAY_MS;
       if (!calIsSoftAuto && factor >= FACTOR_MIN) saveFactor();
-      Serial.println("Pad rezeroed — put next egg on CELL");
+      Serial.println("Pad rezeroed ï¿½ put next egg on CELL");
     }
   }
 #if SCALE_ONLY
-  // Stuck empty=0 — only rezero when bend is already low (never zero a loaded pad).
+  // Stuck empty=0 ï¿½ only rezero when bend is already low (never zero a loaded pad).
   {
     static unsigned long empty0At = 0;
     if (!needForceRezero && !eggSession && !weightShown && !padArrivalSeen && !padEmptyLatched && hxRawOk(adc) && dNow < 40) {
@@ -10739,7 +11473,7 @@ void loop() {
         padEmptyBaseD = 0;
         sawEmptySinceWeigh = true;
         eggResultPrinted = false;
-        Serial.println("EMPTY armed — put real egg on CELL");
+        Serial.println("EMPTY armed ï¿½ put real egg on CELL");
       }
     } else {
       empty0At = 0;
@@ -10757,10 +11491,10 @@ void loop() {
         applyEmptyZero(adc, "post-gate auto-zero");
         lastAutoZeroAt = millis();
         forceResetDEma = true;
-        Serial.println("AUTO tare after GATE/PUSH — ready for next egg");
+        Serial.println("AUTO tare after GATE/PUSH ï¿½ ready for next egg");
       }
     } else if (millis() - postGateAt > 4000UL) {
-      // Do not force tare on high d — that poisons zero (empty d never stable).
+      // Do not force tare on high d ï¿½ that poisons zero (empty d never stable).
       postGateAt = 0;
       needPostGateTare = false;
       if (hxRawOk(adc) && dNow < 30) {
@@ -10788,7 +11522,7 @@ void loop() {
   // After PUSH: wait empty, or snap tare if soft residual sticks.
   if (mustSeeEmpty && !eggSession && !weightShown && !announceEggRemoved) {
     if (clearSinceAt == 0) clearSinceAt = millis();
-    // Only re-zero on truly quiet empty — snapping at d<30 poisoned tare (~50g→100g).
+    // Only re-zero on truly quiet empty ï¿½ snapping at d<30 poisoned tare (~50g?100g).
     bool emptyOk = (dNow < EMPTY_BAND_COUNTS) && (dEmaAbs < 10.0f) && (millis() - clearSinceAt >= CLEAR_BEFORE_NEXT_MS);
     bool softResidual = (millis() - clearSinceAt >= 2500UL) && (dEmaAbs < 10.0f) && (dNow < 14);
     if (emptyOk || softResidual) {
@@ -10808,13 +11542,13 @@ void loop() {
   // Latch survives egg leaving FOV until timeout / weigh / reject.
   bool farmCleanWeigh = false;
   bool pastTravel = true;
-  // SCALE_ONLY: never use soft farm arrival (d≈12–37 false "ARRIVED" with empty pad).
+  // SCALE_ONLY: never use soft farm arrival (dï¿½12ï¿½37 false "ARRIVED" with empty pad).
 #if EGG_DEVKIT && GATE_FROM_FARM
   if (weighArmedClean && millis() >= weighArmedUntil) {
     // Keep arm alive if egg already on / arriving at the load cell.
     if (padArrivalSeen || padEmptyLatched || dEmaAbs >= 12.0f) {
       weighArmedUntil = millis() + 45000UL;
-      Serial.println("Clean weigh arm extended — egg still on load-cell path");
+      Serial.println("Clean weigh arm extended ï¿½ egg still on load-cell path");
     } else {
       weighArmedClean = false;
       weighArmedAt = 0;
@@ -10826,7 +11560,7 @@ void loop() {
         gateCycleBusy = false;
         gateCycleNeedsPush = false;
       }
-      Serial.println("Clean weigh arm expired — GATE stays latched until farm idle");
+      Serial.println("Clean weigh arm expired ï¿½ GATE stays latched until farm idle");
     }
   }
   pastTravel = (weighArmedAt == 0) || ((millis() - weighArmedAt) >= PAD_TRAVEL_MS);
@@ -10844,17 +11578,17 @@ void loop() {
 #endif
   // Empty floor: must beat measured empty noise by a wide margin (soft cell flickers).
   // Farm-armed: softer bend floor so under-reading cells still lock real eggs.
-  // Soft cell: real ~50g egg often rests at d≈16–22 — never require 28+.
+  // Soft cell: real ~50g egg often rests at dï¿½16ï¿½22 ï¿½ never require 28+.
   long autoMinD = farmCleanWeigh ? 12L : AUTO_WEIGH_MIN_D;
   long placeMinD = farmCleanWeigh ? 12L : PLACE_RISE_COUNTS;
-  // Soft cell 50g ≈ d 14–22. emptyNoiseD+28 made needBend≈40 → never saw eggs.
+  // Soft cell 50g ï¿½ d 14ï¿½22. emptyNoiseD+28 made needBendï¿½40 ? never saw eggs.
   long needBend = farmCleanWeigh ? 12L : (emptyNoiseD + 5L);
   if (needBend < autoMinD) needBend = autoMinD;
   if (needBend < placeMinD) needBend = placeMinD;
   if (needBend > 18) needBend = 18;
   // Instant d is flicker. Loaded pad must hold EMA in the egg band.
   // Instant d is flicker. Loaded pad must hold EMA in the egg band.
-  // CRITICAL: do NOT reject when peekG > MAX — super-heavy was invisible (always idle 0g).
+  // CRITICAL: do NOT reject when peekG > MAX ï¿½ super-heavy was invisible (always idle 0g).
   bool onCell = ((long)(dEmaAbs + 0.5f) >= 10) && (dNow >= 10) && (dNow <= HX_MAX_DELTA);
   float peekG = actualGrams((long)(dEmaAbs + 0.5f));
   if (peekG > LIVE_MAX_G) peekG = LIVE_MAX_G;
@@ -10875,13 +11609,13 @@ void loop() {
   bool stableEgg = massOnPad && (farmCleanWeigh || eggStill());
   bool allowWeigh = true;
 #if EGG_DEVKIT
-  // --- Load-cell arrival sense (after 4–5s travel) ---
+  // --- Load-cell arrival sense (after 4ï¿½5s travel) ---
   // 1) Latch empty  2) Sense egg landed  3) settle  4) Weigh + record.
   static unsigned long waitEmptyMsg = 0;
   static unsigned long senseMsgAt = 0;
   if (farmCleanWeigh && !eggSession && !weightShown && !eggResultPrinted
 #if SCALE_ONLY
-      && false  // disabled — use strict CELL path only
+      && false  // disabled ï¿½ use strict CELL path only
 #endif
   ) {
     if (!padEmptyLatched) {
@@ -10899,7 +11633,7 @@ void loop() {
           mustSeeEmpty = false;
           awaitNextEgg = true;
           idleShownOk = true;
-          Serial.printf("Pad empty (d=%ld ema=%.0f) — sensing egg arrival\n",
+          Serial.printf("Pad empty (d=%ld ema=%.0f) ï¿½ sensing egg arrival\n",
                         dNow, dEmaAbs);
         }
       } else {
@@ -10918,7 +11652,7 @@ void loop() {
       // Soft cell: ignore ENTRANCE shake / empty noise (need sustained ~28+).
       long farmArriveD = (factor < 1.0f && lastTareSpan <= 120) ? 28L : 12L;
 #if LOAD_CELL_KG == 1
-      // Reject empty noise hops (d=2000+) — only real egg band ~40–85g.
+      // Reject empty noise hops (d=2000+) ï¿½ only real egg band ~40ï¿½85g.
       bool arrived = !scaleMotionBusy() && (dNow >= 140 && dNow <= 420) && (peekG >= 35.0f && peekG <= 95.0f) && (riseEma >= PAD_ARRIVAL_RISE_D || rise >= 40);
 #else
       bool arrived = !scaleMotionBusy() && (dEmaAbs >= (float)farmArriveD) && (riseEma >= PAD_ARRIVAL_RISE_D || rise >= PAD_ARRIVAL_RISE_D) && (massOnPad || (dNow >= farmArriveD && rise >= 14)) && (peekG >= 15.0f || dNow >= farmArriveD) && (peekG <= MAX_EGG_G);
@@ -10929,7 +11663,7 @@ void loop() {
           padArrivalAt = millis();
           padArrivalHits = 0;
           Serial.printf(
-            "Egg spike — settle %lu ms then weigh (rise=%ld d=%ld ~%.1fg)\n",
+            "Egg spike ï¿½ settle %lu ms then weigh (rise=%ld d=%ld ~%.1fg)\n",
             (unsigned long)PAD_IMPACT_SETTLE_MS, rise, dNow, peekG);
         }
       } else {
@@ -10941,7 +11675,7 @@ void loop() {
 #if !SERIAL_WEIGHT_ONLY
         if (millis() - senseMsgAt > 8000UL) {
           senseMsgAt = millis();
-          Serial.printf("Load cell sensing… d=%ld rise=%ld (need +%ld)\n",
+          Serial.printf("Load cell sensingï¿½ d=%ld rise=%ld (need +%ld)\n",
                         dNow, rise, PAD_ARRIVAL_RISE_D);
         }
 #endif
@@ -10953,7 +11687,7 @@ void loop() {
         impactMsgAt = millis();
         unsigned long left =
           PAD_IMPACT_SETTLE_MS - (millis() - padArrivalAt);
-        Serial.printf("Settling… weigh in %lu ms\n", left);
+        Serial.printf("Settlingï¿½ weigh in %lu ms\n", left);
       }
     }
   } else if (!farmCleanWeigh) {
@@ -10961,7 +11695,7 @@ void loop() {
   }
   // Weigh/record only after egg settled on pad (never on travel or screw impact).
   bool impactSettled = padArrivalSeen && padArrivalAt > 0 && (millis() - padArrivalAt) >= PAD_IMPACT_SETTLE_MS;
-  // Pad-first / SCALE_ONLY: farmCleanWeigh starts false each loop — do NOT
+  // Pad-first / SCALE_ONLY: farmCleanWeigh starts false each loop ï¿½ do NOT
   // require it here or needHits stays 99 and SETTLING never starts WEIGH.
   int needHits = (impactSettled && (farmCleanWeigh || padArrivalSeen)) ? 2 : 99;
   // Cell detects REAL egg only: must see empty first, then big sustained rise.
@@ -10977,11 +11711,11 @@ void loop() {
 #if LOAD_CELL_KG == 1
   if (softCell) {
 #if SCALE_ONLY
-    // Uncalibrated: soft detect. Prefer known 50g → c50 before trusting grams.
+    // Uncalibrated: soft detect. Prefer known 50g ? c50 before trusting grams.
     cellNeed = 40;
     cellEmptyMax = 12;
 #else
-    // Soft 1kg: egg ~d 200–250 @ factor~4. Detect below that; empty stays low.
+    // Soft 1kg: egg ~d 200ï¿½250 @ factor~4. Detect below that; empty stays low.
     cellNeed = emptyNoiseD + 40L;
     if (cellNeed < 80) cellNeed = 80;
     if (cellNeed > 160) cellNeed = 160;
@@ -10991,13 +11725,13 @@ void loop() {
 #endif
   } else {
 #if SCALE_ONLY
-    // After c50: real egg ≈ calRestD (50g→d≈200). Residual d=20–80 must NOT trigger.
+    // After c50: real egg ï¿½ calRestD (50g?dï¿½200). Residual d=20ï¿½80 must NOT trigger.
     cellNeed = (calRestD * 55L) / 100L;  // ~55% of known-weight bend
     if (cellNeed < 100) cellNeed = 100;
     if (cellNeed > 180) cellNeed = 180;
-    cellEmptyMax = 12;  // empty only when nearly zero; mid residual → type t
+    cellEmptyMax = 12;  // empty only when nearly zero; mid residual ? type t
 #else
-    // Calibrated 1kg: egg ≈ ≥45% of cal bend (d≈200 for ~50g).
+    // Calibrated 1kg: egg ï¿½ =45% of cal bend (dï¿½200 for ~50g).
     cellNeed = emptyNoiseD + 50L;
     if (calRestD >= 150) {
       long fromCal = (calRestD * 45L) / 100L;
@@ -11039,7 +11773,7 @@ void loop() {
   float filtG = actualGrams((long)(dEmaAbs + 0.5f));
   if (filtG < 0) filtG = 0;
   if (filtG > LIVE_MAX_G) filtG = LIVE_MAX_G;
-  // Empty: instant d matters most (EMA lagged after lift → empty=0 forever).
+  // Empty: instant d matters most (EMA lagged after lift ? empty=0 forever).
   bool cellLooksEmpty = !cellMotionSkip && (dNow < cellEmptyMax);
   if (cellLooksEmpty) {
     dEmaAbs = 0.5f * dEmaAbs + 0.5f * (float)dNow;
@@ -11079,7 +11813,7 @@ void loop() {
         if (!emptyLatchAnnounced) {
           emptyLatchAnnounced = true;
 #if !SCALE_ONLY
-          Serial.println("EMPTY confirmed — put egg on CELL");
+          Serial.println("EMPTY confirmed ï¿½ put egg on CELL");
 #endif
         }
       }
@@ -11088,11 +11822,11 @@ void loop() {
     }
   }
 #if !SCALE_ONLY
-  // Do NOT drop EMPTY on mid residual (d=80–140). Your PASS log lost empty=1
+  // Do NOT drop EMPTY on mid residual (d=80ï¿½140). Your PASS log lost empty=1
   // that way and never reached weigh. Keep latch until real egg or clear empty.
 #endif
 #if SCALE_ONLY
-  // Baseline refresh ONLY when empty is confirmed quiet — never on residual mid-band.
+  // Baseline refresh ONLY when empty is confirmed quiet ï¿½ never on residual mid-band.
   {
     static unsigned long microZeroAt = 0;
     static unsigned long ambResidAt = 0;
@@ -11115,7 +11849,7 @@ void loop() {
         needForceRezero = false;
         mustSeeEmpty = true;
         Serial.printf(
-          "Residual d=%ld — clear mechanical pressure, then type: t\n", dNow);
+          "Residual d=%ld ï¿½ clear mechanical pressure, then type: t\n", dNow);
       }
     } else {
       ambResidAt = 0;
@@ -11135,18 +11869,18 @@ void loop() {
   float eggGmin = 40.0f;
   long needEma = (cellNeed * 60L) / 100L;
 #if SCALE_ONLY
-  if (needEma < 20) needEma = 20;  // was min 60 — blocked egg at d=32
+  if (needEma < 20) needEma = 20;  // was min 60 ï¿½ blocked egg at d=32
 #else
-  // 1kg pad: real egg often d≈200–250 @ factor~4 — don't demand ema≥60 forever
+  // 1kg pad: real egg often dï¿½200ï¿½250 @ factor~4 ï¿½ don't demand ema=60 forever
   if (needEma < 40) needEma = 40;
 #endif
-  // Real 1kg egg @ factor~4: d≈140–380 (~40–85g). Hop/spike ≥420 never starts weigh.
+  // Real 1kg egg @ factor~4: dï¿½140ï¿½380 (~40ï¿½85g). Hop/spike =420 never starts weigh.
   const long EGG_D_MIN_1KG = EGG_GOOD_D_MIN;
   const long EGG_D_MAX_1KG = EGG_GOOD_D_MAX;
   bool eggBandD = (dNow >= EGG_D_MIN_1KG && dNow <= EGG_D_MAX_1KG);
   bool eggBandG = (filtG >= 35.0f && filtG <= 95.0f);
   bool riseRaw = padEmptyLatched && sawEmptySinceWeigh && eggBandD && eggBandG && (dNow >= cellNeed || dNow >= EGG_D_MIN_1KG) && ((long)(dEmaAbs + 0.5f) >= needEma || eggBandD) && (riseNow >= riseNeed || eggBandD);
-  // Do not use weak gram path — under-cal residual made false YES without egg.
+  // Do not use weak gram path ï¿½ under-cal residual made false YES without egg.
   bool riseG = false;
   (void)eggGmin;
 #if WEIGH_PAD_FIRST
@@ -11157,7 +11891,7 @@ void loop() {
     static unsigned long stableEggAt = 0;
     static unsigned long leftBandAt = 0;
     static int emptyConfirmHits = 0;
-    // Confirm empty pad first — residual/hop must not look like an egg.
+    // Confirm empty pad first ï¿½ residual/hop must not look like an egg.
     const long EMPTY_CONFIRM_D = 55;
     bool armOk = (millis() >= nextEggArmAfter) && (millis() >= eggDetectArmAfter) && (millis() >= entranceScaleQuietUntil) && !scaleMotionBusy() && !cellMotionSkip;
     if (!padArrivalSeen && !eggSession && !weightShown && !eggResultPrinted && armOk && !padEmptyLatched) {
@@ -11168,7 +11902,7 @@ void loop() {
           sawEmptySinceWeigh = true;
           padEmptyBaseD = dNow;
           mustSeeEmpty = false;
-          Serial.printf("EMPTY ok (d=%ld) — now put egg on CELL\n", dNow);
+          Serial.printf("EMPTY ok (d=%ld) ï¿½ now put egg on CELL\n", dNow);
         }
       } else {
         emptyConfirmHits = 0;
@@ -11182,14 +11916,14 @@ void loop() {
     if (riseFromEmpty < 0) riseFromEmpty = 0;
     // Path A: EMPTY latched then clear rise into mid band.
     bool inEggA = padEmptyLatched && sawEmptySinceWeigh && armOk && (dNow >= 150 && dNow <= 360) && (emaNow >= 140 && emaNow <= 360) && (filtG >= 40.0f && filtG <= 85.0f) && (riseFromEmpty >= 90 || padEmptyBaseD <= 20) && motionSpan() <= 160;
-    // Path B: egg already on pad (empty=0 forever after hops) — stable mid band.
+    // Path B: egg already on pad (empty=0 forever after hops) ï¿½ stable mid band.
     bool inEggB = armOk && !padEmptyLatched && (dNow >= 150 && dNow <= 360) && (emaNow >= 140 && emaNow <= 360) && (filtG >= 40.0f && filtG <= 85.0f) && motionSpan() <= 140;
     bool inEggD = inEggA || inEggB;
     if (!eggSession && !weightShown && !padArrivalSeen && inEggD) {
       leftBandAt = 0;
       if (stableEggAt == 0) {
         stableEggAt = millis();
-        Serial.printf("Egg band d=%ld — hold still 2s…\n", dNow);
+        Serial.printf("Egg band d=%ld ï¿½ hold still 2sï¿½\n", dNow);
         keepEggD = dNow;
       } else if (millis() - stableEggAt >= EGG_HOLD_DETECT_MS) {
         stableEggAt = 0;
@@ -11214,7 +11948,7 @@ void loop() {
         weighArmedAt = millis() - PAD_TRAVEL_MS;
         farmCleanWeigh = true;
         keepEggD = dNow;
-        Serial.printf("Egg Detected: YES — settle (d=%ld%s)\n", dNow,
+        Serial.printf("Egg Detected: YES ï¿½ settle (d=%ld%s)\n", dNow,
                       inEggB ? " loaded" : "");
       } else {
         keepEggD = dNow;
@@ -11229,7 +11963,7 @@ void loop() {
   }
   // Hard reject: noise/hop outside egg band can never start a weigh.
   if (!eggBandD || dNow >= EGG_HOP_D_MIN) riseRaw = false;
-  // Secondary path disabled for empty-pad safety — primary hold path only.
+  // Secondary path disabled for empty-pad safety ï¿½ primary hold path only.
   bool cellHasEgg = false;
   (void)riseRaw;
   (void)riseG;
@@ -11252,7 +11986,7 @@ void loop() {
       padArrivalSeen = true;
       padArrivalAt = millis();
 #if !SCALE_ONLY
-      Serial.println("Egg Detected: YES — settling…");
+      Serial.println("Egg Detected: YES ï¿½ settlingï¿½");
 #endif
       weighArmedClean = true;
       weighArmedUntil = millis() + 45000UL;
@@ -11264,7 +11998,7 @@ void loop() {
     if (!padArrivalSeen) cellRiseHits = 0;
     long cancelD = softCell ? cellEmptyMax : (cellNeed / 3);
     bool inSettle = padArrivalAt > 0 && (millis() - padArrivalAt) < (PAD_IMPACT_SETTLE_MS + 2500UL);
-    // Only abort on huge hops (your 55g egg briefly hit d=733 — don't kill that)
+    // Only abort on huge hops (your 55g egg briefly hit d=733 ï¿½ don't kill that)
     static int noiseAbortHits = 0;
     bool noiseNotEgg = (dNow > 2500 || (long)(dEmaAbs + 0.5f) > 2000);
     if ((padArrivalSeen || eggSession) && !weightShown && noiseNotEgg) {
@@ -11277,7 +12011,7 @@ void loop() {
         eggSessionAt = 0;
         weighArmedClean = false;
 #if !SCALE_ONLY
-        Serial.printf("False start (noise d=%ld) — no egg, back to WAITING\n",
+        Serial.printf("False start (noise d=%ld) ï¿½ no egg, back to WAITING\n",
                       dNow);
 #endif
       }
@@ -11288,7 +12022,7 @@ void loop() {
       padArrivalAt = 0;
       cellArriveAt = 0;
 #if !SCALE_ONLY
-      Serial.println("False start — back to WAITING");
+      Serial.println("False start ï¿½ back to WAITING");
 #endif
     } else {
       noiseAbortHits = 0;
@@ -11303,14 +12037,14 @@ void loop() {
       keepEggD = dNow;
       if (settleQuietAt == 0) settleQuietAt = millis();
     } else if (keepEggD >= EGG_GOOD_D_MIN && dNow < EGG_HOP_D_MIN) {
-      // Flicker / mode-hop under egg — keep quiet clock if we already have bend.
+      // Flicker / mode-hop under egg ï¿½ keep quiet clock if we already have bend.
       if (settleQuietAt == 0) settleQuietAt = millis();
     } else if (dNow >= EGG_HOP_D_MIN) {
       // Spike: remap using keepEggD; do not wipe quiet clock if egg bend known.
       static unsigned long spikeMsgAt = 0;
       if (millis() - spikeMsgAt > 900UL) {
         spikeMsgAt = millis();
-        Serial.printf("Spike d=%ld — holding settle d=%ld\n", dNow, keepEggD);
+        Serial.printf("Spike d=%ld ï¿½ holding settle d=%ld\n", dNow, keepEggD);
       }
     }
     // Fast path: impact settle + short quiet (or keepEggD after settle time).
@@ -11325,7 +12059,7 @@ void loop() {
       cellArriveAt = 0;
       eggSession = false;
       keepEggD = 0;
-      Serial.printf("Settle abort — not an egg (d=%ld)\n", dNow);
+      Serial.printf("Settle abort ï¿½ not an egg (d=%ld)\n", dNow);
     } else if (settleOk) {
       impactSettled = true;
       needHits = 2;
@@ -11346,15 +12080,15 @@ void loop() {
       static unsigned long waitQuietMsg = 0;
       if (millis() - waitQuietMsg > 800UL) {
         waitQuietMsg = millis();
-        Serial.printf("Settling… d=%ld keep=%ld\n", dNow, keepEggD);
+        Serial.printf("Settlingï¿½ d=%ld keep=%ld\n", dNow, keepEggD);
       }
     }
   }
-  // Keep Serial snapshot updated — actual prints are at top of loop().
+  // Keep Serial snapshot updated ï¿½ actual prints are at top of loop().
   serialLastD = dNow;
   serialLastNeed = cellNeed;
 #endif
-  // Soft egg d~14–30; learned egg d hundreds — never require d>=80 on soft cell.
+  // Soft egg d~14ï¿½30; learned egg d hundreds ï¿½ never require d>=80 on soft cell.
   long weighMinD = 12;
 #if EGG_DEVKIT && (WEIGH_PAD_FIRST || !GATE_FROM_FARM)
 #if LOAD_CELL_KG == 1
@@ -11367,7 +12101,7 @@ void loop() {
   weighMinD = (factor < 1.0f && lastTareSpan <= 120) ? 12L : 80L;
 #endif
 #endif
-  // Weigh only after quiet settle in egg band — never on spike/hop.
+  // Weigh only after quiet settle in egg band ï¿½ never on spike/hop.
   bool quietEggNow = (dNow >= EGG_GOOD_D_MIN && dNow <= EGG_GOOD_D_MAX) && (keepEggD >= EGG_GOOD_D_MIN && keepEggD <= EGG_GOOD_D_MAX) && motionSpan() <= 100;
   bool emaOk = quietEggNow && (dEmaAbs >= (float)EGG_GOOD_D_MIN && dEmaAbs <= (float)EGG_GOOD_D_MAX);
   bool padForceWeigh = padArrivalSeen && impactSettled && quietEggNow && emaOk;
@@ -11379,7 +12113,7 @@ void loop() {
   allowWeigh = massOnPad;
 #endif
 #if EGG_DEVKIT && WEIGH_PAD_FIRST
-  // Load cell detect → weigh. Do not require stableEgg (that stalled Serial).
+  // Load cell detect ? weigh. Do not require stableEgg (that stalled Serial).
   bool eggLike = awaitNextEgg && !eggSession && !weightShown && !eggResultPrinted && !sessionDone && allowWeigh && (millis() >= weighCooldownUntil);
 #else
   bool eggLike = awaitNextEgg && idleShownOk && !mustSeeEmpty && !eggSession && !weightShown && !announceEggRemoved && !eggResultPrinted && !sessionDone && stableEgg && allowWeigh && (millis() >= weighCooldownUntil);
@@ -11394,14 +12128,14 @@ void loop() {
   if (eggLike) {
     int hitsNeed = needHits;
 #if EGG_DEVKIT && WEIGH_PAD_FIRST
-    if (hitsNeed > 2) hitsNeed = 2;  // pad detect → weigh now
+    if (hitsNeed > 2) hitsNeed = 2;  // pad detect ? weigh now
 #endif
     if (++eggSeenHits >= hitsNeed) {
       // Final gate: refuse to open WEIGHING on a spike reading.
       long startD = (keepEggD >= EGG_GOOD_D_MIN) ? keepEggD : dNow;
       if (startD < EGG_GOOD_D_MIN || startD > EGG_GOOD_D_MAX || dNow >= EGG_HOP_D_MIN) {
         eggSeenHits = 0;
-        Serial.printf("Hold still — spike d=%ld, need quiet %ld–%ld\n", dNow,
+        Serial.printf("Hold still ï¿½ spike d=%ld, need quiet %ldï¿½%ld\n", dNow,
                       EGG_GOOD_D_MIN, EGG_GOOD_D_MAX);
       } else {
         eggSession = true;
@@ -11419,7 +12153,7 @@ void loop() {
         holdPeakAt = 0;
 #if !SCALE_ONLY
         Serial.println("========== CELL: WEIGHING ==========");
-        Serial.printf("settled d=%ld  ema=%.0f  — sampling (no spike)\n", startD,
+        Serial.printf("settled d=%ld  ema=%.0f  ï¿½ sampling (no spike)\n", startD,
                       dEmaAbs);
         Serial.println("====================================");
 #endif
@@ -11522,7 +12256,7 @@ void loop() {
     }
   }
 
-  // Prefer quiet egg-band bend — never chase placement/spike peak.
+  // Prefer quiet egg-band bend ï¿½ never chase placement/spike peak.
   long restD = (long)(smoothD + 0.5f);
   if (eggSession || eggLike) {
     if (keepEggD >= EGG_GOOD_D_MIN && keepEggD <= EGG_GOOD_D_MAX) {
@@ -11550,7 +12284,7 @@ void loop() {
     if (lowStreak >= needClear) {
       bool hadW = (lastStableG >= EGG_G || weightShown || announceEggRemoved);
       // CRITICAL: only "egg removed" when pad is actually empty.
-      // (Was firing at d=822 → ghost next weigh with no egg.)
+      // (Was firing at d=822 ? ghost next weigh with no egg.)
       bool padReallyEmpty = (dNow < 40) && (dEmaAbs < 45.0f);
       if (hadW && padReallyEmpty) {
         clearEggToEmpty(dNow);
@@ -11612,7 +12346,7 @@ void loop() {
 
   if (!weightShown && !eggResultPrinted && !sessionDone && eggSession && eggSessionAt > 0) {
 #if EGG_DEVKIT
-    // Egg lifted before RESULT — only if no saved egg bend (ignore hop dips).
+    // Egg lifted before RESULT ï¿½ only if no saved egg bend (ignore hop dips).
     {
       static int earlyGoneHits = 0;
 #if SCALE_ONLY
@@ -11635,14 +12369,14 @@ void loop() {
           restSampleN = 0;
           restSampleSum = 0;
           sessionPeakD = 0;
-          Serial.println("Egg left pad before RESULT — wait EMPTY, put egg again");
+          Serial.println("Egg left pad before RESULT ï¿½ wait EMPTY, put egg again");
         }
       } else {
         earlyGoneHits = 0;
       }
     }
     if (!eggSession) {
-      // fall through — session aborted
+      // fall through ï¿½ session aborted
     } else
 #endif
     {
@@ -11650,7 +12384,7 @@ void loop() {
       if (sampleD < EGG_D_LO && dNow >= EGG_D_LO) sampleD = dNow;
       if (sampleD > REST_D_MAX) sampleD = REST_D_MAX;
 #if EGG_DEVKIT
-      // Resting EMA only — never chase peak (d=837 spike → fake 85g JUMBO).
+      // Resting EMA only ï¿½ never chase peak (d=837 spike ? fake 85g JUMBO).
       long emaNow = (long)(dEmaAbs + 0.5f);
       if (emaNow > sessionPeakD && emaNow <= REST_D_MAX) sessionPeakD = emaNow;
 #endif
@@ -11685,7 +12419,7 @@ void loop() {
 #if EGG_DEVKIT
       long span = motionSpan();
 #if SCALE_ONLY
-      // Your egg sat stable at d=32 — that must count as stable.
+      // Your egg sat stable at d=32 ï¿½ that must count as stable.
       stableBend = (span <= 220) && (emaNow >= 25) && (dNow >= 25);
 #else
       stableBend = (span <= 150) && (emaNow >= restMinD) && (dNow >= (emaNow * 70L) / 100L) && (dNow <= (emaNow * 135L) / 100L + 40);
@@ -11693,13 +12427,13 @@ void loop() {
 #endif
       bool sampleOk = bendReady && stableBend && sampleD >= restMinD && sampleD >= restAutoD;
 #if EGG_DEVKIT && LOAD_CELL_KG == 1
-      // Quiet mid-band only — high settle noise (280–380) skewed to fake Jumbo.
+      // Quiet mid-band only ï¿½ high settle noise (280ï¿½380) skewed to fake Jumbo.
       long sampleMax = 280;
       if (calRestD >= 150 && calRestD <= 280) sampleMax = (calRestD * 125L) / 100L;
       if (sampleMax > 300) sampleMax = 300;
       if (sampleD < EGG_GOOD_D_MIN || sampleD > sampleMax) sampleOk = false;
       if (dNow >= EGG_HOP_D_MIN) sampleOk = false;
-      if (motionSpan() > 160) sampleOk = false;  // wood wobble ≠ reject
+      if (motionSpan() > 160) sampleOk = false;  // wood wobble ? reject
 #endif
 #if SCALE_ONLY
       if (bendReady && stableBend && (emaNow >= 25 || dNow >= 25)) sampleOk = true;
@@ -11729,7 +12463,7 @@ void loop() {
 #endif
       }
 #if SCALE_ONLY
-      // Egg stable on pad → lock weight + class (don't wait forever).
+      // Egg stable on pad ? lock weight + class (don't wait forever).
       bool readyPrint = bendReady && stableBend && restSampleN >= needRest && (emaNow >= 25 || dNow >= 25);
       bool forcePrint = bendAge >= 900UL && (emaNow >= 25 || dNow >= 25);
       if (forcePrint && restSampleN < needRest) restSampleN = needRest;
@@ -11737,7 +12471,7 @@ void loop() {
       bool readyPrint = bendReady && restSampleN >= needRest;
       bool forcePrint = bendAge >= WEIGHT_FORCE_LOCK_MS && restSampleN >= needRest;
 #endif
-      // Fast path: never block 3s in sampleRestDelta — that ate the result.
+      // Fast path: never block 3s in sampleRestDelta ï¿½ that ate the result.
       if ((readyPrint || forcePrint) && restSampleN >= needRest) {
         long dLock = (long)(smoothD + 0.5f);
 #if EGG_DEVKIT
@@ -11751,7 +12485,7 @@ void loop() {
         if (autoLearnFactorFromBend(dLock)) {
           restSampleN = 0;
           restSampleSum = 0;
-          // CAL done or still waiting — never fall through to fake 55g RESULT.
+          // CAL done or still waiting ï¿½ never fall through to fake 55g RESULT.
           if (!calIsSoftAuto) {
             eggSession = false;
             eggSeenHits = 0;
@@ -11766,13 +12500,13 @@ void loop() {
           }
           // Never commit a spike/hop as weight.
           if (dLock < EGG_GOOD_D_MIN || dLock > EGG_GOOD_D_MAX) {
-            Serial.printf("Reject lock spike d=%ld — wait quiet settle\n", dLock);
+            Serial.printf("Reject lock spike d=%ld ï¿½ wait quiet settle\n", dLock);
             restSampleN = 0;
             restSampleSum = 0;
           } else
 #endif
           {
-            // Cap lock — empty-pad hop d=350+ became fake 85g Jumbo.
+            // Cap lock ï¿½ empty-pad hop d=350+ became fake 85g Jumbo.
             if (dLock > 280) dLock = 280;
             if (keepEggD >= 160 && keepEggD <= 280 && dLock > keepEggD + 30) {
               dLock = keepEggD;
@@ -11796,7 +12530,7 @@ void loop() {
               restSampleN = 0;
               restSampleSum = 0;
             } else {
-              // One result only — printEggResult inside commitEggResult (no lock spam).
+              // One result only ï¿½ printEggResult inside commitEggResult (no lock spam).
               if (commitEggResult(lockG)) {
                 restSampleN = 0;
                 restSampleSum = 0;
@@ -11805,7 +12539,7 @@ void loop() {
                 servoResumePulses();
 #endif
               } else {
-                // Keep sampling — quiet rate-limit is inside commitEggResult.
+                // Keep sampling ï¿½ quiet rate-limit is inside commitEggResult.
                 restSampleN = needRest > 2 ? (needRest - 2) : 0;
               }
             }
@@ -11821,7 +12555,7 @@ void loop() {
           dLock = keepEggD;
         bool wasSoftGive = calIsSoftAuto;
         if (dLock < EGG_GOOD_D_MIN || dLock > EGG_GOOD_D_MAX) {
-          Serial.printf("Give-up wait settle… d=%ld (need %ld–%ld)\n", dLock,
+          Serial.printf("Give-up wait settleï¿½ d=%ld (need %ldï¿½%ld)\n", dLock,
                         EGG_GOOD_D_MIN, EGG_GOOD_D_MAX);
           eggSessionAt = millis() - (WEIGHT_SETTLE_MS + 200UL);
           restSampleN = 0;
@@ -11852,7 +12586,7 @@ void loop() {
 #endif
           }
         }
-        // Only force RESULT from a saved quiet egg bend — never invent spike grams.
+        // Only force RESULT from a saved quiet egg bend ï¿½ never invent spike grams.
 #if EGG_DEVKIT
         if (!eggResultPrinted && bendAge >= 12000UL && keepEggD >= EGG_GOOD_D_MIN && keepEggD <= EGG_GOOD_D_MAX) {
           long forceD = keepEggD;
@@ -11867,7 +12601,7 @@ void loop() {
           lastEggLockD = forceD;
           float forceG = serialGramsFromDf((float)forceD);
           if (forceG > LIVE_MAX_G) forceG = LIVE_MAX_G;
-          Serial.printf("RESULT from settled d=%ld → %.1fg\n", forceD, forceG);
+          Serial.printf("RESULT from settled d=%ld ? %.1fg\n", forceD, forceG);
           if (commitEggResult(forceG)) {
             restSampleN = 0;
             restSampleSum = 0;
@@ -11875,7 +12609,7 @@ void loop() {
             servoResumePulses();
           }
         } else if (!eggResultPrinted && bendAge >= 15000UL) {
-          Serial.println("Weigh timeout — lift egg, wait EMPTY, put again (no fake g)");
+          Serial.println("Weigh timeout ï¿½ lift egg, wait EMPTY, put again (no fake g)");
           eggSession = false;
           eggSessionAt = 0;
           padArrivalSeen = false;

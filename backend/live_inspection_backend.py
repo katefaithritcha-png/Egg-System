@@ -1,6 +1,7 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import asyncio
 import hmac
 import ipaddress
 import json
@@ -11,6 +12,15 @@ import random
 import sys
 import threading
 import time
+
+# Mirror the visible backend console to backend/logs/farm-backend.log.
+# This Python uses python311._pth, so the script directory is not on sys.path.
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from runtime_log import enable_file_log
+    enable_file_log('farm-backend')
+except Exception:
+    pass
 
 from dotenv import load_dotenv
 
@@ -61,17 +71,24 @@ from roboflow_egg import infer_bgr_frame
 from security_http import cors_origins, farm_device_token
 
 # ESP32-CAM serves still JPEGs on port 82 (/jpg). Port 81 is mjpeg/HTML only.
-ESP32_STREAM_URL = (os.environ.get('ESP32_STREAM_URL') or '').strip() or 'http://192.168.8.100:82/jpg'
-# Adaptive CAM exposure — bright/glare egg → lower aec; dark egg → raise.
+ESP32_STREAM_URL = (os.environ.get('ESP32_STREAM_URL') or '').strip() or 'http://192.168.11.236:82/jpg'
+# Adaptive CAM exposure — night glare → lower aec; morning dark egg → raise.
 CAM_AEC_ENABLE = os.environ.get('CAM_AEC_ENABLE', '1').strip().lower() not in (
     '0', 'false', 'no',
 )
-# Sun / LED washout may slam to 0; indoor LED baseline ~5.
-CAM_AEC_MIN = int(float(os.environ.get('CAM_AEC_MIN', '0')))
+# Floor for empty-pad / normal eggs. True shell washout may still go to 0.
+CAM_AEC_MIN = int(float(os.environ.get('CAM_AEC_MIN', '2')))
 CAM_AEC_MAX = int(float(os.environ.get('CAM_AEC_MAX', '14')))
-CAM_AEC_DEFAULT = int(float(os.environ.get('CAM_AEC_DEFAULT', '5')))
-# Target exposure meter (0..255). Lower = darker Live under sun / glare.
-CAM_AEC_TARGET_LUMA = float(os.environ.get('CAM_AEC_TARGET_LUMA', '105'))
+# Day/night baseline — high enough that morning eggs are not crushed dark.
+CAM_AEC_DEFAULT = int(float(os.environ.get('CAM_AEC_DEFAULT', '6')))
+# Target shell brightness (0..255). ~118 keeps dirt visible morning + night.
+CAM_AEC_TARGET_LUMA = float(os.environ.get('CAM_AEC_TARGET_LUMA', '118'))
+# USB-serial CAM keepalive. Opening the CAM's FTDI/CH340 port toggles DTR/RTS,
+# which hard-resets the ESP32. If that adapter stays plugged in (e.g. right
+# after flashing), the pulse can reboot a booting CAM forever. Set 0 to disable.
+CAM_SERIAL_WAKE = os.environ.get('CAM_SERIAL_WAKE', '1').strip().lower() not in (
+    '0', 'false', 'no',
+)
 # Soft highlight roll-off for detect/classify (live MJPEG stays raw JPEG).
 CAM_DEGLARE_ENABLE = os.environ.get('CAM_DEGLARE_ENABLE', '1').strip().lower() not in (
     '0', 'false', 'no',
@@ -173,11 +190,10 @@ CLASSIFY_TF = os.environ.get('CLASSIFY_TF', '1').strip().lower() not in (
 AWAIT_WEIGHT_TIMEOUT_SEC = float(os.environ.get('AWAIT_WEIGHT_TIMEOUT_SEC', '20'))
 # After a count, ignore re-locks until the egg has left FOV this long.
 # Keep short so the next egg on the belt still gets its own 5s SCAN.
-FOV_CLEAR_SEC = float(os.environ.get('FOV_CLEAR_SEC', '0.55'))
-# After a grade, how long the pad must stay empty before the next egg may SCAN.
-# Defaults to FOV_CLEAR_SEC — no extra hardcoded pad time.
+FOV_CLEAR_SEC = float(os.environ.get('FOV_CLEAR_SEC', '0.45'))
+# After a grade, empty pad this long → unlock so the NEXT egg can SCAN.
 FOV_CLEAR_AFTER_RESULT_SEC = float(
-    os.environ.get('FOV_CLEAR_AFTER_RESULT_SEC', str(FOV_CLEAR_SEC))
+    os.environ.get('FOV_CLEAR_AFTER_RESULT_SEC', '0.40')
 )
 # Anti double-count on the SAME egg flicker only — not a gap between eggs.
 COUNT_COOLDOWN_SEC = float(os.environ.get('COUNT_COOLDOWN_SEC', '1.2'))
@@ -218,6 +234,27 @@ LIVE_FIX_CHROMA = os.environ.get('LIVE_FIX_CHROMA', '0').strip().lower() not in 
 LIVE_RAW_ONLY = os.environ.get('LIVE_RAW_ONLY', '1').strip().lower() not in (
     '0', 'false', 'no',
 )
+# Human-facing shell detail: gentle unsharp + CLAHE + highlight roll-off.
+# Detection still reads the raw JPEG — only Live/MJPEG/HUD are enhanced.
+LIVE_SHELL_DETAIL = os.environ.get('LIVE_SHELL_DETAIL', '1').strip().lower() not in (
+    '0', 'false', 'no',
+)
+# LED glare: compress specular cores AFTER brightness gain so +40% cannot clip
+# them back to white. Lower knee / smaller strength = more glare suppression.
+LIVE_GLARE_KNEE = float(os.environ.get('LIVE_GLARE_KNEE', '188.0'))
+LIVE_GLARE_STRENGTH = float(os.environ.get('LIVE_GLARE_STRENGTH', '0.18'))
+# Digital pan/zoom on Live. OFF by default — crop+reencode stole CPU from
+# detect/SCAN and made Live crashy/laggy; tracker oval paints on full FOV.
+LIVE_FOLLOW_EGG = os.environ.get('LIVE_FOLLOW_EGG', '0').strip().lower() not in (
+    '0', 'false', 'no',
+)
+# Fraction of the frame kept around the egg while following (lower = closer zoom).
+# Keep near 1.0 — aggressive crop looked pixelated and lagged on Live.
+LIVE_FOLLOW_KEEP = float(os.environ.get('LIVE_FOLLOW_KEEP', '0.92'))
+LIVE_FOLLOW_KEEP = max(0.70, min(1.0, LIVE_FOLLOW_KEEP))
+# How many frames ahead to lead the pan (rolling eggs need more lead).
+LIVE_FOLLOW_LEAD = float(os.environ.get('LIVE_FOLLOW_LEAD', '2.0'))
+LIVE_FOLLOW_LEAD = max(0.0, min(8.0, LIVE_FOLLOW_LEAD))
 
 # How many recent detection records to keep for the /records endpoint.
 MAX_RECORDS = 200
@@ -338,21 +375,20 @@ async def farm_gate(request: Request, call_next):
     if request.method == 'OPTIONS' or path.startswith('/auth') or path.startswith('/downloads') or path in {
         '/', '/health', '/live.jpg', '/live.jpgg', '/live.mjpeg', '/live', '/camera', '/stream',
         '/watch', '/live-status', '/api/ping', '/ping',
-        '/snapshot.jpg', '/api/detection-snapshot', '/api/detection-snapshots',
+        '/api/detection-snapshots',
         '/evidence', '/latest-evidence.jpg', '/snapshots', '/egg-evidence',
         '/train-snap', '/capture', '/api/stream-snap', '/api/stream-snaps',
         '/train-live.jpg',
-    } or path.startswith('/evidence/') or path.startswith('/api/detection-snapshots/') \
-            or path.startswith('/stream-snap/'):
+    } or path.startswith('/evidence/') or path.startswith('/stream-snap/'):
         return await call_next(request)
 
     device_paths = {
         '/weight', '/frame', '/api/frame', '/api/status', '/status',
-        '/api/inspect', '/api/servo-test', '/api/station-selftest',
+        '/api/inspect',
     }
     session_paths = {
         '/metrics', '/records', '/records/restore', '/debug', '/reset',
-        '/api/egg-records', '/api/egg-sync', '/api/sorted-ledger',
+        '/api/egg-records',
     }
     user = get_user_from_authorization(request.headers.get('authorization'))
 
@@ -368,11 +404,6 @@ async def farm_gate(request: Request, call_next):
                 {'error': 'Device or session auth required for inspect', 'code': 'unauthorized'},
                 status_code=401,
             )
-        # Selftest / servo-test from this PC only — not via the public tunnel.
-        if path in ('/api/station-selftest', '/api/servo-test') and _direct_lan_control(
-            request
-        ):
-            return await call_next(request)
         if not _device_token_ok(request):
             return JSONResponse(
                 {'error': 'Device token required (X-Farm-Device-Token)', 'code': 'device_unauthorized'},
@@ -384,7 +415,7 @@ async def farm_gate(request: Request, call_next):
         # Live board must stay readable through Worker → Tunnel even when
         # X-Forwarded-For is a public IP and CF headers were rewritten.
         if user is None:
-            if path in ('/metrics', '/records', '/api/egg-sync') and request.method == 'GET':
+            if path in ('/metrics', '/records') and request.method == 'GET':
                 return await call_next(request)
             # Browser hard-refresh rehydrate: push cached Live Egg Records back to farm.
             if path == '/records/restore' and request.method == 'POST':
@@ -689,6 +720,8 @@ _inspect = {
 }
 _esp32_device = 'ESP32-CAM'
 _last_hardware_ip = ''
+# Sensor identity reported by the CAM heartbeat (tunnel mode skips local :81/:82).
+_cam_sensor_info = {}
 _stream_url_lock = threading.Lock()
 _stream_url_epoch = 0
 HEARTBEAT_TTL_SECONDS = 30.0  # tolerate brief Wi‑Fi blips — CAM keep-alive recovers
@@ -734,6 +767,84 @@ _relay_det_lock = threading.Lock()
 _relay_last_dets: list = []
 _relay_last_predictions: list = []
 _relay_last_at = 0.0
+# The relay already decides Clean/Crack/Dirty from the trained model. Keep its
+# verdict here so the backend does not re-derive (and contradict) it.
+_relay_last_verdict: dict | None = None
+_relay_http_local = threading.local()
+_relay_fail_n = 0
+_relay_last_error = ''
+# Relay publishes its grading floors on every response; keep them in sync.
+_relay_conf_floor = 22.0
+_relay_crack_floor = 55.0
+_relay_crack_margin = 12.0
+
+
+def _relay_http():
+    """Thread-local keep-alive session for the local relay (one handshake, many SCAN ticks)."""
+    session = getattr(_relay_http_local, 'session', None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+        session.mount('http://', adapter)
+        session.mount('https://', adapter)
+        session.headers.update({'User-Agent': 'egg-farm-backend/1.0'})
+        _relay_http_local.session = session
+    return session
+
+
+def _relay_verdict(max_age_s: float = 1.5) -> dict | None:
+    """Latest relay Clean/Crack/Dirty verdict, only if it belongs to this frame."""
+    with _relay_det_lock:
+        verdict = _relay_last_verdict
+    if not verdict:
+        return None
+    if (time.monotonic() - float(verdict.get('at') or 0.0)) > max_age_s:
+        return None
+    return dict(verdict)
+
+
+def _relay_payload() -> dict:
+    """Relay verdict + polygons, packed for the TF sidecar → parent hop."""
+    with _relay_det_lock:
+        return {
+            'verdict': dict(_relay_last_verdict) if _relay_last_verdict else None,
+            'dets': list(_relay_last_dets or []),
+            'preds': list(_relay_last_predictions or []),
+        }
+
+
+def _sync_relay_thresholds(data: dict) -> None:
+    """Use the relay's published Crack floor/margin instead of local guesses."""
+    global _relay_conf_floor, _relay_crack_floor, _relay_crack_margin
+    if not isinstance(data, dict):
+        return
+    try:
+        _relay_conf_floor = float(data.get('confMinPct') or _relay_conf_floor)
+        _relay_crack_floor = float(data.get('crackConfMinPct') or _relay_crack_floor)
+        _relay_crack_margin = float(data.get('crackMarginPct') or _relay_crack_margin)
+    except (TypeError, ValueError):
+        pass
+
+
+def _accept_relay_payload(msg) -> None:
+    """Parent side of the sidecar hop: keep Live paint + HUD on the relay verdict."""
+    global _relay_last_dets, _relay_last_predictions, _relay_last_at, _relay_last_verdict
+    if not msg or len(msg) < 5 or not isinstance(msg[4], dict):
+        return
+    payload = msg[4]
+    verdict = payload.get('verdict')
+    if not isinstance(verdict, dict):
+        return
+    with _relay_det_lock:
+        prev = _relay_last_verdict
+        if prev and float(prev.get('at') or 0.0) > float(verdict.get('at') or 0.0):
+            return  # a newer direct call already landed in this process
+        _relay_last_verdict = dict(verdict)
+        _relay_last_dets = list(payload.get('dets') or [])
+        _relay_last_predictions = list(payload.get('preds') or [])
+        _relay_last_at = time.monotonic()
+
+
 _track_fail_streak = 0  # consecutive non-egg gate fails before drop
 _ann_at = 0.0
 _ann_jpeg = b''
@@ -1160,31 +1271,42 @@ def _public_metrics() -> dict:
     with _raw_lock:
         raw_at = _last_raw_at
         has_raw = bool(_last_raw)
-    frame_age = (time.monotonic() - raw_at) if raw_at else 999.0
+    now_m = time.monotonic()
+    frame_age = (now_m - raw_at) if raw_at else 999.0
     frame_live = bool(has_raw and frame_age <= LIVE_VIEW_MAX_AGE_SEC)
+    # Stay "camera online" through slow tunnel gaps if we still have a held frame
+    # or a recent successful LAN :82 pull — internet speed must not offline CAM.
+    lan_recent = bool(_cam_lan_ok_at and (now_m - _cam_lan_ok_at) <= 30.0)
+    camera_online = bool(
+        frame_live
+        or (has_raw and frame_age <= LIVE_VIEW_HOLD_SEC)
+        or lan_recent
+    )
     payload['hardwareOnline'] = hardware
     payload['hardwareDevice'] = _esp32_device
     payload['lastHardwareIp'] = _last_hardware_ip
-    # connected / LIVE = fresh JPEG only — never heartbeat-only (that made the
-    # UI show green LIVE over "Connecting camera…").
-    payload['connected'] = frame_live
-    payload['cameraConnected'] = frame_live
+    payload['sensor'] = dict(_cam_sensor_info)
+    payload['connected'] = camera_online
+    payload['cameraConnected'] = camera_online
     payload['frameLive'] = frame_live
-    payload['frameAgeMs'] = int(round(min(frame_age, 99.0) * 1000))
-    metrics['connected'] = frame_live
-    if hardware and not frame_live:
+    payload['frameAgeMs'] = int(round(min(frame_age, 999.0) * 1000))
+    metrics['connected'] = camera_online
+    if camera_online and not frame_live:
+        payload['status'] = 'Camera online — holding last frame (slow link)'
+    elif hardware and not camera_online:
         payload['status'] = (
             f'{_esp32_device} on Wi-Fi — waiting for camera LAN frames'
         )
-    elif not hardware and not frame_live:
+    elif not hardware and not camera_online:
         payload['status'] = 'Running — waiting for ESP32-CAM'
     with _egg_pipe_lock:
         awaiting = bool(_egg_pipe.get('awaiting_weight'))
         pipe_cam = str(_egg_pipe.get('camera') or '')
         pending_id = str(_egg_pipe.get('id') or '')
     scanning_now, scan_left = _scan_active()
-    # Active 5s SCAN always wins the HUD — never hide it behind a prior weight wait.
-    show_scan = bool(scanning_now) and bool(_egg_in_view)
+    # Active SCAN wins the HUD. Keep showing Scanning even if FOV flickers
+    # briefly — requiring egg_in_view here hid the grade when the oval blinked.
+    show_scan = bool(scanning_now)
     # Do not invent a weight-wait from old board rows while Scanning / egg in FOV.
     pending_rec = None
     if not awaiting and not show_scan and not _egg_in_view:
@@ -1215,7 +1337,8 @@ def _public_metrics() -> dict:
         payload['weightDisplay'] = ''
     # Keep Clean visible in Live Inspection while waiting for scale grams.
     # Crack/Dirty never wait for weight — UI must show Reject, not 0.0 g.
-    elif awaiting and pipe_cam and frame_live:
+    # Use camera_online (hold), not frame_live — slow-link hold must still show result.
+    elif awaiting and pipe_cam and camera_online:
         lab = str(payload.get('lastLabel') or '')
         low = lab.lower()
         if not lab or lab in ('N/A', 'Empty Model') or low in ('scanning', 'egg', 'detecting'):
@@ -1302,7 +1425,7 @@ def _public_metrics() -> dict:
                     payload['lastSizeClass'] = 'pending'
     # Embed board rows in /metrics so the UI updates instantly on one poll
     # (no second /records round-trip that can lag or get cached).
-    if not frame_live and not show_scan:
+    if not camera_online and not show_scan:
         # Keep Clean weight-pending HUD even if JPEG stream drops mid-weigh.
         if payload.get('awaitingWeight') and not payload.get('lastIsReject'):
             payload['lastIsReject'] = False
@@ -1325,7 +1448,7 @@ def _public_metrics() -> dict:
                     f"{payload.get('lastLabel') or 'Clean'} recorded — waiting for weight"
                 )
         else:
-            # Camera offline — do not keep a days-old Crack/Dirty as live HUD.
+            # Truly offline (no hold frame) — clear stale HUD.
             payload['lastLabel'] = 'N/A'
             payload['lastConfidence'] = 0.0
             payload['lastIsReject'] = False
@@ -1344,6 +1467,16 @@ def _public_metrics() -> dict:
                     f'{_esp32_device} on Wi-Fi — waiting for camera LAN frames'
                     if hardware
                     else 'Running — waiting for ESP32-CAM'
+                )
+    elif camera_online and not show_scan:
+        # Holding last frame after SCAN — never blank a real Clean/Crack/Dirty.
+        lab = str(payload.get('lastLabel') or '')
+        low = lab.lower().strip()
+        if low.startswith('scanning') or low in ('', 'n/a', 'empty model', 'egg', 'detecting'):
+            pipe = str(payload.get('pipeCamera') or '').strip()
+            if pipe:
+                payload['lastLabel'] = (
+                    pipe if 'egg' in pipe.lower() else f'{pipe} Egg'
                 )
     rows = list(detection_records)
     # One row per egg id (keep latest) — never duplicate the same egg on the board.
@@ -1604,7 +1737,8 @@ def load_model():
         )
         # Probe relay; do not block boot if it is still warming.
         try:
-            r = requests.get(f'{QUALITY_RELAY_URL}/health', timeout=2.0)
+            r = _relay_http().get(f'{QUALITY_RELAY_URL}/health', timeout=2.0)
+            _sync_relay_thresholds(r.json() if r.ok else {})
             print(f'[model] relay /health HTTP {r.status_code}', flush=True)
         except Exception as exc:
             print(f'[model] relay not reachable yet: {exc}', flush=True)
@@ -1858,8 +1992,9 @@ def _quality_models_ready() -> bool:
         return bool(_relay_ready_cache)
     _relay_ready_at = now
     try:
-        r = requests.get(f'{QUALITY_RELAY_URL}/health', timeout=1.5)
+        r = _relay_http().get(f'{QUALITY_RELAY_URL}/health', timeout=1.5)
         data = r.json() if r.ok else {}
+        _sync_relay_thresholds(data)
         _relay_ready_cache = bool(r.ok and data.get('ready', data.get('ok')))
     except Exception:
         _relay_ready_cache = False
@@ -1957,8 +2092,10 @@ def _combined_quality_scores(frame_bgr, focus=None) -> tuple[float, float, float
 
 
 def _relay_quality_infer(frame_bgr) -> dict:
-    """POST JPEG to local egg_quality_relay; returns scores + polygons + predictions."""
+    """POST JPEG to local egg_quality_relay; returns scores, polygons and its verdict."""
     global _relay_last_dets, _relay_last_predictions, _relay_last_at
+    global _relay_last_verdict, _relay_fail_n, _relay_last_error
+    global _relay_ready_cache, _relay_ready_at
     if frame_bgr is None or getattr(frame_bgr, 'size', 0) == 0:
         return {}
     ok, buf = cv2.imencode(
@@ -1967,26 +2104,52 @@ def _relay_quality_infer(frame_bgr) -> dict:
     if not ok:
         return {}
     try:
-        r = requests.post(
+        r = _relay_http().post(
             f'{QUALITY_RELAY_URL}/classify',
             data=buf.tobytes(),
             headers={'Content-Type': 'image/jpeg'},
             timeout=3.5,
         )
         if r.status_code != 200:
-            return {}
+            raise RuntimeError(f'HTTP {r.status_code}: {(r.text or "")[:120]}')
         data = r.json() if r.content else {}
     except Exception as exc:
-        if int(time.time()) % 20 == 0:
-            print(f'[relay] classify fail: {exc}', flush=True)
+        _relay_fail_n += 1
+        _relay_last_error = str(exc)[:200]
+        # A dead relay must not stay "ready" for another 5s health-cache window.
+        _relay_ready_cache = False
+        _relay_ready_at = 0.0
+        with _relay_det_lock:
+            _relay_last_verdict = None
+        if _relay_fail_n == 1 or _relay_fail_n % 20 == 0:
+            print(
+                f'[relay] classify fail #{_relay_fail_n}: {_relay_last_error}',
+                flush=True,
+            )
         return {}
+    if _relay_fail_n:
+        print(f'[relay] recovered after {_relay_fail_n} failure(s)', flush=True)
+    _relay_fail_n = 0
+    _relay_last_error = ''
+    if not isinstance(data, dict):
+        return {}
+    _sync_relay_thresholds(data)
     dets = list(data.get('detections') or [])
     preds = list(data.get('predictions') or [])
+    label = str(data.get('label') or '').strip().lower()
+    verdict = {
+        'label': label if label in ('clean', 'crack', 'dirty') else '',
+        'surface': str(data.get('surface') or '').strip().lower(),
+        'hasCrack': bool(data.get('hasCrack')),
+        'confidence': float(data.get('confidence') or 0.0),
+        'at': time.monotonic(),
+    }
     with _relay_det_lock:
         _relay_last_dets = dets
         _relay_last_predictions = preds
-        _relay_last_at = time.monotonic()
-    return data if isinstance(data, dict) else {}
+        _relay_last_at = float(verdict['at'])
+        _relay_last_verdict = verdict
+    return data
 
 
 def _relay_quality_scores(frame_bgr, focus=None) -> tuple[float, float, float]:
@@ -2258,11 +2421,13 @@ def _two_line_quality(
         surface_score = c
 
     bar = max(52.0, min(CRACK_SCORE_MIN, DIRTY_SCORE_MIN) - 12.0)
-    # Line 2: localized crack — independent of surface.
+    # Line 2: Crack must CLEARLY beat Clean/Dirty surface.
+    # Old rule (crack within 8 of surface) made clean eggs print as Crack.
+    crack_need = max(bar, surface_score + float(DEFECT_MARGIN))
     if sh == 'crack':
-        has_crack = k >= 40.0
+        has_crack = k >= max(52.0, surface_score + 6.0)
     else:
-        has_crack = k >= bar and k + 0.01 >= (surface_score - 8.0)
+        has_crack = k >= crack_need
 
     if has_crack:
         return 'Crack', surface, True, max(k, surface_score)
@@ -2362,9 +2527,13 @@ def _local_classify(frame, focus=None):
             clean_yolo = float(clean_yolo or 0.0)
             crack = float(crack or 0.0)
             dirty = float(dirty or 0.0)
-            if dirty >= crack and dirty >= clean_yolo and dirty >= 1.0:
+            if dirty >= clean_yolo and dirty >= crack and dirty >= 1.0:
                 shell_cv = 'dirty'
-            elif crack >= clean_yolo and crack >= dirty and crack >= 1.0:
+            elif (
+                crack >= _relay_crack_floor
+                and crack >= clean_yolo + _relay_crack_margin
+                and crack >= dirty + _relay_crack_margin
+            ):
                 shell_cv = 'crack'
             elif clean_yolo >= 1.0:
                 shell_cv = 'clean'
@@ -2489,22 +2658,35 @@ def _local_classify(frame, focus=None):
 
     if egg_locked:
         if use_relay:
-            # Pure trained-model argmax (same as Roboflow Test / relay).
-            # No hardcoded Clean/Crack/Dirty boosts — that is what the .tflite is for.
-            floor = 22.0  # match relay EGG_QUALITY_CONF_MIN
-            ranked = [
-                ('Dirty', float(dirty_eff)),
-                ('Crack', float(crack_eff)),
-                ('Clean', float(clean_eff)),
-            ]
-            ranked.sort(key=lambda t: t[1], reverse=True)
-            grade, conf = ranked[0]
-            if conf < floor:
-                grade, conf = '', conf
-            scores['_dbg_surface'] = 2.0 if grade == 'Dirty' else (
-                1.0 if grade == 'Clean' else 0.0
-            )
-            scores['_dbg_has_crack'] = 1.0 if grade == 'Crack' else 0.0
+            verdict = _relay_verdict()
+            verdict_label = str((verdict or {}).get('label') or '').lower()
+            if verdict_label in ('clean', 'crack', 'dirty'):
+                # Single source of truth: the relay already applied its crack
+                # confidence floor + surface margin. Re-argmaxing here used to
+                # resurrect a Crack the relay had explicitly rejected.
+                grade = {'clean': 'Clean', 'crack': 'Crack', 'dirty': 'Dirty'}[verdict_label]
+                conf = min(100.0, float((verdict or {}).get('confidence') or 0.0))
+                relay_surface = str((verdict or {}).get('surface') or '').lower()
+                scores['_dbg_surface'] = 2.0 if relay_surface == 'dirty' else (
+                    1.0 if relay_surface == 'clean' else 0.0
+                )
+                scores['_dbg_has_crack'] = 1.0 if bool((verdict or {}).get('hasCrack')) else 0.0
+            else:
+                # Compatibility fallback for an older relay with no verdict.
+                floor = _relay_conf_floor  # published by relay (EGG_QUALITY_CONF_MIN)
+                ranked = [
+                    ('Dirty', float(dirty_eff)),
+                    ('Crack', float(crack_eff)),
+                    ('Clean', float(clean_eff)),
+                ]
+                ranked.sort(key=lambda t: t[1], reverse=True)
+                grade, conf = ranked[0]
+                if conf < floor:
+                    grade, conf = '', conf
+                scores['_dbg_surface'] = 2.0 if grade == 'Dirty' else (
+                    1.0 if grade == 'Clean' else 0.0
+                )
+                scores['_dbg_has_crack'] = 1.0 if grade == 'Crack' else 0.0
             if not grade:
                 _log_hybrid('Hold', crack_eff, dirty_eff, empty, clean_eff, t0)
                 return 'Empty Model', max(empty, 1.0), scores
@@ -2589,7 +2771,15 @@ def _egg_tf_sidecar_entry(in_q, out_q) -> None:
                 # Overview pad shot (no egg lock) — Empty/Clean path.
                 use_focus = None
             label, conf, scores = _local_classify(frame, use_focus)
-            out_q.put((req_id, str(label), float(conf), dict(scores or {})))
+            # 5th field carries the relay verdict + polygons back to the parent:
+            # otherwise HUD/Live paint in :8000 never sees the relay's answer.
+            out_q.put((
+                req_id,
+                str(label),
+                float(conf),
+                dict(scores or {}),
+                _relay_payload(),
+            ))
         except Exception as exc:
             out_q.put((req_id, 'Empty Model', 0.0, {'_err': str(exc)}))
 
@@ -2621,6 +2811,7 @@ def _wait_tf_sidecar_ready(timeout: float = 180.0) -> bool:
             return _tf_ready
         # Classification answers can arrive after ready; keep newest scores.
         if msg and len(msg) >= 4:
+            _accept_relay_payload(msg)
             _set_tf_last(str(msg[1]), float(msg[2]), dict(msg[3] or {}))
     print('[tf-sidecar] ready wait timed out', flush=True)
     _tf_ready = False
@@ -2703,7 +2894,15 @@ def _classify_via_sidecar(frame, focus=None, timeout: float = 0.0):
             _set_tf_last(str(local[0]), float(local[1] or 0.0), dict(local[2] or {}))
             return _tf_last
         return local
-    send, send_focus = _crop_for_sidecar(frame, focus)
+    use_relay_frame = QUALITY_RELAY and QUALITY_ENGINE in (
+        'tflite_relay', 'relay', 'tflite',
+    )
+    if use_relay_frame:
+        # The relay grades the FULL frame (its polygons are in camera coords).
+        # Cropping here put them in crop-space and painted an oversized circle.
+        send, send_focus = frame, focus
+    else:
+        send, send_focus = _crop_for_sidecar(frame, focus)
     ok, buf = cv2.imencode('.jpg', send, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
     if not ok:
         return _tf_last
@@ -2719,6 +2918,7 @@ def _classify_via_sidecar(frame, focus=None, timeout: float = 0.0):
             while True:
                 msg = _tf_out_q.get_nowait()
                 if msg and len(msg) >= 4 and msg[0] != '__ready__':
+                    _accept_relay_payload(msg)
                     _set_tf_last(str(msg[1]), float(msg[2]), dict(msg[3] or {}))
         except queue_mod.Empty:
             pass
@@ -2738,6 +2938,7 @@ def _classify_via_sidecar(frame, focus=None, timeout: float = 0.0):
             try:
                 msg = _tf_out_q.get_nowait()
                 if msg and len(msg) >= 4 and msg[0] != '__ready__':
+                    _accept_relay_payload(msg)
                     _set_tf_last(str(msg[1]), float(msg[2]), dict(msg[3] or {}))
             except queue_mod.Empty:
                 pass
@@ -2752,6 +2953,7 @@ def _classify_via_sidecar(frame, focus=None, timeout: float = 0.0):
             if not msg or msg[0] == '__ready__':
                 continue
             label, conf, scores = msg[1], float(msg[2]), dict(msg[3] or {})
+            _accept_relay_payload(msg)
             _set_tf_last(label, conf, scores)
             if msg[0] == req_id:
                 return _tf_last
@@ -3101,13 +3303,13 @@ _track = {
     'vy': 0.0,
     'confirmed': False,
 }
-# Coast only through brief detector blinks — long coast = always-tracking empty pad.
-TRACK_MISS_MAX = int(os.environ.get('TRACK_MISS_MAX', '6'))
+# Conveyor eggs blur / skip frames — coast longer so SCAN stays locked while moving.
+TRACK_MISS_MAX = int(os.environ.get('TRACK_MISS_MAX', '12'))
 # After Clean/Crack/Dirty is decided, drop the oval quickly when egg leaves.
-TRACK_MISS_AFTER_RESULT = int(os.environ.get('TRACK_MISS_AFTER_RESULT', '3'))
-TRACK_MATCH_PX = 280.0       # eggs move on belt — not giant jumps to fixtures
-TRACK_SEARCH_PAD = 0.75
-TRACK_COAST_DECAY = 0.92
+TRACK_MISS_AFTER_RESULT = int(os.environ.get('TRACK_MISS_AFTER_RESULT', '8'))
+TRACK_MATCH_PX = float(os.environ.get('TRACK_MATCH_PX', '380'))
+TRACK_SEARCH_PAD = float(os.environ.get('TRACK_SEARCH_PAD', '1.15'))
+TRACK_COAST_DECAY = float(os.environ.get('TRACK_COAST_DECAY', '0.94'))
 
 
 def _egg_color_mask(crop, wood_cols: int = 0, wood_rows: int = 0):
@@ -3889,16 +4091,20 @@ def _detect_bright_oval_eggs(frame) -> list[tuple[int, int, int, int]]:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Soft QVGA JPEG (GC2145) is blurrier / smaller — lower floors or SCAN never starts.
+        soft_cam = max(w, h) <= 400
+        min_area_frac = 0.008 if soft_cam else 0.012
+        min_px = 10 if soft_cam else 14
         for contour in contours:
             area = float(cv2.contourArea(contour))
-            if area < 0.012 * frame_area or area > 0.85 * frame_area:
+            if area < min_area_frac * frame_area or area > 0.85 * frame_area:
                 continue
             x, y, bw, bh = cv2.boundingRect(contour)
-            if bw < 14 or bh < 14:
+            if bw < min_px or bh < min_px:
                 continue
             short, long = float(min(bw, bh)), float(max(bw, bh))
             asp = long / max(short, 1.0)
-            if asp < 0.98 or asp > 2.35:
+            if asp < 0.95 or asp > 2.45:
                 continue
             if bw >= 2.0 * bh and bh < 0.22 * h:
                 continue  # wood band
@@ -3916,13 +4122,14 @@ def _detect_bright_oval_eggs(frame) -> list[tuple[int, int, int, int]]:
             extent = area / float(max(bw * bh, 1))
             # Soft JPEG oval: still require a real filled shell, not a belt speck.
             solid_egg = (
-                extent >= 0.48
-                and 1.08 <= asp <= 1.95
-                and 0.05 <= (area / frame_area) <= 0.38
+                extent >= (0.40 if soft_cam else 0.48)
+                and 1.05 <= asp <= 2.05
+                and 0.04 <= (area / frame_area) <= 0.42
             )
-            if circ < min_circ and not (solid_egg and circ >= 0.16):
+            circ_floor = (min_circ * 0.85) if soft_cam else min_circ
+            if circ < circ_floor and not (solid_egg and circ >= (0.12 if soft_cam else 0.16)):
                 continue
-            if extent < min_extent:
+            if extent < (min_extent * 0.85 if soft_cam else min_extent):
                 continue
             # Fit whole-egg ellipse/hull — boundingRect alone clips the shell.
             box = _whole_egg_box_from_contour(
@@ -4123,9 +4330,9 @@ def _search_egg_near(frame, prev_box) -> list[tuple[int, int, int, int]]:
     bh = max(20.0, y2 - y1)
     # Extra pad grows with speed so fast belt motion still hits.
     speed = (vx * vx + vy * vy) ** 0.5
-    pad_scale = TRACK_SEARCH_PAD + min(0.8, speed / 80.0)
-    pad_x = bw * pad_scale + abs(vx) * 1.5
-    pad_y = bh * pad_scale + abs(vy) * 1.5
+    pad_scale = TRACK_SEARCH_PAD + min(1.4, speed / 45.0)
+    pad_x = bw * pad_scale + abs(vx) * 2.2
+    pad_y = bh * pad_scale + abs(vy) * 2.2
     # Keep top open — close-up eggs often sit high in the frame.
     sx0 = max(0, int(x1 - pad_x))
     sy0 = max(int(h * 0.04), int(y1 - pad_y))
@@ -4339,9 +4546,9 @@ def _pick_track_box(cands, prev):
         dist = (cx - pred_x) ** 2 + (cy - pred_y) ** 2
         iou = _iou(prev, box)
         # Moving eggs: accept larger jumps if IoU still overlaps predicted path.
-        if dist > TRACK_MATCH_PX ** 2 and iou < 0.03:
+        if dist > TRACK_MATCH_PX ** 2 and iou < 0.015:
             continue
-        score = dist - 5500.0 * iou
+        score = dist - 8000.0 * iou
         if score < best_score:
             best_score = score
             best = box
@@ -4398,15 +4605,20 @@ def _update_tracker(cands, keep: bool = False, frame=None):
         else:
             pcx, pcy = _box_center(prev)
             ncx, ncy = _box_center(picked)
-            # Smooth velocity + box — stable oval on a running belt egg.
-            _track['vx'] = 0.55 * float(_track.get('vx') or 0.0) + 0.45 * (ncx - pcx)
-            _track['vy'] = 0.55 * float(_track.get('vy') or 0.0) + 0.45 * (ncy - pcy)
-            # Smooth oval size/pos — too little blend made the box blink/jitter.
+            # Follow conveyor / rolling motion quickly — lag here = Live pan lag.
+            _track['vx'] = 0.20 * float(_track.get('vx') or 0.0) + 0.80 * (ncx - pcx)
+            _track['vy'] = 0.20 * float(_track.get('vy') or 0.0) + 0.80 * (ncy - pcy)
             speed = (
                 float(_track.get('vx') or 0.0) ** 2
                 + float(_track.get('vy') or 0.0) ** 2
             ) ** 0.5
-            alpha = 0.18 if speed >= 4.0 else 0.32
+            # Rolling / fast belt: almost snap to the new detect.
+            if speed >= 5.0:
+                alpha = 0.02
+            elif speed >= 2.5:
+                alpha = 0.06
+            else:
+                alpha = 0.16
             blended = tuple(
                 alpha * old + (1.0 - alpha) * new
                 for old, new in zip(prev, picked)
@@ -4606,14 +4818,11 @@ def pick_quality(
 _last_count_at = 0.0
 _last_seen_egg = False
 _egg_in_view = False
-# Lock as soon as a solid egg oval is seen — then the 5s scan starts immediately.
-# Need several solid frames before NEW track (stops empty-pad glare lock).
-# 1 = oval locks the first solid egg frame (was 3 → felt late vs Live).
+# 1 frame is enough on a moving belt (blur often resets a longer streak).
 EGG_CONFIRM_FRAMES = max(1, int(os.environ.get('EGG_CONFIRM_FRAMES', '1')))
 _classify_tick = 0
-# After that, this many missed frames in a row still count as the same egg.
-# Tunnel gaps ~1–2s — allow more miss frames so a moving egg stays locked.
-EGG_LOST_GRACE = int(os.environ.get('EGG_LOST_GRACE', '6'))
+# Missed detect frames before treating the egg as gone (motion blur needs room).
+EGG_LOST_GRACE = int(os.environ.get('EGG_LOST_GRACE', '8'))
 _egg_streak = 0
 _egg_lost = 0
 # One camera count per FOV visit — track flicker must not open a second record.
@@ -4627,6 +4836,7 @@ _scan_anchor_box = None  # last box for THIS egg — jump = next egg → new SCA
 _last_result_box = None  # box at commit — blocks a 2nd SCAN on the same egg
 _last_result_at = 0.0
 _fov_empty_since = 0.0  # monotonic when egg_visual went false (0 = egg in view)
+_ready_for_next_egg = False  # True after result + egg removed — next lock = SCAN
 _ghost_hide_log_at = 0.0  # throttle empty-pad hide logs
 _fov_unlock_log_at = 0.0  # throttle FOV-clear unlock logs
 # Keep eggSeen true for DevKit GATE (HB gaps + belt travel after FOV clear).
@@ -4697,8 +4907,9 @@ def _boxes_are_different_eggs(a, b) -> bool:
         ax, ay = _box_center(a)
         bx, by = _box_center(b)
         dist = ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
-        # Stricter — only a clearly new oval may start another SCAN.
-        return iou < 0.10 and dist >= 70.0
+        # After FOV clear, a new conveyor egg may sit near the old spot —
+        # still treat a clear jump / low overlap as a different egg.
+        return iou < 0.12 and dist >= 85.0
     except Exception:
         return True
 
@@ -4848,7 +5059,7 @@ def _unlock_egg_cycle(*, why: str = 'fov-clear') -> None:
     """Full cycle unlock — next physical egg may begin its own SCAN."""
     global _fov_egg_committed, _one_detection_lock, _fov_visit_active
     global _scan_track_id, _scan_anchor_box, _last_result_box, _last_result_at
-    global _fov_empty_since
+    global _fov_empty_since, _ready_for_next_egg
     with _scan_lock:
         _reset_scan()
     _fov_egg_committed = False
@@ -4859,7 +5070,30 @@ def _unlock_egg_cycle(*, why: str = 'fov-clear') -> None:
     _last_result_box = None
     _last_result_at = 0.0
     _fov_empty_since = 0.0
+    _ready_for_next_egg = True  # arm: next egg lock must start Scanning
     print(f'[scan] cycle unlock ({why}) — next egg = fresh SCAN', flush=True)
+
+
+def _lock_no_result(*, why: str = 'empty-model') -> None:
+    """Hold No Result on THIS egg — never unlock/re-SCAN until FOV truly clears."""
+    global _fov_egg_committed, _one_detection_lock, _fov_visit_active
+    global _last_result_box, _last_result_at
+    now = time.monotonic()
+    with _scan_lock:
+        _scan['decided'] = 'No Result'
+        _scan['committed'] = True
+        _scan['hold_until'] = now + float(SCAN_RESULT_HOLD_SEC)
+        _scan['start'] = 0.0
+    _fov_visit_active = True
+    _fov_egg_committed = True
+    _one_detection_lock = True
+    if _scan_anchor_box is not None:
+        _last_result_box = tuple(float(v) for v in _scan_anchor_box)
+        _last_result_at = now
+    metrics['lastLabel'] = 'No Result'
+    metrics['lastConfidence'] = 0.0
+    metrics['status'] = 'No Result — remove egg to scan again'
+    print(f'[scan] No Result locked ({why}) — wait until egg leaves FOV', flush=True)
 
 
 def _scan_active() -> tuple[bool, float]:
@@ -5745,10 +5979,12 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
     label, score, peak, votes = ranked[0]
     second = ranked[1][1]
 
-    if max(crack_sc, dirty_sc, good_sc) < 22.0:
+    peak_max = max(crack_sc, dirty_sc, good_sc)
+    # Prefer any real winner over Empty Model — Empty used to unlock+re-SCAN forever.
+    if peak_max < 12.0:
         return _done('Empty Model', 0.0, 'SIMPLE → Empty (no model proof)')
 
-    if score < 22.0 and (score - second) < 2.0:
+    if score < 16.0 and (score - second) < 1.5 and peak_max < 22.0:
         return _done('Empty Model', 0.0, 'SIMPLE → Empty (too close / weak)')
 
     why = (
@@ -5759,7 +5995,10 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
 
 
 def _scan_clear_early() -> bool:
-    """True when Dirty/Crack/Clean already has a decisive vote majority."""
+    """True when Dirty/Crack/Clean already has a decisive vote majority.
+
+    Looser on conveyor: eggs leave FOV fast, so finish as soon as votes are clear.
+    """
     crack_n = int(_scan.get('crack_n') or 0)
     dirty_n = int(_scan.get('dirty_n') or 0)
     good_n = int(_scan.get('good_n') or 0)
@@ -5767,7 +6006,7 @@ def _scan_clear_early() -> bool:
     dirty_sc = float(_scan.get('dirty') or 0.0)
     good_sc = float(_scan.get('good') or 0.0)
     votes = crack_n + dirty_n + good_n
-    if votes < 4:
+    if votes < 3:
         return False
     ranked = sorted(
         (
@@ -5780,7 +6019,7 @@ def _scan_clear_early() -> bool:
     )
     top_n, top_sc = ranked[0]
     second_n = ranked[1][0]
-    return top_n >= 3 and top_n >= second_n + 2 and top_sc >= 68.0
+    return top_n >= 2 and top_n >= second_n + 1 and top_sc >= 55.0
 
 
 def _scan_egg(
@@ -5862,14 +6101,25 @@ def _scan_egg(
                 pass  # model pending / stale prior egg — no vote
             else:
                 # Vote from trained model scores only (no hardcoded Crack lift).
+                # Crack needs a wider margin over Clean so clean shells do not
+                # fast-lock as Crack Egg.
+                crack_vote = float(crack_raw)
+                dirty_vote = float(dirty_raw)
+                clean_vote = float(clean_sc)
+                if crack_vote < max(float(CRACK_SCORE_MIN), 55.0) or (
+                    crack_vote < clean_vote + float(DEFECT_MARGIN)
+                    and crack_vote < dirty_vote + float(DEFECT_MARGIN)
+                ):
+                    crack_vote = 0.0
                 picks = [
-                    ('Crack', float(crack_raw)),
-                    ('Dirty', float(dirty_raw)),
-                    ('Clean', float(clean_sc)),
+                    ('Dirty', dirty_vote),
+                    ('Clean', clean_vote),
+                    ('Crack', crack_vote),
                 ]
                 picks.sort(key=lambda t: t[1], reverse=True)
                 vote, vsc = picks[0]
-                if vsc < 22.0 or (vsc - picks[1][1]) < 2.0:
+                min_gap = 8.0 if vote != 'Crack' else max(8.0, float(DEFECT_MARGIN))
+                if vsc < 22.0 or (vsc - picks[1][1]) < (2.0 if vote != 'Crack' else min_gap):
                     vote = ''  # unclear frame — abstain
                 if vote == 'Dirty':
                     _scan['dirty_n'] = int(_scan['dirty_n']) + 1
@@ -5881,8 +6131,8 @@ def _scan_egg(
                 # Fast lock: clear TFLite winner — don't wait full 3s then Empty.
                 if (
                     vote
-                    and vsc >= 40.0
-                    and (vsc - picks[1][1]) >= 8.0
+                    and vsc >= (40.0 if vote != 'Crack' else max(55.0, float(CRACK_SCORE_MIN)))
+                    and (vsc - picks[1][1]) >= min_gap
                     and not _scan.get('decided')
                 ):
                     label_map = {
@@ -6111,11 +6361,15 @@ def _pending_cam_aec() -> int | None:
 
 
 def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
-    """Bright egg → lower CAM aec; dark egg → raise.
+    """Day/night adaptive exposure.
 
-    Prefer heartbeat JSON `"aec"` (CAM already POSTs /api/status). Optional
-    LAN GET /aec is throttled hard — frequent /aec stole Wi‑Fi from live push
-    and made conveyor + tracker lag.
+    - Night lamp glare on shell → lower aec (detail back).
+    - Morning dark egg (sun crushed exposure) → raise aec fast.
+    - Empty pad never sits at aec=0 (that made morning eggs look black).
+    Only a washed-out egg may briefly use aec=0.
+
+    Prefer heartbeat JSON `"aec"`. LAN GET /aec also runs when the feed is
+    near-black so soft GC2145 can recover without waiting for the next HB.
     """
     global _cam_aec_value, _cam_aec_last_push, _cam_aec_last_log, _cam_aec_busy
     if not CAM_AEC_ENABLE:
@@ -6125,6 +6379,33 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
     aec_http = os.environ.get('CAM_AEC_HTTP', '0').strip().lower() in (
         '1', 'true', 'yes',
     )
+    # Auto-enable HTTP recovery when Live is crushed black (no oval possible).
+    try:
+        if frame is not None and getattr(frame, 'size', 0) > 0:
+            h0, w0 = frame.shape[:2]
+            scale = 80.0 / float(max(h0, w0))
+            tiny = cv2.resize(
+                frame,
+                (max(1, int(w0 * scale)), max(1, int(h0 * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            if float(np.mean(cv2.cvtColor(tiny, cv2.COLOR_BGR2GRAY))) < 40.0:
+                aec_http = True
+    except Exception:
+        pass
+    # OV5640/OV2640/OV3660 use sensor AEC/AGC. GET /aec forces that firmware
+    # into manual exposure and made the live feed black again. Only the known
+    # soft-JPEG GC2145 (or an unknown sensor without HW JPEG) may use HTTP AEC.
+    info = dict(_cam_sensor_info)
+    sensor_name = str(info.get('name') or '').upper()
+    sensor_pid = str(info.get('pid') or '').lower().replace('0x', '')
+    hw_jpeg = info.get('hwJpeg')
+    hw_jpeg_on = hw_jpeg is True or str(hw_jpeg).lower() in ('1', 'true', 'yes')
+    ov_sensor = sensor_name.startswith('OV') or sensor_pid.startswith(
+        ('26', '36', '56', '5640', '2642', '3660')
+    )
+    if ov_sensor or hw_jpeg_on:
+        aec_http = False
     with _cam_aec_lock:
         cur = int(_cam_aec_value)
         # Faster AEC when reflections slam the shell (scan quality).
@@ -6138,18 +6419,21 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
     luma = -1.0
     glare_slam = False
     against_light = False
+    egg_washout = False
     if egg_present and box is not None:
         luma = _egg_shell_mean_luma(frame, box)
         if luma >= 0.0:
             err = luma - CAM_AEC_TARGET_LUMA
-            # Egg against LED / backlight washout — slam exposure so detail returns.
+            # Egg against LED / backlight washout — ease exposure for shell detail.
+            # Soft GC2145: never slam to 0/2 (that washed the egg + looked "filtered").
             against_light = luma >= 190.0 or err >= 45.0
-            # aec=0 allowed only while egg is washed out — empty pad stays at MIN+.
-            if luma >= 215.0 or err >= 70.0:
-                want = 0
+            egg_washout = luma >= 215.0 or err >= 70.0
+            soft_floor = max(int(CAM_AEC_MIN), 8)
+            if egg_washout:
+                want = soft_floor
                 glare_slam = True
             elif against_light:
-                want = max(0, min(cur - 4, CAM_AEC_MIN))
+                want = max(soft_floor, cur - 2)
                 glare_slam = True
             elif err >= 28.0:
                 want = cur - 2
@@ -6158,17 +6442,19 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
                 want = cur - 1
             elif err >= 6.0:
                 want = cur - 1
-            elif err <= -45.0:
+            # Morning / underexposed shell — climb exposure quickly.
+            elif err <= -50.0:
+                want = cur + 4
+            elif err <= -28.0:
                 want = cur + 3
-            elif err <= -20.0:
+            elif err <= -14.0:
                 want = cur + 2
-            elif err <= -8.0:
+            elif err <= -6.0:
                 want = cur + 1
             else:
                 want = cur
     else:
-        # Empty / pre-lock: ease glare, but also RAISE aec when the pad is dark
-        # (black Live Camera with frameLive=true is usually underexposure).
+        # Empty / pre-lock: trim morning sun without crushing to aec=0.
         try:
             _, p95, bloom = _frame_bloom_stats(frame)
             luma = p95
@@ -6188,20 +6474,21 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
                     mean_luma = float(np.mean(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)))
             except Exception:
                 mean_luma = -1.0
-            # Whole-frame sun washout (no egg yet) — drop exposure hard.
+            floor = max(int(CAM_AEC_MIN), 2)
+            # Bright empty pad / window — ease down toward floor, never 0.
             if bloom >= 0.10 or p95 >= 235.0 or (mean_luma >= 0.0 and mean_luma >= 175.0):
-                want = 0
+                want = max(floor, min(cur - 2, CAM_AEC_DEFAULT - 1))
                 glare_slam = True
                 against_light = True
             elif against_light:
-                want = max(0, min(cur - 3, 2))
+                want = max(floor, cur - 2)
                 glare_slam = True
             elif mean_luma >= 0.0 and mean_luma < 55.0:
-                # Nearly black feed — climb exposure fast.
+                # Nearly black feed (morning crush) — climb exposure fast.
                 want = min(CAM_AEC_MAX, max(cur + 3, CAM_AEC_DEFAULT + 2))
-            elif mean_luma >= 0.0 and mean_luma < 85.0:
+            elif mean_luma >= 0.0 and mean_luma < 90.0:
                 want = min(CAM_AEC_MAX, max(cur + 2, CAM_AEC_DEFAULT))
-            elif p95 < (CAM_AEC_TARGET_LUMA - 35.0):
+            elif p95 < (CAM_AEC_TARGET_LUMA - 30.0):
                 want = min(CAM_AEC_MAX, cur + 2)
             elif cur > CAM_AEC_DEFAULT:
                 want = cur - 1
@@ -6217,9 +6504,10 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
             else:
                 return
 
-    # Against-light may use 0; otherwise clamp to configured MIN..MAX.
-    if against_light or glare_slam:
-        want = max(0, min(CAM_AEC_MAX, int(want)))
+    # Soft GC2145: never park at aec 0/2 — that washed the egg and looked filtered.
+    floor = max(int(CAM_AEC_MIN), 8)
+    if egg_washout or against_light or glare_slam:
+        want = max(floor, min(CAM_AEC_MAX, int(want)))
     else:
         want = max(CAM_AEC_MIN, min(CAM_AEC_MAX, int(want)))
     if want == cur and egg_present:
@@ -6232,7 +6520,12 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
         _cam_aec_last_push = now
         if now - _cam_aec_last_log > 2.0:
             _cam_aec_last_log = now
-            tag = 'against-light' if against_light or glare_slam else 'HB'
+            if egg_washout:
+                tag = 'egg-washout'
+            elif against_light or glare_slam:
+                tag = 'day-glare'
+            else:
+                tag = 'day-night'
             print(f'[cam-aec] meter={luma:.0f} → aec={want} ({tag})', flush=True)
         # HB JSON carries aec. LAN /aec only when explicitly enabled — glare_slam
         # HTTP was timing out on dead :82 and freezing Live motion.
@@ -6274,12 +6567,17 @@ def _cam_jpg_url() -> str:
         return _jpg_url(direct) if '/jpg' not in direct or ':81/' in direct else direct
     jpg = _jpg_url(url)
     if ':8000' in jpg or '127.0.0.1' in jpg or 'localhost' in jpg or not jpg.startswith('http'):
-        return 'http://192.168.11.237:82/jpg'
+        return 'http://192.168.11.236:82/jpg'
     return jpg
 
 
 # Last camera address on the extender. A heartbeat replaces this with the live address.
-_CAM_FALLBACKS = ('http://192.168.8.100:82/jpg', 'http://192.168.8.100:81/jpg', 'http://192.168.11.237:82/jpg', 'http://192.168.11.237:81/jpg')
+_CAM_FALLBACKS = (
+    'http://192.168.11.236:82/jpg',
+    'http://192.168.11.236:81/jpg',
+    'http://192.168.11.100:82/jpg',
+    'http://192.168.11.100:81/jpg',
+)
 _cam_pick = 0
 _discover_lock = threading.Lock()
 _discovering = False
@@ -6301,12 +6599,11 @@ def _discover_cam_async() -> None:
         try:
             import socket
             me = ''
-            # Prefer the live Wi-Fi route (DITO 192.168.8.x). Old 192.168.11.1
-            # hardcode scanned the wrong subnet after hotspot moves.
+            # Prefer FTTx extender LAN (192.168.11.x), then other routes.
             for dest in (
-                ('192.168.8.1', 80),
-                ('8.8.8.8', 80),
                 ('192.168.11.1', 80),
+                ('8.8.8.8', 80),
+                ('192.168.8.1', 80),
             ):
                 probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
@@ -6319,7 +6616,7 @@ def _discover_cam_async() -> None:
                 finally:
                     probe.close()
             if not me or me.startswith('127.'):
-                me = '192.168.8.186'
+                me = '192.168.11.212'
             parts = me.split('.')
             if len(parts) != 4:
                 return
@@ -6820,7 +7117,7 @@ def _capture_egg_evidence(
 def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
     global _last_count_at, _last_jpeg, _last_jpeg_at, _fov_egg_committed
     global _last_seen_egg, _egg_in_view, _clean_hold_until, _reject_hold_until
-    global _fov_empty_since, _egg_seen_sticky_until
+    global _fov_empty_since, _egg_seen_sticky_until, _ready_for_next_egg
     global _one_detection_lock, _last_result_box, _last_result_at
     global _fov_visit_active, _scan_track_id, _scan_anchor_box
     global _ghost_hide_log_at, _fov_unlock_log_at, _hud_hold_until
@@ -6832,10 +7129,12 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
     # Deglare stays on the classify crop only.
     global _egg_streak, _egg_lost
 
-    # Full-res detect on CAM sizes (≤640). Half-res only for large stills —
-    # 400×296 halved was detect=0 while Live clearly showed the egg+crack.
+    # Full-res detect while tracking a moving egg — half-res loses blurry ovals.
     fh, fw = full.shape[:2]
-    if max(fh, fw) > 640:
+    with _track_lock:
+        prev_box = _track['box']
+        had_track = prev_box is not None and bool(_track.get('confirmed'))
+    if (not had_track) and max(fh, fw) > 640:
         small = cv2.resize(full, (max(1, fw // 2), max(1, fh // 2)), interpolation=cv2.INTER_AREA)
         sh, sw = small.shape[:2]
         sx = fw / float(sw)
@@ -6856,17 +7155,13 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
     frame = full
     # 2) Always search near the predicted track when following — merge with fresh
     #    so a distant false detect cannot steal / drop a moving egg.
-    with _track_lock:
-        prev_box = _track['box']
-        had_track = prev_box is not None and bool(_track.get('confirmed'))
     near = _search_egg_near(frame, prev_box) if had_track else []
     detect_cands = _merge_track_candidates(fresh, near) if had_track else list(fresh)
 
     # Eggs only — never track hands, tools, wood, metal, belt glare, other objects.
-    # New lock uses strict=False: close-up / marked eggs often fail looks_like
-    # (strict) even though _detect_egg_boxes already proved a real shell blob.
-    # Requiring strict=True here left a visible egg with tracking=false forever
-    # → no SCAN oval / no Scanning tag.
+    # Prefer strict, but if the oval detector already found a shell blob, allow a
+    # soft lock so Scanning starts automatically when the egg appears (close-up /
+    # marked eggs often fail looks_like/strict and never got a SCAN).
     egg_only: list = []
     for box in detect_cands:
         if _is_trackable_egg(frame, box, strict=True):
@@ -6882,10 +7177,8 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
         b0 = detect_cands[0]
         # Coast only if still a real egg (strict=False allows brief soft JPEG).
         detect_cands = [b0] if _is_trackable_egg(frame, b0, strict=False) else []
-    elif detect_cands and not had_track:
-        b0 = detect_cands[0]
-        detect_cands = [b0] if _is_trackable_egg(frame, b0, strict=False) else []
     else:
+        # Detector found nothing trackable — idle pad stays idle.
         detect_cands = []
 
     if detect_cands:
@@ -6936,24 +7229,24 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
         if (not force) and now_g >= _clean_hold_until and now_g >= _reject_hold_until:
             _egg_seen_sticky_until = 0.0
 
-    # Two solid frames before a NEW track (still blocks one-frame glare).
+    # Several solid egg frames before a NEW track (blocks empty-pad noise SCAN).
     can_start = _egg_streak >= EGG_CONFIRM_FRAMES
-    # Empty belt: drop quickly — EXCEPT during SCAN / post-result hold.
+    # Moving belt: do not drop on 1–2 blur misses — coast until grace is used up.
     if (
         had_track
         and not detect_cands
-        and _egg_lost >= max(2, EGG_LOST_GRACE // 2)
+        and _egg_lost >= max(4, EGG_LOST_GRACE // 2)
         and not track_hold
     ):
         _drop_false_lock()
         track_box, track_id = None, 0
         had_track = False
-    # Ghost oval on empty pad after grade: hide oval, keep 1-detection lock until FOV clear.
+    # Ghost oval on empty pad after grade: hide fast so next egg can SCAN.
     if (
         track_hold
         and not scan_hold
         and not detect_cands
-        and _egg_lost >= max(6, EGG_LOST_GRACE)
+        and _egg_lost >= max(3, min(6, EGG_LOST_GRACE))
     ):
         now_gh = time.monotonic()
         if (now_gh - _ghost_hide_log_at) > 2.0:
@@ -6985,12 +7278,18 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
             # Need several fails in a row before drop — one soft JPEG must not blink oval off.
             global _track_fail_streak
             if track_box is not None and not track_hold:
-                if _is_trackable_egg(frame, track_box, strict=False):
+                if _is_trackable_egg(frame, track_box, strict=False) or bool(detect_cands):
                     _track_fail_streak = 0
                 else:
                     _track_fail_streak += 1
-                    # Drop non-egg fast — do not follow other objects.
-                    if _track_fail_streak >= 2:
+                    # Motion blur needs more fails before drop (conveyor smear).
+                    with _track_lock:
+                        spd = (
+                            float(_track.get('vx') or 0.0) ** 2
+                            + float(_track.get('vy') or 0.0) ** 2
+                        ) ** 0.5
+                    fail_need = 5 if spd >= 2.5 else 3
+                    if _track_fail_streak >= fail_need:
                         _drop_false_lock()
                         track_box, track_id = None, 0
                         had_track = False
@@ -6999,9 +7298,9 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 _track_fail_streak = 0
     elif can_start and detect_cands:
         track_box, track_id = _update_tracker(detect_cands, keep=False, frame=frame)
-        # New lock: prefer strict, but accept loose for close-up / marked eggs.
-        # Requiring strict=True here dropped every detect that already passed
-        # _detect_egg_boxes — visible egg, tracking=false, no Scanning oval.
+        # New lock: auto-SCAN as soon as a real egg locks. Prefer strict; soft
+        # fallback keeps close-up / marked eggs from stalling with no Scanning.
+        # Fixture/metal/wood/shell gates still apply inside _is_trackable_egg.
         if track_box is not None:
             lock_fr = frame
             try:
@@ -7012,6 +7311,7 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 lock_fr = frame
             ok_lock = (
                 _is_trackable_egg(lock_fr, track_box, strict=True)
+                or _is_trackable_egg(frame, track_box, strict=True)
                 or _is_trackable_egg(lock_fr, track_box, strict=False)
                 or _is_trackable_egg(frame, track_box, strict=False)
             )
@@ -7023,19 +7323,23 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
         if not had_track and not scan_hold:
             _clear_tracker()
 
-    # Coast through motion during 5s SCAN and after result until egg leaves.
-    # Do not drop the oval early while the same egg is still moving in FOV.
+    # Coast through motion during SCAN and while following a moving belt egg.
     miss_limit = max(TRACK_MISS_MAX, 14) if track_hold else TRACK_MISS_MAX
     with _track_lock:
         track_miss = int(_track.get('miss') or 0)
-        # Keep oval on through brief detector gaps — not forever on empty pad.
+        coasting = bool(
+            had_track
+            and _track['box'] is not None
+            and bool(_track.get('confirmed'))
+            and track_miss < miss_limit
+        )
         tracking = (
             _track['box'] is not None
             and bool(_track.get('confirmed'))
             and (
                 track_hold
                 or bool(detect_cands)
-                or track_miss < miss_limit
+                or coasting
             )
         )
         if tracking:
@@ -7048,18 +7352,36 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 _track['confirmed'] = False
                 _track['box'] = None
 
-    # eggSeen / SCAN: eggs only. Never SCAN / count other objects.
+    # eggSeen / SCAN: keep lock while conveyor motion blurs a few frames.
+    # After a grade, do NOT keep egg_visual forever without a live detect —
+    # that blocked FOV-clear and the next egg never started Scanning.
+    if scan_hold:
+        egg_ok = True  # mid-SCAN coast may be soft JPEG
+    elif track_box is None:
+        egg_ok = False
+    elif bool(detect_cands):
+        # Live detect this frame — soft OK so first lock can open Scanning.
+        egg_ok = (
+            _is_trackable_egg(frame, track_box, strict=True)
+            or _is_trackable_egg(frame, track_box, strict=False)
+        )
+    elif track_hold and (_one_detection_lock or _fov_egg_committed):
+        # Graded egg left / blink — allow brief coast only, then FOV-clear.
+        egg_ok = _egg_lost < max(3, min(5, EGG_LOST_GRACE // 2))
+    elif coasting:
+        # Moving egg still in FOV — coast keeps Scanning / classify alive.
+        egg_ok = True
+    else:
+        egg_ok = False
     egg_visual = bool(
         tracking
         and track_box is not None
+        and egg_ok
         and (
-            track_hold
+            scan_hold
             or bool(detect_cands)
-            or track_miss < miss_limit
-        )
-        and (
-            track_hold  # mid-SCAN coast may be soft JPEG
-            or _is_trackable_egg(frame, track_box, strict=False)
+            or coasting
+            or (track_hold and egg_ok)
         )
     )
     # Do not clear lock on a single soft frame — coast keeps the oval stable.
@@ -7084,10 +7406,14 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
         visit_done = bool(scan_decided_early) or bool(_fov_egg_committed)
         jumped = _boxes_are_different_eggs(_scan_anchor_box, track_box)
         ref_box = _last_result_box or _scan_anchor_box
+        # Prior egg was removed (FOV cleared) OR oval clearly jumped = next egg.
         next_egg = (
-            (_one_detection_lock or _fov_egg_committed)
+            (_one_detection_lock or _fov_egg_committed or _ready_for_next_egg)
             and track_box is not None
-            and _boxes_are_different_eggs(ref_box, track_box)
+            and (
+                bool(_ready_for_next_egg)
+                or _boxes_are_different_eggs(ref_box, track_box)
+            )
         )
         if next_egg:
             # Cycle: previous egg result done → reset → this egg gets its own SCAN.
@@ -7097,6 +7423,7 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 flush=True,
             )
             _unlock_egg_cycle(why='next-egg')
+            _ready_for_next_egg = False
             _begin_egg_scan(tid, track_box, why='next-egg')
             scan_decided_early = ''
             scanning_now = True
@@ -7104,16 +7431,56 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
             hold_fresh = True
         elif _one_detection_lock or _fov_egg_committed:
             # Same egg already graded — hold result until it leaves (no SCAN #2).
-            visit_done = True
-            hold_fresh = False
-            _fov_visit_active = True
-            if track_box is not None:
-                _scan_anchor_box = tuple(float(v) for v in track_box)
-            if tid:
-                _scan_track_id = int(tid)
-        elif not _fov_visit_active:
-            # Fresh egg after FOV clear — start SCAN.
+            # Exception: sticky weight-wait / expired GATE while egg still sits
+            # under the CAM blocked re-test forever ("egg visible, never Scanning").
+            now_u = time.monotonic()
+            gate_live = (now_u < _clean_hold_until) or (now_u < _reject_hold_until)
+            with _egg_pipe_lock:
+                awaiting_u = bool(_egg_pipe.get('awaiting_weight'))
+                opened_u = float(_egg_pipe.get('opened_at') or 0.0)
+            stale_wait = (
+                awaiting_u
+                and opened_u > 0.0
+                and (now_u - opened_u) > 12.0
+            )
+            if (not gate_live and not awaiting_u) or stale_wait:
+                print(
+                    '[scan] FOV lock stale with egg still present — unlock + re-SCAN',
+                    flush=True,
+                )
+                _unlock_egg_cycle(why='stale-lock-rescan')
+                _ready_for_next_egg = False
+                _begin_egg_scan(tid, track_box, why='stale-rescan')
+                scan_decided_early = ''
+                scanning_now = True
+                visit_done = False
+                hold_fresh = True
+            else:
+                visit_done = True
+                hold_fresh = False
+                _fov_visit_active = True
+                if track_box is not None:
+                    _scan_anchor_box = tuple(float(v) for v in track_box)
+                if tid:
+                    _scan_track_id = int(tid)
+        elif not _fov_visit_active or _ready_for_next_egg:
+            # Fresh egg after FOV clear / prior result removed — start SCAN.
+            _ready_for_next_egg = False
             _begin_egg_scan(tid, track_box, why='entered')
+            scan_decided_early = ''
+            scanning_now = True
+            visit_done = False
+            hold_fresh = True
+        elif (
+            not scanning_now
+            and not visit_done
+            and not _one_detection_lock
+            and not _fov_egg_committed
+            and not scan_decided_early
+        ):
+            # Egg is locked but SCAN never started — auto-start once.
+            # Never use this after No Result / grade (visit_done / lock above).
+            _begin_egg_scan(tid, track_box, why='auto-seen')
             scan_decided_early = ''
             scanning_now = True
             visit_done = False
@@ -7317,15 +7684,27 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 'tflite_relay', 'relay', 'tflite',
             )
             if use_relay_live:
-                # Trained TFLite argmax only — never invent Crack from dirt speckles.
-                if raw_dirty >= raw_crack and raw_dirty >= raw_good and raw_dirty >= 1.0:
-                    shell = 'dirty'
-                elif raw_crack >= raw_good and raw_crack >= raw_dirty and raw_crack >= 1.0:
-                    shell = 'crack'
-                elif raw_good >= 1.0:
-                    shell = 'clean'
+                verdict = _relay_verdict()
+                relay_label = str((verdict or {}).get('label') or '').lower()
+                if relay_label in ('clean', 'crack', 'dirty'):
+                    # Same verdict the relay sent for this frame — HUD, SCAN and
+                    # grade can no longer disagree about the same egg.
+                    shell = relay_label
                 else:
-                    shell = ''
+                    # Fallback only when the relay has not answered this frame:
+                    # surface first, Crack must clearly beat Clean/Dirty.
+                    if raw_dirty >= raw_good and raw_dirty >= raw_crack and raw_dirty >= 1.0:
+                        shell = 'dirty'
+                    elif (
+                        raw_crack >= _relay_crack_floor
+                        and raw_crack >= raw_good + _relay_crack_margin
+                        and raw_crack >= raw_dirty + _relay_crack_margin
+                    ):
+                        shell = 'crack'
+                    elif raw_good >= 1.0:
+                        shell = 'clean'
+                    else:
+                        shell = ''
                 # Do NOT call _apply_shell / CV crack-promote — that forced Dirty→Crack 100%.
             else:
                 shell = _shell_quality(frame, shaped_now[0]) if shaped_now else ''
@@ -7364,47 +7743,13 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                     if 'uncertain' in str(picked).lower():
                         picked = 'Clean Egg'
                         _scan['decided'] = 'Clean Egg'
-                    # Empty Model is not a grade. One retry, then No Result until
-                    # the egg leaves (no infinite Scanning↔No Result loop).
+                    # Empty Model / non-grade: lock No Result once — never
+                    # reset+re-SCAN the same egg (that caused Scanning↔No Result loop).
                     if not counting_category(picked):
-                        retries = int(_scan.get('uncertain_retries') or 0)
-                        if retries < 1:
-                            _scan['uncertain_retries'] = retries + 1
-                            print(
-                                f'[scan] non-grade {picked!r} — '
-                                f'retry SCAN once ({retries + 1}/1)',
-                                flush=True,
-                            )
-                            _reset_scan()
-                            _scan['start'] = time.monotonic()
-                            _scan['last_seen'] = time.monotonic()
-                            _scan['uncertain_retries'] = retries + 1
-                            picked = 'Scanning'
-                            scanning = True
-                            pconf = 0.0
-                        else:
-                            print(
-                                f'[scan] non-grade {picked!r} after retry — '
-                                f'No Result (remove egg to scan again)',
-                                flush=True,
-                            )
-                            _scan['decided'] = 'No Result'
-                            _scan['committed'] = True
-                            _scan['hold_until'] = time.monotonic() + float(
-                                SCAN_RESULT_HOLD_SEC
-                            )
-                            picked = 'No Result'
-                            scanning = False
-                            pconf = 0.0
-                            metrics['lastLabel'] = 'No Result'
-                            metrics['lastConfidence'] = 0.0
-                            _fov_egg_committed = True
-                            _one_detection_lock = True
-                            if _scan_anchor_box is not None:
-                                _last_result_box = tuple(
-                                    float(v) for v in _scan_anchor_box
-                                )
-                                _last_result_at = time.monotonic()
+                        _lock_no_result(why=f'non-grade:{picked}')
+                        picked = 'No Result'
+                        scanning = False
+                        pconf = 0.0
                     elif not _scan.get('committed'):
                         commit_now = True
                         commit_label = picked
@@ -7431,13 +7776,11 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                     scanning = False
                     pconf = float(commit_conf or SCAN_RESULT_CONF)
                 else:
-                    # Commit rejected — do not leave a stuck decided/committed lock.
-                    with _scan_lock:
-                        _reset_scan()
-                        _scan['start'] = time.monotonic()
-                        _scan['last_seen'] = time.monotonic()
-                    picked = 'Scanning'
-                    scanning = True
+                    # Commit rejected — hold No Result (do NOT restart SCAN).
+                    _lock_no_result(why='commit-rejected')
+                    picked = 'No Result'
+                    scanning = False
+                    pconf = 0.0
             # While 5s SCAN is running, HUD + overlay MUST say Scanning (not Clean).
             if scanning:
                 picked = 'Scanning'
@@ -7496,29 +7839,32 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 picked_done, peak_conf = _scan_egg(False, {}, '')
                 committed_now = False
                 if counting_category(picked_done):
-                    _commit_camera_detection(
+                    rid_done = _commit_camera_detection(
                         picked_done,
                         max(float(peak_conf or 0.0), float(SCAN_RESULT_CONF)),
                     )
-                    committed_now = True
-                # KEEP FOV visit locked after a result — unlocking here caused
-                # a second SCAN on the same egg when the oval flickered back.
+                    committed_now = bool(rid_done)
+                # NEVER unlock here — that restarted SCAN↔No Result on flicker.
                 if committed_now or _fov_egg_committed or _one_detection_lock:
                     _fov_visit_active = True
                     _fov_egg_committed = True
                     _one_detection_lock = True
-                    _fov_empty_since = now_miss
                 else:
-                    _unlock_egg_cycle(why='scan-miss-no-result')
+                    _lock_no_result(why='scan-miss-empty')
+                    picked = 'No Result'
+                    shown = 'No Result'
+                _fov_empty_since = now_miss
                 if now_miss >= _clean_hold_until and now_miss >= _reject_hold_until:
                     _egg_seen_sticky_until = 0.0
             elif _egg_lost >= max(int(EGG_LOST_GRACE) * 3, int(EGG_LOST_GRACE)):
-                print('[scan] egg gone mid-scan - cancelled', flush=True)
-                if not _one_detection_lock:
-                    _unlock_egg_cycle(why='scan-cancelled')
-                else:
+                print('[scan] egg gone mid-scan - cancel hold (no re-SCAN)', flush=True)
+                # Cancel unfinished SCAN but keep 1-detection lock if already graded;
+                # otherwise lock No Result so flicker cannot start a new loop.
+                if _one_detection_lock or _fov_egg_committed:
                     with _scan_lock:
                         _reset_scan()
+                else:
+                    _lock_no_result(why='scan-cancelled-gone')
                 _fov_empty_since = now_miss
                 if now_miss >= _clean_hold_until and now_miss >= _reject_hold_until:
                     _egg_seen_sticky_until = 0.0
@@ -7537,15 +7883,15 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
         if _fov_empty_since <= 0.0 and not unfinished:
             _fov_empty_since = now_miss
         empty_for = (now_miss - _fov_empty_since) if _fov_empty_since > 0.0 else 0.0
-        sustained_miss = _egg_lost >= EGG_LOST_GRACE
+        sustained_miss = _egg_lost >= max(3, min(EGG_LOST_GRACE, 6))
         # After a result, require a REAL empty pad — short clear re-scanned the same egg.
         clear_need = float(FOV_CLEAR_SEC)
         with _scan_lock:
             post_result = bool(_scan.get('decided') or _scan.get('committed'))
         if post_result or _fov_egg_committed or _one_detection_lock:
-            # After a grade, require configured empty-pad time (not a hardcoded pad).
+            # After grade + remove: unlock quickly so the next egg shows Scanning.
             clear_need = float(FOV_CLEAR_AFTER_RESULT_SEC)
-            sustained_miss = _egg_lost >= int(EGG_LOST_GRACE)
+            sustained_miss = _egg_lost >= max(2, min(4, int(EGG_LOST_GRACE)))
         # Never clear FOV mid-scan — wait until the SCAN window finishes.
         fov_clear = (
             sustained_miss
@@ -7566,8 +7912,9 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                 or bool(_fov_egg_committed)
                 or bool(_one_detection_lock)
             )
-            if was_visit:
+            if was_visit or post_result:
                 _unlock_egg_cycle(why='fov-clear')
+                _ready_for_next_egg = True
                 _set_live_hud(None, '', 0.0, 0)
                 if (now_miss - _fov_unlock_log_at) > 1.0:
                     _fov_unlock_log_at = now_miss
@@ -7736,8 +8083,10 @@ def grab_worker():
     """Keep live frames fresh: prefer CAM POST, LAN-pull :82 when age grows.
 
     Same-LAN :82 pull cuts ~1–2s tunnel lag. Short timeouts so an isolated
-    extender AP cannot wedge the worker.
+    extender AP cannot wedge the worker. Never long-blackout the CAM on
+    slow internet — LAN retry keeps cameraConnected alive.
     """
+    global _cam_lan_ok_at
     push_only = os.environ.get('CAM_PUSH_ONLY', '0').strip().lower() in (
         '1', 'true', 'yes',
     )
@@ -7778,7 +8127,7 @@ def grab_worker():
                         try:
                             r = pull_sess.get(
                                 jpg_url,
-                                timeout=(0.08, 0.18),
+                                timeout=(0.35, 1.80),
                                 headers={'Connection': 'close'},
                             )
                             body = r.content or b''
@@ -7795,22 +8144,24 @@ def grab_worker():
                             break
                     if not pulled:
                         miss_streak += 1
-                        # CAM :82 unreachable from this PC — stop hammering, trust tunnel push.
-                        if miss_streak >= 2:
-                            lan_cooldown_until = now + 30.0
+                        # Brief backoff only — never leave CAM "offline" for 30s.
+                        if miss_streak >= 3:
+                            lan_cooldown_until = now + 2.5
                             miss_streak = 0
                             if now - stale_log_at > 20.0:
                                 stale_log_at = now
                                 print(
-                                    '[worker] LAN :82 unreachable — tunnel push only 30s',
+                                    '[worker] LAN :82 miss — 2.5s backoff (keep retrying)',
                                     flush=True,
                                 )
+                    else:
+                        _cam_lan_ok_at = now
                     time.sleep(0.008 if pulled else 0.05)
                     continue
                 if raw_age >= 2.0 and now - stale_log_at > 8.0:
                     stale_log_at = now
                     print(
-                        f'[worker] CAM push age={raw_age:.1f}s (waiting for tunnel POST)',
+                        f'[worker] CAM push age={raw_age:.1f}s (LAN pull catch-up)',
                         flush=True,
                     )
                 time.sleep(0.02 if raw_age < 1.0 else 0.06)
@@ -7851,8 +8202,14 @@ def grab_worker():
             pulled = False
             urls = _grab_urls()
             ordered = urls[url_i % len(urls):] + urls[: url_i % len(urls)]
-            to_conn = 0.12 if raw_age < 1.0 else 0.18
-            to_read = 0.35 if raw_age < 1.0 else 0.55
+            # GC2145 soft-JPEG CAM is often busy encode/push — short timeouts
+            # (0.12/0.35) false-missed a live :82 that answers in ~1–2s.
+            if raw_age < 1.0:
+                to_conn, to_read = 0.25, 0.80
+            elif raw_age < 5.0:
+                to_conn, to_read = 0.40, 1.50
+            else:
+                to_conn, to_read = 0.60, 2.20
             for jpg_url in ordered[:2]:
                 if not jpg_url.startswith('http'):
                     continue
@@ -7877,17 +8234,22 @@ def grab_worker():
             if not pulled:
                 miss_streak += 1
                 url_i += 1
+                # Never black out LAN for long — slow internet ≠ CAM dead.
+                # Short cooldown only so we don't stampede :82.
                 if miss_streak >= 3:
-                    lan_cooldown_until = now + 45.0
+                    lan_cooldown_until = now + 1.2
                     miss_streak = 0
-                    print(
-                        '[worker] LAN :82 unreachable — 45s tunnel-only '
-                        '(stops motion lag from pull timeouts)',
-                        flush=True,
-                    )
-                if miss_streak in (1, 2) or miss_streak % 12 == 0:
+                    if now - stale_log_at > 12.0:
+                        stale_log_at = now
+                        print(
+                            '[worker] LAN :82 miss — 1.2s backoff then retry '
+                            '(keep CAM online)',
+                            flush=True,
+                        )
+                if miss_streak in (1, 2) or miss_streak % 6 == 0:
                     _discover_cam_async()
             else:
+                _cam_lan_ok_at = now
                 url_i = 0
                 lan_cooldown_until = 0.0
             if now - stale_log_at > 8.0:
@@ -7897,7 +8259,7 @@ def grab_worker():
                     f'(LAN pull={"ok" if pulled else "miss"})',
                     flush=True,
                 )
-            time.sleep(0.012 if pulled else (0.03 if raw_age < 1.5 else 0.08))
+            time.sleep(0.008 if pulled else (0.04 if raw_age < 1.5 else 0.10))
         except Exception as exc:
             print(f'[worker] grab_worker recovered: {exc}', flush=True)
             time.sleep(0.5)
@@ -7925,6 +8287,7 @@ _motion_slim_pending_seq = 0
 def _publish_view(raw: bytes, seq: int | None = None, paint: bool = False) -> None:
     """Publish live JPEG (painted track/SCAN when paint=True)."""
     global _view_jpeg, _view_seq, _view_at, _stream_tick
+    global _motion_jpeg, _motion_seq, _motion_at
     if not raw or raw[:2] != b'\xff\xd8':
         return
     # Motion path publishes raw via _motion_jpeg; painted still updates _view_jpeg.
@@ -7937,6 +8300,7 @@ def _publish_view(raw: bytes, seq: int | None = None, paint: bool = False) -> No
                     _stream_tick += 1
                     _frame_cond.notify_all()
                 return
+    now = time.monotonic()
     with _view_lock:
         # Painted frames must replace raw even for the same CAM seq.
         if seq is not None and (not paint) and seq < _view_seq:
@@ -7946,7 +8310,15 @@ def _publish_view(raw: bytes, seq: int | None = None, paint: bool = False) -> No
             _view_seq = max(int(seq), int(_view_seq))
         else:
             _view_seq += 1
-        _view_at = time.monotonic()
+        _view_at = now
+    # Feed MJPEG the painted oval so tracker stays on the moving egg (full FOV).
+    if paint:
+        with _motion_lock:
+            out_seq = int(seq) if seq is not None else int(_motion_seq) + 1
+            if out_seq >= _motion_seq:
+                _motion_jpeg = raw
+                _motion_seq = out_seq
+                _motion_at = now
     with _frame_cond:
         _stream_tick += 1
         _frame_cond.notify_all()
@@ -8191,6 +8563,161 @@ def _maybe_zoom_jpeg(jpg: bytes) -> bytes:
         return jpg
 
 
+def _follow_egg_view_bgr(frame, box):
+    """Digital pan/zoom so the moving egg stays near the center of Live view.
+
+    Returns (view_bgr, box_in_view). Detect still uses the uncropped frame.
+    """
+    if frame is None or getattr(frame, 'size', 0) == 0 or box is None:
+        return frame, box
+    try:
+        h, w = frame.shape[:2]
+        if h < 40 or w < 40:
+            return frame, box
+        cx, cy = _box_center(box)
+        with _track_lock:
+            vx = float(_track.get('vx') or 0.0)
+            vy = float(_track.get('vy') or 0.0)
+        speed = (vx * vx + vy * vy) ** 0.5
+        lead = float(LIVE_FOLLOW_LEAD)
+        if speed >= 5.0:
+            lead += 0.75
+        cx += vx * lead
+        cy += vy * lead
+        keep = float(LIVE_FOLLOW_KEEP)
+        # Never dig into a heavy crop — that upscales mush and feels laggy.
+        if keep >= 0.98:
+            return frame, box
+        cw = max(64, int(round(w * keep)))
+        ch = max(64, int(round(h * keep)))
+        cw = min(cw, w)
+        ch = min(ch, h)
+        x1 = int(round(cx - cw / 2.0))
+        y1 = int(round(cy - ch / 2.0))
+        x1 = max(0, min(w - cw, x1))
+        y1 = max(0, min(h - ch, y1))
+        crop = frame[y1:y1 + ch, x1:x1 + cw]
+        if crop is None or getattr(crop, 'size', 0) == 0:
+            return frame, box
+        view = cv2.resize(crop, (w, h), interpolation=cv2.INTER_LINEAR)
+        sx = w / float(cw)
+        sy = h / float(ch)
+        mapped = (
+            (float(box[0]) - x1) * sx,
+            (float(box[1]) - y1) * sy,
+            (float(box[2]) - x1) * sx,
+            (float(box[3]) - y1) * sy,
+        )
+        return view, mapped
+    except Exception:
+        return frame, box
+
+
+def _live_follow_box():
+    """Freshest egg box for digital follow (tracker first — HUD can lag)."""
+    with _track_lock:
+        if bool(_track.get('confirmed')) and _track.get('box') is not None:
+            return tuple(float(v) for v in _track['box'])
+    with _hud_lock:
+        if _hud_box is not None:
+            return tuple(float(v) for v in _hud_box)
+    return None
+
+
+def _motion_follow_jpeg(jpg: bytes) -> bytes:
+    """Build the Live MJPEG frame that pans with the moving egg + tracker oval."""
+    if not LIVE_FOLLOW_EGG:
+        return jpg
+    if not jpg or len(jpg) < 200 or jpg[:2] != b'\xff\xd8':
+        return jpg
+    box = _live_follow_box()
+    if box is None:
+        return jpg
+    try:
+        fr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if fr is None or getattr(fr, 'size', 0) == 0:
+            return jpg
+        # Predict 1 step beyond tracker so rolling eggs stay centered.
+        coast = _hud_coast_box(box) or box
+        view, mapped = _follow_egg_view_bgr(fr, coast)
+        with _hud_lock:
+            label = str(_hud_label or '') or 'Scanning'
+            conf = float(_hud_conf or 0.0)
+            tid = int(_hud_id or 0)
+        # Light oval only — full overlay decode path was a major Live lag source.
+        try:
+            x1, y1, x2, y2 = [int(round(v)) for v in mapped]
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            rx = max(8, int(round((x2 - x1) * 0.46)))
+            ry = max(8, int(round((y2 - y1) * 0.46)))
+            cv2.ellipse(view, (cx, cy), (rx, ry), 0, 0, 360, (0, 220, 80), 2, cv2.LINE_AA)
+            if label:
+                cv2.putText(
+                    view, label[:18], (max(8, cx - 40), max(24, cy - ry - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 80), 2, cv2.LINE_AA,
+                )
+        except Exception:
+            pass
+        ok, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        return buf.tobytes() if ok else jpg
+    except Exception:
+        return jpg
+
+
+_follow_lock = threading.Lock()
+_follow_busy = False
+_follow_pending: bytes | None = None
+_follow_pending_seq = 0
+
+
+def _build_follow_motion(jpg: bytes, seq: int) -> None:
+    """Async egg-follow — drop intermediates so Live pans with the newest egg."""
+    global _motion_jpeg, _motion_seq, _motion_at, _stream_tick
+    global _follow_busy, _follow_pending, _follow_pending_seq
+    cur_jpg = jpg
+    cur_seq = seq
+    while True:
+        try:
+            motion = _motion_follow_jpeg(cur_jpg)
+            now = time.monotonic()
+            with _motion_lock:
+                if cur_seq >= _motion_seq:
+                    _motion_jpeg = motion
+                    _motion_seq = cur_seq
+                    _motion_at = now
+            with _frame_cond:
+                _stream_tick += 1
+                _frame_cond.notify_all()
+        except Exception as exc:
+            print(f'[live] follow motion fail: {exc}', flush=True)
+        with _follow_lock:
+            if _follow_pending is not None:
+                cur_jpg = _follow_pending
+                cur_seq = int(_follow_pending_seq)
+                _follow_pending = None
+                continue
+            _follow_busy = False
+            return
+
+
+def _queue_follow_motion(jpg: bytes, seq: int) -> None:
+    """Latest-wins follow queue — never block CAM store on decode/crop."""
+    global _follow_busy, _follow_pending, _follow_pending_seq
+    with _follow_lock:
+        if _follow_busy:
+            _follow_pending = jpg
+            _follow_pending_seq = seq
+            return
+        _follow_busy = True
+    threading.Thread(
+        target=_build_follow_motion,
+        args=(jpg, seq),
+        name='live-follow',
+        daemon=True,
+    ).start()
+
+
 # Live UI preview — keep natural look; avoid heavy upscale (motion lag).
 # Full raw still feeds YOLO; this path is for /live.jpg humans.
 _LIVE_PREVIEW_MAX_EDGE = int(os.environ.get('LIVE_PREVIEW_MAX_EDGE', '640'))
@@ -8211,7 +8738,7 @@ def _soft_live_contrast(frame):
         if abs(a - 1.0) < 0.01 and b == 0:
             return frame  # no filter — real CAM JPEG
         # Allow brighten (alpha>1) for dark rooms; clamp sane range.
-        return cv2.convertScaleAbs(frame, alpha=max(0.70, min(2.80, a)), beta=max(-20, min(60, b)))
+        return cv2.convertScaleAbs(frame, alpha=max(0.30, min(2.80, a)), beta=max(-20, min(60, b)))
     except Exception:
         return frame
 
@@ -8303,10 +8830,58 @@ def _deblur_for_view(frame):
         return frame
 
 
+def _shell_detail_for_view(frame):
+    """Reveal the real shell on Live without faking resolution.
+
+    The GC2145 gives us only 320x240 soft JPEG, so the useful fix is local
+    contrast + controlled sharpening, not an upscale that invents detail.
+    Glare compression is applied AFTER the brightness gain: applying it before
+    gain just clips the LED core back to white and hides cracks/dirt again.
+    """
+    if frame is None or getattr(frame, 'size', 0) == 0:
+        return frame
+    try:
+        base = cv2.GaussianBlur(frame, (0, 0), 0.55)
+        sharp = cv2.addWeighted(frame, 1.32, base, -0.32, 0)
+        lab = cv2.cvtColor(sharp, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(6, 6))
+        l2 = clahe.apply(l_ch)
+        out = cv2.cvtColor(cv2.merge([l2, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+
+        # Brightness gain in float lightness (no premature 255 clipping).
+        try:
+            gain = max(0.30, min(2.80, float(LIVE_DARKEN_ALPHA)))
+            bias = max(-20, min(60, int(LIVE_DARKEN_BETA)))
+        except (TypeError, ValueError):
+            gain, bias = 1.0, 0
+
+        lab2 = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        lf = lab2[:, :, 0].astype(np.float32) * gain + float(bias)
+
+        # Adaptive specular knee: stronger when a large area is blown out.
+        blown = float((lf >= 225.0).mean())
+        if blown >= 0.06:
+            knee = max(140.0, LIVE_GLARE_KNEE - 8.0)
+            strength = max(0.05, min(0.60, LIVE_GLARE_STRENGTH))
+        else:
+            knee = LIVE_GLARE_KNEE + 25.0
+            strength = max(0.05, min(0.60, LIVE_GLARE_STRENGTH + 0.15))
+        hot = lf > knee
+        if hot.any():
+            lf[hot] = knee + (lf[hot] - knee) * strength
+        lab2[:, :, 0] = np.clip(lf, 0.0, 255.0).astype(np.uint8)
+        return cv2.cvtColor(lab2, cv2.COLOR_LAB2BGR)
+    except Exception:
+        return frame
+
+
 def _clarity_for_view(frame):
     """Live Camera display path. Raw mode = untouched CAM pixels."""
     if frame is None or getattr(frame, 'size', 0) == 0:
         return frame
+    if LIVE_SHELL_DETAIL:
+        return _shell_detail_for_view(frame)
     if LIVE_RAW_ONLY:
         return frame
     return _soft_live_contrast(_deblur_for_view(frame))
@@ -8491,12 +9066,18 @@ def _hud_coast_box(box):
     with _track_lock:
         vx = float(_track.get('vx') or 0.0)
         vy = float(_track.get('vy') or 0.0)
-    # One-frame coast — keeps oval on a running belt egg.
+    speed = (vx * vx + vy * vy) ** 0.5
+    # Rolling eggs need more lead or the oval trails behind.
+    lead = float(LIVE_FOLLOW_LEAD)
+    if speed >= 5.0:
+        lead += 1.5
+    elif speed >= 2.5:
+        lead += 0.75
     return (
-        float(box[0]) + vx,
-        float(box[1]) + vy,
-        float(box[2]) + vx,
-        float(box[3]) + vy,
+        float(box[0]) + vx * lead,
+        float(box[1]) + vy * lead,
+        float(box[2]) + vx * lead,
+        float(box[3]) + vy * lead,
     )
 
 
@@ -8525,6 +9106,10 @@ def _paint_hud_worker() -> None:
             fr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
             if fr is None or getattr(fr, 'size', 0) == 0:
                 continue
+            if LIVE_SHELL_DETAIL:
+                # Same shell detail as MJPEG, so the tracker oval sits on the
+                # shell humans actually see (detection still uses raw bytes).
+                fr = _shell_detail_for_view(fr)
             # Paint on raw CAM size — clarity upscale here lagged the oval badly.
             coast = _hud_coast_box(box)
             use_box = coast or box
@@ -8571,8 +9156,8 @@ def _queue_hud_paint(jpg: bytes, seq: int) -> None:
 
 
 def _slim_motion_bytes(jpg: bytes) -> bytes:
-    """Motion JPEG. LIVE_RAW_ONLY = pass-through ESP32 bytes (no resize/filter)."""
-    if LIVE_RAW_ONLY:
+    """Motion JPEG. Raw pass-through unless Live shell detail is enabled."""
+    if LIVE_RAW_ONLY and not LIVE_SHELL_DETAIL:
         return jpg
     try:
         fr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -8699,7 +9284,7 @@ def _store_live_jpeg(jpg: bytes) -> None:
     global _motion_jpeg, _motion_seq, _motion_at
     if not jpg or len(jpg) < 200 or jpg[:2] != b'\xff\xd8':
         return
-    # Hot path: EOI only — no OpenCV, no paint (classify owns oval).
+    # Hot path: EOI only for detect FOV — follow crop is display-only.
     _sane_tick += 1
     if not _jpeg_frame_sane(jpg, deep=False):
         return
@@ -8717,19 +9302,34 @@ def _store_live_jpeg(jpg: bytes) -> None:
         seq = _raw_seq
         _stream_tick += 1
         _frame_cond.notify_all()
-    # Raw into motion immediately — Live follows the hand.
+    # Publish raw first so MJPEG never waits on follow decode/crop.
     with _motion_lock:
-        _motion_jpeg = jpg
-        _motion_seq = seq
-        _motion_at = now
-    if LIVE_RAW_ONLY:
-        # Stock ESP32 picture — no deblur / contrast / upscale re-encode.
+        if not LIVE_FOLLOW_EGG or _live_follow_box() is None:
+            _motion_jpeg = jpg
+            _motion_seq = seq
+            _motion_at = now
+    if LIVE_FOLLOW_EGG:
+        _queue_follow_motion(jpg, seq)
+    if LIVE_RAW_ONLY and not LIVE_SHELL_DETAIL:
+        # Stock ESP32 picture for detect/preview; motion may be egg-follow view.
         with _raw_lock:
             _preview = jpg
             _preview_at = now
         if seq == 1 or seq % 80 == 0:
             print(
-                f'[live] RAW JPEG {len(jpg)}B seq={seq} zoom={LIVE_ZOOM_PCT:.0f}%',
+                f'[live] RAW JPEG {len(jpg)}B seq={seq} zoom={LIVE_ZOOM_PCT:.0f}% '
+                f'follow={"on" if LIVE_FOLLOW_EGG else "off"}',
+                flush=True,
+            )
+        return
+    if LIVE_RAW_ONLY and LIVE_SHELL_DETAIL:
+        # Keep raw for detection, but build the enhanced human stream in the
+        # background so MJPEG + /live.jpg show the real shell.
+        _queue_motion_slim(jpg, seq)
+        if seq == 1 or seq % 80 == 0:
+            print(
+                f'[live] SHELL detail JPEG {len(jpg)}B seq={seq} '
+                f'zoom={LIVE_ZOOM_PCT:.0f}%',
                 flush=True,
             )
         return
@@ -8852,19 +9452,14 @@ def cam_keepalive_worker():
             now = time.monotonic()
             with _raw_lock:
                 age = (now - _last_raw_at) if _last_raw_at else 999.0
-            if age < 10.0:
+            if age < 6.0:
                 continue
-            # Heartbeat path also sets rebootCam; reinforce here.
-            if age >= 14.0 and (now - _cam_reboot_sent_at) >= 40.0:
-                with _pending_cam_reboot_lock:
-                    _pending_cam_reboot = True
-                    _cam_reboot_sent_at = now
-                print(
-                    f'[cam] keep-alive: frameAge={age:.0f}s — queue rebootCam',
-                    flush=True,
-                )
+            if not CAM_SERIAL_WAKE:
+                continue
+            # Do not queue rebootCam — that restarted the CAM while the
+            # Cloudflare tunnel was still up.
             # Only pulse real CAM USB (FTDI/CH340). Never COM5 DevKit.
-            if age >= 22.0 and (now - last_serial_at) >= 55.0:
+            if age >= 12.0 and (now - last_serial_at) >= 30.0:
                 cams = _cam_serial_wake_ports()
                 if not cams:
                     if (now - last_no_cam_usb_log) >= 120.0:
@@ -8934,32 +9529,20 @@ def get_metrics():
     return JSONResponse(_public_metrics(), headers=_NO_STORE)
 
 
-@app.post('/api/discover-cam')
-@app.get('/api/discover-cam')
-def api_discover_cam():
-    """Force LAN scan for ESP32-CAM :81/:82 /jpg (DITO / current Wi-Fi)."""
-    _discover_cam_async()
-    return JSONResponse(
-        {'ok': True, 'scanning': True, 'streamUrl': ESP32_STREAM_URL},
-        headers=_NO_STORE,
-    )
-
-
-@app.post('/api/reboot-cam')
-def api_reboot_cam():
-    """Queue rebootCam on next CAM/DevKit heartbeat keep-alive."""
-    global _pending_cam_reboot, _cam_reboot_sent_at
-    with _pending_cam_reboot_lock:
-        _pending_cam_reboot = True
-        _cam_reboot_sent_at = time.monotonic()
-    return JSONResponse({'ok': True, 'queued': True}, headers=_NO_STORE)
-
-
 def _hardware_status_response(body: dict | None = None):
     global _pending_weight, _last_live_weight_at, _clean_hold_until, _reject_hold_until
-    global _cam_hb_jpg, _fov_egg_committed
+    global _cam_hb_jpg, _fov_egg_committed, _cam_sensor_info
     body = body or {}
     device = str(body.get('device') or 'ESP32-CAM')
+    if body.get('sensorPid'):
+        _cam_sensor_info = {
+            'pid': str(body.get('sensorPid')),
+            'name': str(body.get('sensorName') or 'unknown'),
+            'mode': str(body.get('sensorMode') or ''),
+            'frame': str(body.get('sensorFrame') or ''),
+            'softQ': body.get('softQ'),
+            'hwJpeg': body.get('hwJpeg'),
+        }
     status = str(body.get('status') or 'ONLINE').upper()
     stream_url = str(body.get('streamUrl') or '')
     jpg_url = str(body.get('jpgUrl') or '')
@@ -9031,24 +9614,9 @@ def _hardware_status_response(body: dict | None = None):
     if isinstance(raw_g, (int, float)):
         hb_g = correct_scale_grams(float(raw_g))
     now = time.monotonic()
-    # Soft-reboot when Live dies — keep CAM alive without thrashing every blip.
+    # Never ask the CAM to reboot from a heartbeat. Tunnel frames can be
+    # slow; a rebootCam flag was crashing the board while internet was up.
     reboot_cam = False
-    with _raw_lock:
-        frame_age = (now - _last_raw_at) if _last_raw_at else 999.0
-    with _cam_hb_jpg_lock:
-        hb_jpg = int(_cam_hb_jpg)
-    if (
-        'devkit' not in device.lower()
-        and frame_age >= 18.0
-        and (now - _cam_reboot_sent_at) >= 45.0
-    ):
-        with _pending_cam_reboot_lock:
-            reboot_cam = True
-            _cam_reboot_sent_at = now
-        print(
-            f'[cam] frameAge={frame_age:.0f}s jpg={hb_jpg} — cue soft reboot (keep-alive)',
-            flush=True,
-        )
     global _fov_egg_committed, _fov_visit_active, _scan_track_id, _scan_anchor_box
     global _one_detection_lock
     # GATE cues: after a camera decision, hold eggSeen+clean/reject for GATE_HOLD_SEC
@@ -9182,8 +9750,11 @@ def _hardware_status_response(body: dict | None = None):
         'servoTest': servo_test,
         'rebootCam': reboot_cam,
     }
-    # Never stream changing aec over HB — host aec steps blinked Live.
-    # CAM runs fixed exposure; Serial "aecNN" / boot value owns it.
+    # Soft JPEG GC2145: onboard adapt is disabled — CAM only brightens when
+    # HB carries "aec". Without this, Live stuck black and SCAN never started.
+    aec_v = _pending_cam_aec()
+    if aec_v is not None:
+        cam_out['aec'] = int(aec_v)
     return cam_out
 
 
@@ -9439,52 +10010,10 @@ def api_gate_force(request: Request, side: str = 'clean', sec: float = 20.0):
     return _force_gate_cue(side, sec)
 
 
-@app.api_route('/api/servo-test', methods=['POST', 'GET'])
-def api_servo_test():
-    """Queue one servo push; ESP runs it on the next heartbeat."""
-    global _pending_servo_test
-    with _pending_servo_lock:
-        _pending_servo_test = True
-    print('[servo] test requested — waiting for ESP heartbeat', flush=True)
-    return {'ok': True, 'queued': True, 'hint': 'ESP moves on next heartbeat (~2s)'}
-
-
-@app.post('/api/station-selftest')
-def api_station_selftest(request: Request):
-    """Local check: camera Clean count → same-egg weight attach (no hardware)."""
-    if not _direct_lan_control(request):
-        return JSONResponse({'error': 'private LAN only'}, status_code=403)
-    # Clear any stuck open pipe so the test is clean.
-    with _egg_pipe_lock:
-        _egg_pipe['id'] = ''
-        _egg_pipe['awaiting_weight'] = False
-    rid = _commit_camera_detection('Clean Egg', 90.0)
-    if not rid:
-        return {'ok': False, 'error': 'camera commit failed'}
-    linked = _attach_scale_to_camera_egg(
-        55.0, 'medium', measurement_status='simulated', device_id='selftest',
-    )
-    crack = _commit_camera_detection('Crack Egg', 88.0)
-    return {
-        'ok': True,
-        'cleanEggId': rid,
-        'weightLinkedId': linked,
-        'weightLinked': linked == rid,
-        'crackEggId': crack,
-        'goodEggs': metrics.get('goodEggs'),
-        'crackedEggs': metrics.get('crackedEggs'),
-        'dirtyEggs': metrics.get('dirtyEggs'),
-        'hardwareOnline': _hardware_online(),
-        'camConnected': bool(metrics.get('connected')),
-        'hint': (
-            'Software path OK. Power ESP32-CAM + DevKit on same Wi-Fi; '
-            'flash EGG_DEVKIT 0=CAM, 1=DevKit.'
-        ),
-    }
-
-
 @app.api_route('/api/status', methods=['GET', 'POST'])
 async def api_status(request: Request):
+    # GET must stay lightweight (live-status + gate cues). POST is the
+    # DevKit/CAM heartbeat and may do more work off the event loop.
     if request.method == 'POST':
         global _last_hardware_ip
         try:
@@ -9500,15 +10029,34 @@ async def api_status(request: Request):
                     body['_peerIp'] = peer
         except Exception:
             pass
-        return _hardware_status_response(body if isinstance(body, dict) else {})
-    payload = _public_metrics()
-    return {
-        'connected': payload['connected'],
-        'hardwareOnline': payload['hardwareOnline'],
-        'status': payload['status'],
-        'lastLabel': payload['lastLabel'],
-        'lastConfidence': payload['lastConfidence'],
-    }
+        return await asyncio.to_thread(
+            _hardware_status_response, body if isinstance(body, dict) else {}
+        )
+
+    def _fast_get_status() -> dict:
+        cue = _gate_cue_dict()
+        live = _live_status_dict()
+        return {
+            'ok': True,
+            'connected': live.get('connected'),
+            'hardwareOnline': live.get('hardwareOnline'),
+            'status': live.get('label') or metrics.get('status'),
+            'lastLabel': live.get('label'),
+            'lastConfidence': live.get('confidence', 0),
+            'scanning': bool(live.get('scanning') or cue.get('scanning')),
+            'eggSeen': bool(
+                live.get('eggSeen') or cue.get('eggSeen') or _egg_in_view
+            ),
+            'cameraConnected': live.get('cameraConnected', False),
+            'frameAgeMs': live.get('frameAgeMs', 9999),
+            'cleanEgg': bool(cue.get('cleanEgg')),
+            'rejectEgg': bool(cue.get('rejectEgg')),
+            'dirtyEgg': bool(cue.get('dirtyEgg')),
+            'weighArm': bool(cue.get('weighArm')),
+            'gateSeq': int(cue.get('gateSeq') or 0),
+        }
+
+    return await asyncio.to_thread(_fast_get_status)
 
 
 @app.api_route('/api/inspect', methods=['GET', 'POST'])
@@ -9619,12 +10167,6 @@ def get_records():
     """Return the last MAX_RECORDS confirmed detections in reverse-chronological
     order (newest first), skipping 'Empty Model' and low-confidence frames."""
     return JSONResponse(list(reversed(detection_records)), headers=_NO_STORE)
-
-
-@app.get('/api/sorted-ledger')
-def get_sorted_ledger():
-    """Day ledger for Admin / Worker / Sales — eggs + trays by size."""
-    return JSONResponse(_sorted_ledger_from_records(), headers=_NO_STORE)
 
 
 def _merge_detection_rows(incoming: list) -> int:
@@ -9759,20 +10301,6 @@ async def api_egg_records(request: Request):
     return JSONResponse(payload, status_code=code)
 
 
-@app.get('/api/egg-sync')
-def api_egg_sync():
-    store = get_store()
-    counts = store.counts()
-    online = bool(store.internet())
-    return {
-        'pending': counts['pending'],
-        'synced': counts['synced'],
-        'online': online,
-        'backend': 'firestore',
-        'records': store.recent(),
-    }
-
-
 @app.get('/health')
 async def get_health():
     # Stay on the event loop — never touch _public_metrics / threadpool.
@@ -9782,7 +10310,13 @@ async def get_health():
         raw_at = _last_raw_at
         has_raw = bool(_last_raw)
     frame_age = (now - raw_at) if raw_at else 999.0
-    cam = bool(has_raw and frame_age <= LIVE_VIEW_MAX_AGE_SEC)
+    frame_live = bool(has_raw and frame_age <= LIVE_VIEW_MAX_AGE_SEC)
+    lan_recent = bool(_cam_lan_ok_at and (now - _cam_lan_ok_at) <= 30.0)
+    cam = bool(
+        frame_live
+        or (has_raw and frame_age <= LIVE_VIEW_HOLD_SEC)
+        or lan_recent
+    )
     hw = _hardware_online()
     return {
         'backend': 'ready',
@@ -9790,8 +10324,9 @@ async def get_health():
         'connected': cam,
         'cameraConnected': cam,
         'hardwareOnline': hw,
-        'frameLive': cam,
-        'frameAgeMs': int(round(min(frame_age, 99.0) * 1000)),
+        'frameLive': frame_live,
+        'frameAgeMs': int(round(min(frame_age, 999.0) * 1000)),
+        'sensor': dict(_cam_sensor_info),
         'modelsReady': _quality_models_ready(),
         'status': (
             'Running'
@@ -9834,7 +10369,7 @@ def _placeholder_jpeg():
         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 196, 190), 1, cv2.LINE_AA,
     )
     cv2.putText(
-        img, "Power CAM + join DITO_8A9DA9", (42, 150),
+        img, "Power CAM + same WiFi as farm PC", (28, 150),
         cv2.FONT_HERSHEY_SIMPLEX, 0.48, (160, 156, 150), 1, cv2.LINE_AA,
     )
     ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
@@ -9906,10 +10441,10 @@ _pull_at = 0.0
 
 def _pull_cam_jpeg_once() -> bytes:
     """One still from the CAM. Serialized so /watch + grab_worker do not stampede :82."""
-    global _pull_at
+    global _pull_at, _cam_lan_ok_at
     now = time.monotonic()
     # Prefer cached CAM-push frames; only pull when cache is cold.
-    if now - _pull_at < 0.70:
+    if now - _pull_at < 0.35:
         with _raw_lock:
             return _last_raw or b''
     if not _pull_lock.acquire(blocking=False):
@@ -9919,9 +10454,10 @@ def _pull_cam_jpeg_once() -> bytes:
         _pull_at = time.monotonic()
         url = _cam_jpg_url()
         # Short timeouts — unreachable LAN CAM must not block grab_worker.
-        r = _jpg_session.get(url, timeout=(0.4, 0.8), headers={'Connection': 'close'})
+        r = _jpg_session.get(url, timeout=(0.35, 0.9), headers={'Connection': 'close'})
         if r.status_code == 200 and len(r.content) >= 200 and r.content[:2] == b'\xff\xd8':
             _store_live_jpeg(r.content)
+            _cam_lan_ok_at = time.monotonic()
             return r.content
     except Exception:
         pass
@@ -9931,19 +10467,15 @@ def _pull_cam_jpeg_once() -> bytes:
         return _last_raw or b''
 
 
-# Tunnel HTTPS from ESP32 is bursty on weak internet. LIVE badge uses a short
-# window; /live.jpg keeps the last real picture much longer so the UI does not
-# flash the "Waiting for internet camera" placeholder over a good frame.
-# Short LIVE window — old frames must not look like a live hand-in-view stream.
-# Realtime egg detect over tunnel: LIVE while frames arrive (~1–2 fps).
-# Do NOT clear the egg tracker from /live.jpg polls — UI hits this many times
-# per second and was wiping DETECTING between pushes.
-# Tunnel HTTPS frame gaps often exceed 3–4s — keep LIVE honest without flicker.
-# Allow brief CAM Wi‑Fi blips without flipping the UI to "offline"/black.
-LIVE_VIEW_MAX_AGE_SEC = 14.0
-LIVE_VIEW_HOLD_SEC = 60.0
+# Slow internet / Cloudflare must NEVER mark the CAM offline while LAN still
+# has (or recently had) frames. frameLive = fresh motion; cameraConnected holds
+# much longer and prefer last JPEG over the "ESP32-CAM offline" placeholder.
+LIVE_VIEW_MAX_AGE_SEC = float(os.environ.get('LIVE_VIEW_MAX_AGE_SEC', '45'))
+LIVE_VIEW_HOLD_SEC = float(os.environ.get('LIVE_VIEW_HOLD_SEC', '12'))  # was 900 — hid real CAM drops
 # Only drop track when the CAM stream is truly gone (not a short tunnel gap).
-TRACK_STALE_CLEAR_SEC = 12.0
+TRACK_STALE_CLEAR_SEC = float(os.environ.get('TRACK_STALE_CLEAR_SEC', '60'))
+# Last time LAN :82 pull succeeded (monotonic).
+_cam_lan_ok_at = 0.0
 
 
 def _latest_view_jpeg(
@@ -9979,35 +10511,32 @@ def _latest_view_jpeg(
     raw_age = (now - raw_at) if raw_at else 999.0
 
     candidates: list[tuple[float, bytes]] = []
-    # When a tracker HUD is active, prefer the painted overlay so Clean/Dirty/Crack
-    # lines do not flicker against bare raw frames.
+    # Motion first: always offer the freshest raw/motion JPEG.
+    # Painted HUD is only preferred when it is nearly as fresh — otherwise the
+    # overlay path lagged 0.5–1s behind the belt and Live looked sticky.
+    if has_raw and raw and raw[:2] == b'\xff\xd8' and raw_age <= LIVE_VIEW_MAX_AGE_SEC:
+        # With shell detail on, raw is only a fallback — the enhanced motion
+        # frame is a fraction of a second older but shows the real shell.
+        candidates.append((raw_age + (0.30 if LIVE_SHELL_DETAIL else 0.0), raw))
+    if motion and motion[:2] == b'\xff\xd8' and motion_age <= LIVE_VIEW_MAX_AGE_SEC:
+        candidates.append((motion_age, motion))
+    if (
+        not LIVE_RAW_ONLY
+        and preview
+        and len(preview) >= 800
+        and preview[:2] == b'\xff\xd8'
+        and preview_age <= LIVE_VIEW_MAX_AGE_SEC
+    ):
+        candidates.append((preview_age, preview))
     if (
         has_hud
         and painted
         and painted[:2] == b'\xff\xd8'
-        and painted_age <= 0.85
+        and painted_age <= 0.70
+        and painted_age <= (raw_age + 0.20)
     ):
-        candidates.append((max(0.0, painted_age - 0.15), painted))
-    elif LIVE_RAW_ONLY:
-        if has_raw and raw and raw[:2] == b'\xff\xd8' and raw_age <= LIVE_VIEW_MAX_AGE_SEC:
-            candidates.append((raw_age, raw))
-        elif motion and motion[:2] == b'\xff\xd8' and motion_age <= LIVE_VIEW_MAX_AGE_SEC:
-            candidates.append((motion_age, motion))
-    else:
-        if (
-            preview
-            and len(preview) >= 800
-            and preview[:2] == b'\xff\xd8'
-            and preview_age <= LIVE_VIEW_MAX_AGE_SEC
-        ):
-            candidates.append((preview_age, preview))
-        elif (
-            has_raw
-            and raw
-            and raw[:2] == b'\xff\xd8'
-            and raw_age <= LIVE_VIEW_MAX_AGE_SEC
-        ):
-            candidates.append((raw_age, raw))
+        # Prefer painted tracker oval so SCAN follows the moving egg on Live.
+        candidates.append((max(0.0, painted_age - 0.08), painted))
     # Fallback painted if somehow nothing else qualifies.
     if (
         not candidates
@@ -10072,81 +10601,6 @@ async def train_live_jpg():
             'Connection': 'close',
             'X-Egg-Frame': kind,
             'X-Frame-Age-Ms': str(age_ms),
-        },
-    )
-
-
-@app.get('/snapshot.jpg')
-@app.get('/api/detection-snapshot')
-def detection_snapshot_capture(request: Request):
-    """Capture annotated still used as detection evidence (tracker + class).
-
-    Query:
-      save=1 (default) write evidence JPEG under data/detection_snapshots/
-      save=0 return JPEG only (no disk write)
-    """
-    save = str(request.query_params.get('save', '1')).strip().lower() not in (
-        '0', 'false', 'no',
-    )
-    frame, box, label, conf, tid = _current_snapshot_inputs()
-    if frame is None or getattr(frame, 'size', 0) == 0:
-        return JSONResponse(
-            {'ok': False, 'error': 'No camera frame yet'},
-            status_code=503,
-        )
-    if save:
-        # Manual grab updates preview only — evidence files require a graded commit.
-        meta = _save_detection_snapshot(
-            label=label or 'SCAN',
-            confidence=conf,
-            box=box,
-            track_id=tid,
-            reason='manual',
-            frame=frame,
-            persist=False,
-        )
-        if not meta:
-            return JSONResponse(
-                {'ok': False, 'error': 'Snapshot encode/save failed'},
-                status_code=500,
-            )
-        path = Path(meta['path'])
-        data = path.read_bytes()
-        return Response(
-            content=data,
-            media_type='image/jpeg',
-            headers={
-                'Access-Control-Allow-Origin': '*',
-                'Cache-Control': 'no-store',
-                'X-Snapshot-File': meta.get('file', ''),
-                'X-Snapshot-Class': str(meta.get('class') or ''),
-                'X-Snapshot-Track': str(meta.get('trackId') or 0),
-                'Content-Disposition': f'inline; filename="{meta.get("file")}"',
-            },
-        )
-    with _hud_lock:
-        egg_poly = list(_hud_egg_poly) if _hud_egg_poly else None
-        crack_poly = list(_hud_crack_poly) if _hud_crack_poly else None
-        crack_box = _hud_crack_box
-        surface = str(_hud_surface or '')
-    painted = _overlay_live(
-        frame, label or 'SCAN', conf, None, box, tid,
-        egg_poly=egg_poly, crack_poly=crack_poly, surface=surface,
-        crack_box=crack_box,
-    )
-    if not painted:
-        return JSONResponse(
-            {'ok': False, 'error': 'Snapshot encode failed'},
-            status_code=500,
-        )
-    return Response(
-        content=painted,
-        media_type='image/jpeg',
-        headers={
-            'Access-Control-Allow-Origin': '*',
-            'Cache-Control': 'no-store',
-            'X-Snapshot-Class': _camera_label(label) or 'SCAN',
-            'X-Snapshot-Track': str(int(tid or 0)),
         },
     )
 
@@ -10225,7 +10679,6 @@ def latest_evidence_jpg():
 
 
 @app.get('/evidence/{name}')
-@app.get('/api/detection-snapshots/{name}')
 def detection_evidence_file(name: str):
     """Serve one per-egg evidence JPEG for the localhost snapshots page."""
     path = _safe_evidence_path(name)
@@ -11059,26 +11512,45 @@ _MJPEG_BOUNDARY = b'egglive'
 
 
 def _pick_live_stream_jpeg(raw: bytes, raw_seq: int, raw_at: float):
-    """Newest CAM bytes only — never wait on painted oval (that lagged motion)."""
+    """Prefer painted tracker oval when fresh; else motion/raw full FOV."""
     now = time.monotonic()
+    with _hud_lock:
+        has_hud = _hud_box is not None
+    with _view_lock:
+        painted = _view_jpeg
+        painted_at = float(_view_at or 0.0)
+        painted_seq = int(_view_seq or 0)
     with _motion_lock:
         motion = _motion_jpeg
         motion_seq = int(_motion_seq)
         motion_at = float(_motion_at)
     raw_age = (now - float(raw_at or 0.0)) if raw_at else 999.0
     motion_age = (now - motion_at) if motion_at else 999.0
-    # Raw wins for smooth conveyor. Oval HUD is separate /live.jpg paint path.
+    painted_age = (now - painted_at) if painted_at else 999.0
+    # Fresh painted oval = tracker locked on the egg (no digital zoom crop).
+    if (
+        has_hud
+        and painted
+        and painted[:2] == b'\xff\xd8'
+        and painted_age <= 0.45
+        and painted_age <= (raw_age + 0.12)
+    ):
+        return painted, int(painted_seq or raw_seq)
+    if motion and motion[:2] == b'\xff\xd8' and motion_age <= 1.5:
+        return motion, int(motion_seq or raw_seq)
     if raw and raw[:2] == b'\xff\xd8' and raw_age <= 2.0:
         return raw, int(raw_seq)
-    if motion and motion[:2] == b'\xff\xd8' and motion_age <= 2.0:
-        return motion, int(motion_seq or raw_seq)
     return b'', int(raw_seq)
 
 
 def _mjpeg_parts():
-    """Yield multipart MJPEG parts — one per new CAM/motion frame (low latency)."""
+    """Yield multipart MJPEG parts — latest frame only (~10 FPS), no backlog."""
     seen_seq = -1
     seen_tick = -1
+    last_yield = 0.0
+    # Cap browser push so clients never buffer a queue of old JPEGs (tunnel lag).
+    min_gap = float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.12'))
+    min_gap = max(0.08, min(0.30, min_gap))
     while True:
         with _frame_cond:
             if _raw_seq == seen_seq and _stream_tick == seen_tick:
@@ -11094,12 +11566,15 @@ def _mjpeg_parts():
             seen_seq = seq
             seen_tick = tick
             continue
-        # Skip duplicate bytes when slim replaces raw for the same CAM seq.
-        if out_seq == seen_seq and tick != seen_tick and seq == seen_seq:
-            # Allow slim upgrade for the same seq (smaller / clearer motion).
-            pass
+        now = time.monotonic()
+        # Drop intermediates when the client cannot keep up — always send newest later.
+        if last_yield and (now - last_yield) < min_gap:
+            seen_seq = max(seq, int(out_seq))
+            seen_tick = tick
+            continue
         seen_seq = max(seq, int(out_seq))
         seen_tick = tick
+        last_yield = now
         header = (
             b'--' + _MJPEG_BOUNDARY + b'\r\n'
             b'Content-Type: image/jpeg\r\n'
@@ -11140,29 +11615,34 @@ async def proxy_stream(request: Request):
     )
 
 
-@app.get('/live-status')
-def live_status():
+def _live_status_dict() -> dict:
+    """Sync HUD payload for Flutter /watch + threaded front door.
+
+    Must stay sync — front door used to call async live_status() and always
+    got {"ok":false}, so the UI stuck on "waiting egg" while CAM frames were live.
+    """
     now = time.monotonic()
     with _raw_lock:
         raw_at = _last_raw_at
         has_raw = bool(_last_raw)
-    # Real picture = fresh JPEG from CAM. Soft/QVGA frames can be ~2–6 KB —
-    # the old 8 KB gate falsely kept /watch on the placeholder forever.
-    with _raw_lock:
         raw_len = len(_last_raw) if _last_raw else 0
+        raw_ok = bool(_last_raw and _last_raw[:2] == b'\xff\xd8')
     frame_age = (now - raw_at) if raw_at else 999.0
     frame_live = (
         has_raw
         and raw_at > 0
         and frame_age < LIVE_VIEW_MAX_AGE_SEC
         and raw_len >= 800
-        and (not _last_raw or _last_raw[:2] == b'\xff\xd8')
+        and raw_ok
     )
     hb_live = _hardware_online()
-    # Realtime detect: only clear after a long CAM gap (not every /metrics poll).
-    if not frame_live and frame_age > TRACK_STALE_CLEAR_SEC:
-        _clear_tracker()
-    metrics['connected'] = bool(frame_live)
+    lan_recent = bool(_cam_lan_ok_at and (now - _cam_lan_ok_at) <= 30.0)
+    cam_online = bool(
+        frame_live
+        or (has_raw and frame_age <= LIVE_VIEW_HOLD_SEC)
+        or lan_recent
+    )
+    metrics['connected'] = bool(cam_online)
     egg_now = bool(_egg_in_view)
     with _track_lock:
         tracking = (
@@ -11173,17 +11653,14 @@ def live_status():
         )
         track_id = int(_track['id'] or 0) if tracking else 0
     scanning, scan_left = _scan_active()
-    _restore_pipe_from_pending()
-    pub = _public_metrics()
-    lab = str(pub.get('lastLabel') or metrics.get('lastLabel') or '')
+    with _egg_pipe_lock:
+        awaiting_weight = bool(_egg_pipe.get('awaiting_weight'))
+        pending_id = str(_egg_pipe.get('id') or '')
+        pipe_cam = str(_egg_pipe.get('camera') or '')
+    lab = str(metrics.get('lastLabel') or '')
     low = lab.lower().strip()
-    awaiting_weight = bool(pub.get('awaitingWeight'))
-    pending_id = str(pub.get('pendingEggId') or '')
-    pipe_cam = str(pub.get('pipeCamera') or '')
     quality = 'empty'
-    # Never show CLEAN/CRACK/DIRTY on empty wood — only while an egg is in view.
-    # NOTE: do not use "'scan' in low" — that matched "Waiting Scale" and stuck DETECTING.
-    # Active 5s SCAN always wins — including when a prior egg still awaits weight.
+    # Active SCAN wins — including when a prior egg still awaits weight.
     if scanning and (egg_now or tracking):
         quality = 'scanning'
         awaiting_weight = False
@@ -11209,7 +11686,6 @@ def live_status():
         quality = 'crack'
     else:
         quality = 'scanning'
-    # HUD label must match quality — never leave stale "Clean Egg" on empty belt.
     if quality == 'empty':
         shown_label = 'N/A'
     elif quality == 'scanning':
@@ -11226,9 +11702,10 @@ def live_status():
         'ok': True,
         'label': shown_label,
         'confidence': metrics.get('lastConfidence', 0) if quality != 'empty' else 0,
-        'connected': bool(frame_live),
+        'connected': bool(cam_online),
+        'cameraConnected': bool(cam_online),
         'frameLive': bool(frame_live),
-        'frameAgeMs': int(round(min(frame_age, 99.0) * 1000)),
+        'frameAgeMs': int(round(min(frame_age, 999.0) * 1000)),
         'hardwareOnline': bool(hb_live),
         'tracking': tracking,
         'trackId': track_id if tracking else 0,
@@ -11236,7 +11713,6 @@ def live_status():
         'scanning': bool(scanning),
         'scanLeft': float(scan_left),
         'scanTotal': float(SCAN_SEC),
-        # Same-origin path so workers.dev / phones never hit a LAN CAM IP.
         'cameraStream': '/stream',
         'goodEggs': int(metrics.get('goodEggs') or 0),
         'crackedEggs': int(metrics.get('crackedEggs') or 0),
@@ -11246,9 +11722,15 @@ def live_status():
         'awaitingWeight': awaiting_weight,
         'pendingEggId': pending_id,
         'pipeCamera': pipe_cam,
-        # Roboflow Test-compatible detections (x,y,width,height,confidence,class,...).
         'predictions': _copy_relay_predictions(),
+        'eggSeen': bool(egg_now or tracking or scanning),
     }
+
+
+@app.get('/live-status')
+async def live_status():
+    """Fast HUD for Flutter /watch — stay on the event loop (never block threadpool)."""
+    return JSONResponse(_live_status_dict(), headers=_NO_STORE)
 
 
 # Served from the threaded front door too — CF /watch must not wait on busy uvicorn.
@@ -11853,6 +12335,7 @@ def _front_health_bytes() -> bytes:
         'hardwareOnline': _hardware_online(),
         'frameLive': cam,
         'frameAgeMs': int(round(min(frame_age, 99.0) * 1000)),
+        'sensor': dict(_cam_sensor_info),
         'modelsReady': _quality_models_ready(),
         'status': (
             'Running'
@@ -11921,13 +12404,17 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
             return _is_private_ip(peer)
 
         def _send(self, code: int, body: bytes, headers: dict[str, str]) -> None:
-            self.send_response(code)
-            for key, val in headers.items():
-                self.send_header(key, val)
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            if body and self.command != 'HEAD':
-                self.wfile.write(body)
+            try:
+                self.send_response(code)
+                for key, val in headers.items():
+                    self.send_header(key, val)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                if body and self.command != 'HEAD':
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+                # Browser / cloudflared aborted mid-write — not a CAM fault.
+                return
 
         def _send_file(self, code: int, file_path: Path, headers: dict[str, str]) -> None:
             size = file_path.stat().st_size
@@ -12278,9 +12765,13 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 return
             if path == '/live-status':
                 try:
-                    body = json.dumps(live_status()).encode('utf-8')
-                except Exception:
-                    body = b'{"ok":false}'
+                    body = json.dumps(
+                        _live_status_dict(), separators=(',', ':'),
+                    ).encode('utf-8')
+                except Exception as exc:
+                    body = json.dumps({
+                        'ok': False, 'error': str(exc)[:120],
+                    }).encode('utf-8')
                 self._send(200, body, {
                     'Content-Type': 'application/json',
                     'Access-Control-Allow-Origin': '*',
@@ -12561,6 +13052,9 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 return
             if path in ('/api/status', '/status'):
                 # DevKit GATE cues must not wait on GIL-stuck uvicorn :8001.
+                # GET (or empty body) is a poll — never fake a CAM heartbeat
+                # (that path called _public_metrics and hung the UI/DevKit).
+                method = (self.command or 'GET').upper()
                 try:
                     length = int(self.headers.get('Content-Length') or 0)
                 except ValueError:
@@ -12574,10 +13068,35 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 if not isinstance(parsed, dict):
                     parsed = {}
                 try:
-                    payload = _hardware_status_response(parsed)
+                    if method == 'GET' or not parsed:
+                        cue = _gate_cue_dict()
+                        live = _live_status_dict()
+                        payload = {
+                            'ok': True,
+                            'connected': live.get('connected'),
+                            'hardwareOnline': live.get('hardwareOnline'),
+                            'status': live.get('label') or metrics.get('status'),
+                            'lastLabel': live.get('label'),
+                            'lastConfidence': live.get('confidence', 0),
+                            'scanning': bool(live.get('scanning') or cue.get('scanning')),
+                            'eggSeen': bool(
+                                live.get('eggSeen')
+                                or cue.get('eggSeen')
+                                or _egg_in_view
+                            ),
+                            'cameraConnected': live.get('cameraConnected'),
+                            'frameAgeMs': live.get('frameAgeMs', 9999),
+                            'cleanEgg': bool(cue.get('cleanEgg')),
+                            'rejectEgg': bool(cue.get('rejectEgg')),
+                            'dirtyEgg': bool(cue.get('dirtyEgg')),
+                            'weighArm': bool(cue.get('weighArm')),
+                            'gateSeq': int(cue.get('gateSeq') or 0),
+                        }
+                    else:
+                        payload = _hardware_status_response(parsed)
                 except Exception as exc:
                     payload = {'ok': False, 'error': str(exc)[:120]}
-                body = json.dumps(payload).encode('utf-8')
+                body = json.dumps(payload, separators=(',', ':')).encode('utf-8')
                 self._send(200, body, {
                     'Content-Type': 'application/json',
                     'Access-Control-Allow-Origin': '*',

@@ -38,12 +38,19 @@ $EnsureBat = Join-Path $cfDir 'ensure-egg-farm.bat'
 $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
 $lnkPath = Join-Path $startup 'Egg System Farm.lnk'
 $ws = New-Object -ComObject WScript.Shell
-$lnk = $ws.CreateShortcut($lnkPath)
-$lnk.TargetPath = $Launcher
-$lnk.WorkingDirectory = $cfDir
-$lnk.WindowStyle = 7
-$lnk.Description = 'Start Egg Farm backend + Cloudflare tunnel + watchdog'
-$lnk.Save()
+$lnkOk = $false
+try {
+  $lnk = $ws.CreateShortcut($lnkPath)
+  $lnk.TargetPath = $Launcher
+  $lnk.WorkingDirectory = $cfDir
+  $lnk.WindowStyle = 7
+  $lnk.Description = 'Start Egg Farm backend + Cloudflare tunnel + watchdog'
+  $lnk.Save()
+  $lnkOk = $true
+} catch {
+  Write-Host ("WARN: could not save startup shortcut: {0}" -f $_.Exception.Message)
+  Write-Host 'Run this script elevated (or allow writes to the Startup folder).'
+}
 
 # Use no-space bat paths in /TR — schtasks splits on spaces inside "c:\Egg System\...".
 $taskOk = $false
@@ -53,7 +60,7 @@ if ($LASTEXITCODE -eq 0) {
   $taskOk = $true
 } else {
   Write-Host ("WARN: ONLOGON task not created: {0}" -f ($out | Out-String).Trim())
-  Write-Host 'Startup shortcut still auto-runs at logon.'
+  if ($lnkOk) { Write-Host 'Startup shortcut still auto-runs at logon.' }
 }
 
 # Repeating keep-alive every 5 minutes via space-free bat launcher.
@@ -65,21 +72,33 @@ if (-not $ensureOk) {
 }
 
 Write-Host ''
-Write-Host 'Installed always-on farm:'
+Write-Host 'Auto-start install result:'
+Write-Host "  Launcher: $Launcher  (created)"
+if ($lnkOk) {
+  Write-Host "  Startup shortcut: $lnkPath  (created)"
+} else {
+  Write-Host "  Startup shortcut: FAILED - run elevated to install"
+}
 if ($taskOk) {
   Write-Host "  Scheduled task: $taskName  (ONLOGON)"
+} else {
+  Write-Host "  Scheduled task: $taskName  FAILED - run elevated"
 }
 if ($ensureOk) {
   Write-Host "  Scheduled task: $ensureTask  (every 5 min)"
+} else {
+  Write-Host "  Scheduled task: $ensureTask  FAILED - run elevated"
 }
-Write-Host "  Launcher: $Launcher"
-Write-Host "  Startup shortcut: $lnkPath"
 Write-Host ''
-Write-Host 'Farm starts at Windows sign-in and is re-checked every 5 minutes.'
+if ($lnkOk -or $taskOk -or $ensureOk) {
+  Write-Host 'Farm auto-start is partially installed. Run elevated for full coverage.'
+} else {
+  Write-Host 'Farm auto-start was NOT installed. Run elevated and retry.'
+}
 Write-Host 'UI:  https://egg-system.paghasianjustine.workers.dev'
 Write-Host ''
 Write-Host 'To remove later:'
-Write-Host "  Remove-Item `"$lnkPath`""
+if ($lnkOk) { Write-Host "  Remove-Item `"$lnkPath`"" }
 Write-Host "  Remove-Item `"$Launcher`""
 if ($taskOk) { Write-Host "  schtasks /Delete /F /TN $taskName" }
 if ($ensureOk) { Write-Host "  schtasks /Delete /F /TN $ensureTask" }

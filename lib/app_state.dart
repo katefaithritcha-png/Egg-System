@@ -15,6 +15,8 @@ import 'api_config.dart';
 import 'egg_record.dart';
 import 'egg_record_store.dart';
 import 'egg_sync_engine.dart';
+import 'app_theme.dart';
+import 'flutter_conversion.dart';
 import 'iot_egg_reading.dart';
 import 'offline_store.dart';
 import 'secure_session_store.dart';
@@ -421,23 +423,33 @@ class DemoUser {
     required this.assignedZone,
     this.phone,
     this.phoneMasked,
+    this.otpChannel = 'gmail',
     this.emailVerified = false,
     this.disabled = false,
     this.passwordChangedAt,
   });
 
   factory DemoUser.fromJson(Map<String, dynamic> json) {
-    final String email = json['email'] as String? ?? '';
+    final String email = '${json['email'] ?? ''}'.trim().toLowerCase();
+    final String channel =
+        '${json['otpChannel'] ?? 'gmail'}'.trim().toLowerCase();
+    final String? phoneRaw = json['phone']?.toString().trim();
+    final String? maskedRaw = json['phoneMasked']?.toString().trim();
+    final String? changedRaw = json['passwordChangedAt']?.toString().trim();
     return DemoUser(
-      name: json['name'] as String? ?? '',
+      name: '${json['name'] ?? ''}'.trim(),
       email: email,
-      role: roleForEmail(email, json['role'] as String?),
-      assignedZone: json['assignedZone'] as String? ?? 'Unassigned',
-      phone: json['phone'] as String?,
-      phoneMasked: json['phoneMasked'] as String?,
-      emailVerified: json['emailVerified'] as bool? ?? false,
-      disabled: json['disabled'] as bool? ?? false,
-      passwordChangedAt: json['passwordChangedAt'] as String?,
+      role: roleForEmail(email, json['role']?.toString()),
+      assignedZone: '${json['assignedZone'] ?? 'Unassigned'}'.trim().isEmpty
+          ? 'Unassigned'
+          : '${json['assignedZone'] ?? 'Unassigned'}'.trim(),
+      phone: (phoneRaw == null || phoneRaw.isEmpty) ? null : phoneRaw,
+      phoneMasked: (maskedRaw == null || maskedRaw.isEmpty) ? null : maskedRaw,
+      otpChannel: channel == 'sms' ? 'sms' : 'gmail',
+      emailVerified: json['emailVerified'] == true,
+      disabled: json['disabled'] == true,
+      passwordChangedAt:
+          (changedRaw == null || changedRaw.isEmpty) ? null : changedRaw,
     );
   }
 
@@ -448,6 +460,7 @@ class DemoUser {
         'assignedZone': assignedZone,
         'phone': phone,
         'phoneMasked': phoneMasked,
+        'otpChannel': otpChannel,
         'emailVerified': emailVerified,
         'disabled': disabled,
         'passwordChangedAt': passwordChangedAt,
@@ -459,9 +472,12 @@ class DemoUser {
   final String assignedZone;
   final String? phone;
   final String? phoneMasked;
+  final String otpChannel;
   final bool emailVerified;
   final bool disabled;
   final String? passwordChangedAt;
+
+  bool get usesSmsOtp => otpChannel == 'sms';
 
   DemoUser copyWith({
     String? name,
@@ -470,6 +486,7 @@ class DemoUser {
     String? assignedZone,
     String? phone,
     String? phoneMasked,
+    String? otpChannel,
     bool? emailVerified,
     bool? disabled,
     String? passwordChangedAt,
@@ -481,6 +498,7 @@ class DemoUser {
       assignedZone: assignedZone ?? this.assignedZone,
       phone: phone ?? this.phone,
       phoneMasked: phoneMasked ?? this.phoneMasked,
+      otpChannel: otpChannel ?? this.otpChannel,
       emailVerified: emailVerified ?? this.emailVerified,
       disabled: disabled ?? this.disabled,
       passwordChangedAt: passwordChangedAt ?? this.passwordChangedAt,
@@ -495,16 +513,23 @@ enum WorkerNotificationType { warning, success, info }
 class WorkerNotification {
   WorkerNotification({
     required this.id,
+    required this.title,
     required this.message,
     required this.type,
     required this.read,
+    required this.route,
+    this.actionLabel = 'Open',
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
   final String id;
+  final String title;
   final String message;
   final WorkerNotificationType type;
   bool read;
+  /// App route opened when the notification is tapped.
+  final String route;
+  final String actionLabel;
   final DateTime createdAt;
 }
 
@@ -736,6 +761,8 @@ class AppState extends ChangeNotifier {
   // Kept only in memory for email verify — never put passwords in route args.
   String? _pendingVerifyPassword;
 
+  final AppThemeController themeController = AppThemeController();
+
   void setPendingVerifyPassword(String? password) {
     _pendingVerifyPassword = password;
   }
@@ -876,8 +903,11 @@ class AppState extends ChangeNotifier {
     final List<WorkerNotification> next = <WorkerNotification>[];
     void addNote(
       String id,
+      String title,
       String message,
       WorkerNotificationType type, {
+      required String route,
+      String actionLabel = 'Open',
       bool actionable = false,
     }) {
       final bool wasRead = !actionable ||
@@ -895,9 +925,12 @@ class AppState extends ChangeNotifier {
       next.add(
         WorkerNotification(
           id: id,
+          title: title,
           message: message,
           type: type,
           read: wasRead,
+          route: route,
+          actionLabel: actionLabel,
           createdAt: seenAt,
         ),
       );
@@ -906,30 +939,43 @@ class AppState extends ChangeNotifier {
     if (!backendReachable) {
       addNote(
         'farm_offline',
+        'Farm offline',
         'Farm PC offline — start backend + tunnel for live inspection.',
         WorkerNotificationType.warning,
+        route: AppPaths.dashboard,
+        actionLabel: 'Open Home',
+        actionable: true,
       );
     } else if (!liveInspectionConnected) {
       addNote(
         'cam_waiting',
+        'Camera waiting',
         'Farm online. Waiting for ESP32-CAM — point at an egg to inspect.',
         WorkerNotificationType.info,
+        route: AppPaths.dashboard,
+        actionLabel: 'Open Live',
       );
     } else {
       final int dirty = _dirtyFromBoard;
       addNote(
         'live_running',
+        'Live inspection',
         'Live inspection running: Good $liveGoodEggs · Cracked $liveCrackedEggs'
             '${dirty > 0 ? ' · Dirty $dirty' : ''}.',
         WorkerNotificationType.success,
+        route: AppPaths.dashboard,
+        actionLabel: 'Open Live',
       );
     }
 
     if (liveCrackedEggs > 0) {
       addNote(
         'cracked_$liveCrackedEggs',
+        'Cracked eggs',
         '$liveCrackedEggs cracked egg(s) detected — check reject bin / QC.',
         WorkerNotificationType.warning,
+        route: isSales ? AppPaths.sales : AppPaths.production,
+        actionLabel: isSales ? 'Open Sales' : 'Open Production',
         actionable: true,
       );
     }
@@ -938,8 +984,11 @@ class AppState extends ChangeNotifier {
     if (dirtyCount > 0) {
       addNote(
         'dirty_$dirtyCount',
+        'Dirty eggs',
         '$dirtyCount dirty egg(s) detected — review quality divert.',
         WorkerNotificationType.warning,
+        route: isSales ? AppPaths.sales : AppPaths.production,
+        actionLabel: isSales ? 'Open Sales' : 'Open Production',
         actionable: true,
       );
     }
@@ -947,8 +996,11 @@ class AppState extends ChangeNotifier {
     if (isAdmin && lowStockCount > 0) {
       addNote(
         'low_stock_$lowStockCount',
+        'Low inventory',
         '$lowStockCount inventory item(s) are at or below threshold.',
         WorkerNotificationType.warning,
+        route: AppPaths.inventory,
+        actionLabel: 'Open Inventory',
         actionable: true,
       );
     }
@@ -956,8 +1008,11 @@ class AppState extends ChangeNotifier {
     if (isSales && lowStockCount > 0) {
       addNote(
         'sales_low_stock_$lowStockCount',
+        'Low tray stock',
         'Low tray stock on $lowStockCount item(s) — check with admin.',
         WorkerNotificationType.warning,
+        route: AppPaths.sales,
+        actionLabel: 'Open Sales',
         actionable: true,
       );
     }
@@ -1097,12 +1152,12 @@ class AppState extends ChangeNotifier {
     // LIVE badge = fresh JPEG only. Heartbeat-only must NOT turn LIVE green
     // (that showed "Connecting camera…" with a green LIVE label).
     final int frameAgeMs = (data['frameAgeMs'] as num?)?.toInt() ?? 99999;
-    // Match backend tunnel hold (~12s between HTTPS frame posts).
-    final bool frameFresh = data['frameLive'] == true || frameAgeMs < 12000;
-    final bool cameraConnected = data.containsKey('frameLive') ||
-            data.containsKey('frameAgeMs')
-        ? frameFresh
-        : (data['connected'] == true || data['cameraConnected'] == true);
+    // Keep CAM "online" through slow tunnel/internet — backend holds last frame.
+    final bool frameFresh = data['frameLive'] == true || frameAgeMs < 45000;
+    final bool cameraConnected = data['cameraConnected'] == true ||
+        data['connected'] == true ||
+        frameFresh ||
+        frameAgeMs < 180000;
     final bool live = cameraConnected;
     if (live) {
       _lastCameraLiveAt = DateTime.now();
@@ -1116,9 +1171,11 @@ class AppState extends ChangeNotifier {
       crackedEggs: data['crackedEggs'] as int? ?? liveCrackedEggs,
       dirtyEggs: data['dirtyEggs'] as int? ?? liveDirtyEggs,
       status: live
-          ? 'Camera online — waiting for egg'
+          ? (frameFresh
+              ? 'Camera online — waiting for egg'
+              : 'Camera online — holding last frame')
           : (hardwareOnline
-              ? 'ESP32 online — waiting for internet camera frames'
+              ? 'ESP32 online — waiting for camera LAN frames'
               : 'Farm PC is online. Waiting for ESP32-CAM heartbeat.'),
       lastLabel: data['lastLabel'] as String? ?? liveLastLabel,
       lastConfidence:
@@ -1255,7 +1312,8 @@ class AppState extends ChangeNotifier {
       final int frameAgeMs = (data['frameAgeMs'] as num?)?.toInt() ?? 99999;
       final bool frameFresh = data['frameLive'] == true ||
           data['cameraConnected'] == true ||
-          frameAgeMs < 12000;
+          data['connected'] == true ||
+          frameAgeMs < 180000;
       // LIVE badge = fresh picture only (not Wi-Fi heartbeat / sticky 45s).
       final bool live = frameFresh;
       if (live) {
@@ -1378,7 +1436,7 @@ class AppState extends ChangeNotifier {
             : (awaitingWeight
                 ? liveStatus
                 : (hardwareOnline
-                    ? 'ESP32 online — waiting for internet camera frames'
+                    ? 'ESP32 online — waiting for camera LAN frames'
                     : 'Farm PC is online. Waiting for ESP32-CAM heartbeat.')),
         lastLabel: nextLabel,
         lastConfidence:
@@ -2995,6 +3053,9 @@ class AppState extends ChangeNotifier {
 
   Future<void> restoreLocalSession() async {
     try {
+      await themeController.load();
+    } catch (_) {}
+    try {
       await _loadFarmFromDisk();
     } catch (_) {}
     try {
@@ -3011,9 +3072,9 @@ class AppState extends ChangeNotifier {
         return;
       }
       await _restoreOfflineSession(token, notify: false);
-      // Token alone used to leave the app stuck on /auth when the cached
-      // profile was missing (refresh / new browser). Recover via /auth/me.
-      if (_currentUser == null && !_isLocalSessionToken(token)) {
+      // Always re-validate with /auth/me on hard refresh so last_seen updates
+      // and a missing cached profile cannot leave the UI stuck on /auth.
+      if (!_isLocalSessionToken(token)) {
         try {
           backendBaseUrl = ApiConfig.apiBaseUrl;
           _authApi = AuthApi(baseUrl: backendBaseUrl);
@@ -3032,7 +3093,9 @@ class AppState extends ChangeNotifier {
             await SecureSessionStore.clear();
             _clearSession(notify: false);
           }
-        } catch (_) {}
+        } catch (_) {
+          // Keep offline-restored session if the farm is temporarily unreachable.
+        }
       }
     } catch (_) {}
   }
@@ -3201,6 +3264,15 @@ class AppState extends ChangeNotifier {
       final String api = ApiConfig.apiBaseUrl;
       backendBaseUrl = api;
       _authApi = AuthApi(baseUrl: api);
+      // Don't stall buttons on a fresh ping when we already know the farm is up.
+      if (backendReachable) {
+        unawaited(
+          OfflineStore.ping(api).then((bool ok) {
+            backendReachable = ok;
+          }),
+        );
+        return true;
+      }
       final bool ok = await OfflineStore.ping(api);
       backendReachable = ok;
       if (!ok && !silent) {
@@ -3388,7 +3460,7 @@ class AppState extends ChangeNotifier {
     try {
       final result = await _authApi.me(
         token,
-        timeout: const Duration(seconds: 3),
+        timeout: const Duration(seconds: 12),
       );
       _applySession(
         await _respectSalesDesk(DemoUser.fromJson(result.user)),
@@ -3402,6 +3474,7 @@ class AppState extends ChangeNotifier {
       if (error.isUnauthorized) {
         final SharedPreferences prefs = await SharedPreferences.getInstance();
         await prefs.remove(_sessionStorageKey);
+        await SecureSessionStore.clear();
         await OfflineStore.clearCachedUser();
         _clearSession(notify: true);
         onUnauthenticated?.call();
@@ -4026,6 +4099,40 @@ class AppState extends ChangeNotifier {
     return domain == 'gmail.com' || domain == 'googlemail.com';
   }
 
+  bool _isHardLoginAuthError(AuthException error) {
+    return error.isMfaRequired ||
+        error.isUnverified ||
+        error.isUnauthorized ||
+        error.code == 'gmail_required' ||
+        error.code == 'account_disabled' ||
+        error.code == 'rate_limited' ||
+        error.code == 'email_delivery_failed' ||
+        error.code == 'otp_delivery_failed' ||
+        error.code == 'phone_required' ||
+        error.code == 'invalid_phone';
+  }
+
+  bool _isSoftLoginTransportError(Object error) {
+    if (error is AuthException) {
+      return error.code == 'backend_unreachable' ||
+          error.message.contains('429') ||
+          error.message.contains('502') ||
+          error.message.contains('503') ||
+          error.message.contains('521') ||
+          error.message.contains('530') ||
+          error.message.contains('Failed to fetch') ||
+          error.message.contains('Request failed') ||
+          error.message.contains('TimeoutException');
+    }
+    final String text = error.toString();
+    return text.contains('TimeoutException') ||
+        text.contains('SocketException') ||
+        text.contains('ClientException') ||
+        text.contains('Failed host lookup') ||
+        text.contains('Connection closed') ||
+        text.contains('Connection reset');
+  }
+
   Future<void> login({required String email, required String password}) async {
     if (!isRealGmail(email)) {
       throw AuthException(
@@ -4034,60 +4141,60 @@ class AppState extends ChangeNotifier {
         code: 'gmail_required',
       );
     }
-    // Prefer Worker / same-origin. egg-farm.eggsorting.site DNS is often parked
-    // (Namecheap), so skip it while hosted on workers.dev.
+    // Worker first (usually fastest), then tunnel. Auth can take 10-20s because
+    // MFA email/SMS + Firestore run on the farm PC — never use a 6s cutoff.
     final List<String> loginBases = <String>[
-      if (ApiConfig.isHostedHttpsWeb) ApiConfig.apiBaseUrl,
       ApiConfig.workersFarmUrl,
-      if (!ApiConfig.isHostedHttpsWeb) ApiConfig.farmTunnelUrl,
+      ApiConfig.farmTunnelUrl,
+      if (backendBaseUrl.trim().startsWith('https://')) backendBaseUrl.trim(),
+      if (ApiConfig.isHostedHttpsWeb) ApiConfig.apiBaseUrl,
     ].where((String u) => u.startsWith('https://')).toSet().toList();
 
+    // Device trust skips MFA for 15 days — must not time out too aggressively
+    // or every hard-refresh re-login will request a new code.
+    String? trustToken;
+    try {
+      trustToken = await SecureSessionStore.readDeviceTrust()
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      trustToken = null;
+    }
+
     Object? lastError;
+    const Duration loginTimeout = Duration(seconds: 30);
     for (final String base in loginBases) {
       backendBaseUrl = base;
       _authApi = AuthApi(baseUrl: backendBaseUrl);
       try {
-        final String? trustToken = await SecureSessionStore.readDeviceTrust();
-        final result = await _authApi.login(
+        final AuthLoginResult result = await _authApi.login(
           email: email,
           password: password,
           deviceTrustToken: trustToken,
+          timeout: loginTimeout,
         );
         final DemoUser user = await _respectSalesDesk(
           DemoUser.fromJson(result.user),
         );
-        await _persistSession(result.session.token);
-        await _persistDeviceTrust(result.deviceTrust);
         _applySession(user, result.session);
         backendReachable = true;
-        await _persistCachedUser();
-        await OfflineStore.clearLocalAccounts();
+        // Await local persist so a hard refresh right after sign-in keeps
+        // the session + 15-day MFA device trust.
+        try {
+          await _persistSession(result.session.token);
+          await _persistDeviceTrust(result.deviceTrust);
+          await _persistCachedUser();
+          await OfflineStore.clearLocalAccounts();
+        } catch (_) {}
         unawaited(
           _finishLoginInBackground(email: email, password: password),
         );
         return;
       } on AuthException catch (error) {
-        // MFA / wrong password / unverified must surface — never retry as "down".
-        if (error.isMfaRequired ||
-            error.isUnverified ||
-            error.isUnauthorized ||
-            error.code == 'gmail_required' ||
-            error.code == 'account_disabled' ||
-            error.code == 'rate_limited' ||
-            error.code == 'email_delivery_failed' ||
-            error.code == 'otp_delivery_failed' ||
-            error.code == 'phone_required' ||
-            error.code == 'invalid_phone') {
+        if (_isHardLoginAuthError(error)) {
+          backendReachable = true;
           rethrow;
         }
-        if (error.code == 'backend_unreachable' ||
-            error.message.contains('429') ||
-            error.message.contains('502') ||
-            error.message.contains('503') ||
-            error.message.contains('521') ||
-            error.message.contains('530') ||
-            error.message.contains('Failed to fetch') ||
-            error.message.contains('Request failed')) {
+        if (_isSoftLoginTransportError(error)) {
           lastError = error;
           continue;
         }
@@ -4098,8 +4205,8 @@ class AppState extends ChangeNotifier {
       }
     }
     throw AuthException(
-      'Cannot reach the farm server. Accounts are stored in Firebase only — '
-      'no offline sign-in. Start the backend, then try again.'
+      'Farm connection is unstable right now. Wait a few seconds and try '
+      'again — the tunnel usually recovers automatically.'
       '${lastError == null ? '' : ' ($lastError)'}',
       code: 'backend_unreachable',
     );
@@ -4109,27 +4216,52 @@ class AppState extends ChangeNotifier {
     String code, {
     String? password,
   }) async {
-    final bool online = await connectBackend(silent: true);
-    if (!online) {
+    // Prefer the base already used for password login — avoid a slow rediscover.
+    if (backendBaseUrl.trim().isEmpty || !backendReachable) {
       backendBaseUrl = ApiConfig.apiBaseUrl;
       _authApi = AuthApi(baseUrl: backendBaseUrl);
+      unawaited(connectBackend(silent: true));
     }
-    final result = await _authApi.verifyLogin(code);
-    final DemoUser user = await _respectSalesDesk(DemoUser.fromJson(result.user));
-    await _persistSession(result.session.token);
-    await _persistDeviceTrust(result.deviceTrust);
+    final String digits = code.replaceAll(RegExp(r'\D'), '');
+    late final AuthLoginResult result;
+    try {
+      result = await _authApi.verifyLogin(digits);
+    } on AuthException {
+      rethrow;
+    } catch (error) {
+      throw AuthException(
+        'Can’t connect right now. Check your internet and try again.',
+        code: 'backend_unreachable',
+      );
+    }
+    late final DemoUser user;
+    try {
+      user = await _respectSalesDesk(DemoUser.fromJson(result.user));
+    } catch (_) {
+      throw AuthException(
+        'You’re signed in, but we couldn’t load your profile. Please try again.',
+        code: 'profile_parse_failed',
+      );
+    }
     _applySession(user, result.session);
     backendReachable = true;
-    await _persistCachedUser();
-    await OfflineStore.clearLocalAccounts();
+    // Await persist before return — hard refresh must not lose session/trust.
+    try {
+      await _persistSession(result.session.token);
+      await _persistDeviceTrust(result.deviceTrust);
+      await _persistCachedUser();
+      await OfflineStore.clearLocalAccounts();
+    } catch (_) {}
     if (password != null && password.isNotEmpty) {
       unawaited(
         _finishLoginInBackground(email: user.email, password: password),
       );
     } else {
-      unawaited(
-        _pullRemoteFarmIfAny().timeout(const Duration(seconds: 8)),
-      );
+      unawaited(() async {
+        try {
+          await _pullRemoteFarmIfAny().timeout(const Duration(seconds: 8));
+        } catch (_) {}
+      }());
     }
   }
 
@@ -4203,6 +4335,8 @@ class AppState extends ChangeNotifier {
     required String email,
     String? role,
     bool? disabled,
+    String? phone,
+    String? otpChannel,
   }) async {
     final String? token = _sessionToken;
     if (token == null || token.isEmpty || _isLocalSessionToken(token)) {
@@ -4216,6 +4350,8 @@ class AppState extends ChangeNotifier {
       email: email,
       role: role,
       disabled: disabled,
+      phone: phone,
+      otpChannel: otpChannel,
     );
     final Object? user = body['user'];
     if (user is! Map) {
@@ -4227,6 +4363,70 @@ class AppState extends ChangeNotifier {
     return DemoUser.fromJson(Map<String, dynamic>.from(user));
   }
 
+  Future<Map<String, dynamic>> fetchOtpSetupStatus() async {
+    try {
+      final Map<String, dynamic> health = await _authApi.fetchAuthHealth();
+      final Object? otp = health['otp'];
+      if (otp is Map) {
+        return Map<String, dynamic>.from(otp);
+      }
+      return health;
+    } catch (_) {
+      return <String, dynamic>{
+        'philsmsConfigured': false,
+        'philsmsReady': false,
+        'philsmsSetupHint':
+            'Can’t reach the farm to check SMS setup. Start the backend and try again.',
+      };
+    }
+  }
+
+  Future<String> sendPhilsmsTestSms({String? phone}) async {
+    final String? token = _sessionToken;
+    if (token == null || token.isEmpty || _isLocalSessionToken(token)) {
+      throw AuthException(
+        'Sign in online as admin to test SMS.',
+        code: 'backend_unreachable',
+      );
+    }
+    final Map<String, dynamic> body = await _authApi.adminPhilsmsTest(
+      token: token,
+      phone: phone,
+    );
+    return body['message'] as String? ?? 'Test SMS sent.';
+  }
+
+  Future<DemoUser> updateMyPhoneAndOtp({
+    String? phone,
+    String? otpChannel,
+  }) async {
+    final String? token = _sessionToken;
+    if (token == null || token.isEmpty || _isLocalSessionToken(token)) {
+      throw AuthException(
+        'Sign in online to update your mobile / sign-in code channel.',
+        code: 'backend_unreachable',
+      );
+    }
+    final Map<String, dynamic> body = await _authApi.updatePhone(
+      token: token,
+      phone: phone,
+      otpChannel: otpChannel,
+    );
+    final Object? user = body['user'];
+    if (user is! Map) {
+      throw AuthException(
+        body['message'] as String? ?? 'Update failed.',
+        code: body['code'] as String?,
+      );
+    }
+    final DemoUser updated =
+        await _respectSalesDesk(DemoUser.fromJson(Map<String, dynamic>.from(user)));
+    _currentUser = updated;
+    unawaited(_persistCachedUser());
+    notifyListeners();
+    return updated;
+  }
+
   /// Admin creates a worker in Firebase. Returns status + verification code to share.
   Future<({String message, String? verificationCode, bool emailSent, bool smsSent})>
       createWorkerAccount({
@@ -4234,6 +4434,7 @@ class AppState extends ChangeNotifier {
     required String email,
     required String password,
     required String phone,
+    String otpChannel = 'gmail',
   }) async {
     return _adminCreateFarmAccount(
       name: name,
@@ -4241,6 +4442,7 @@ class AppState extends ChangeNotifier {
       password: password,
       phone: phone,
       role: 'worker',
+      otpChannel: otpChannel,
     );
   }
 
@@ -4251,6 +4453,7 @@ class AppState extends ChangeNotifier {
     required String email,
     required String password,
     required String phone,
+    String otpChannel = 'gmail',
   }) async {
     return _adminCreateFarmAccount(
       name: name,
@@ -4258,6 +4461,7 @@ class AppState extends ChangeNotifier {
       password: password,
       phone: phone,
       role: 'sales',
+      otpChannel: otpChannel,
     );
   }
 
@@ -4268,6 +4472,7 @@ class AppState extends ChangeNotifier {
     required String password,
     required String phone,
     required String role,
+    String otpChannel = 'gmail',
   }) async {
     if (!isRealGmail(email)) {
       throw AuthException(
@@ -4276,9 +4481,11 @@ class AppState extends ChangeNotifier {
         code: 'gmail_required',
       );
     }
-    if (phone.trim().isEmpty) {
+    final String channel =
+        otpChannel.trim().toLowerCase() == 'sms' ? 'sms' : 'gmail';
+    if (channel == 'sms' && phone.trim().isEmpty) {
       throw AuthException(
-        'Enter a Philippine mobile number (09XXXXXXXXX) for SMS OTP.',
+        'SMS registration requires a Philippine mobile (09XXXXXXXXX).',
         code: 'phone_required',
       );
     }
@@ -4303,6 +4510,7 @@ class AppState extends ChangeNotifier {
       password: password,
       phone: phone,
       role: role,
+      otpChannel: channel,
     );
     final String? code = (result.verificationCode ?? '').trim().isEmpty
         ? null
@@ -4460,7 +4668,11 @@ class AppState extends ChangeNotifier {
     if (token == null || token.isEmpty) {
       return;
     }
-    await SecureSessionStore.writeDeviceTrust(token);
+    // Fixed 15-day window from MFA success — after expiry, login asks for a new code.
+    await SecureSessionStore.writeDeviceTrust(
+      token,
+      expiresAt: trust?.expiresAt,
+    );
   }
 
   void _clearSession({required bool notify}) {
@@ -4528,5 +4740,106 @@ class AppState extends ChangeNotifier {
     } catch (_) {
       // Ignore transient network errors; expiry timer still enforces logout.
     }
+  }
+
+  Future<({List<int> bytes, String fileName})> exportFarmBackupZip() async {
+    final String? token = _sessionToken;
+    if (token == null || token.isEmpty || _isLocalSessionToken(token)) {
+      throw AuthException(
+        'Sign in online as admin to download a backup.',
+        code: 'backend_unreachable',
+      );
+    }
+    if (!isAdmin) {
+      throw AuthException('Admin access required.', code: 'forbidden');
+    }
+    return _authApi.downloadFarmBackupZip(token);
+  }
+
+  Future<Map<String, dynamic>> restoreFarmBackup(
+    Map<String, dynamic> backup,
+  ) async {
+    final String? token = _sessionToken;
+    if (token == null || token.isEmpty || _isLocalSessionToken(token)) {
+      throw AuthException(
+        'Sign in online as admin to restore a backup.',
+        code: 'backend_unreachable',
+      );
+    }
+    if (!isAdmin) {
+      throw AuthException('Admin access required.', code: 'forbidden');
+    }
+    final Map<String, dynamic> result = await _authApi.restoreFarmBackup(
+      token: token,
+      backup: backup,
+    );
+    final Object? farm = result['farm'] ?? backup['farm'];
+    if (farm is Map) {
+      _replaceFarmSnapshot(Map<String, dynamic>.from(farm));
+      await OfflineStore.saveFarm(Map<String, dynamic>.from(farm));
+      await OfflineStore.markSynced();
+      farmSyncPending = false;
+    }
+    refreshOperationalNotifications();
+    notifyListeners();
+    return result;
+  }
+
+  /// Full replace used by admin restore (unlike merge `_applyFarmSnapshot`).
+  void _replaceFarmSnapshot(Map<String, dynamic> stored) {
+    productionRecords = (stored['production'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            ProductionRecord.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    gradingRecords = (stored['grading'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            GradingRecord.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    inventoryItems = (stored['inventory'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            InventoryItem.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    inventoryZones = (stored['zones'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            InventoryZone.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    inventoryMovements = (stored['movements'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            InventoryMovement.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    inventoryDevices = (stored['devices'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            InventoryDevice.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    workerTodayCollection = stored['workerTodayCollection'] as int? ?? 0;
+    deletedEggSaleIds = <String>{
+      ...(stored['deletedEggSaleIds'] as List<dynamic>? ?? <dynamic>[])
+          .map((Object? e) => e.toString())
+          .where((String e) => e.isNotEmpty),
+    };
+    eggSales = (stored['eggSales'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            EggSale.fromJson(Map<String, dynamic>.from(row)))
+        .where((EggSale sale) => !deletedEggSaleIds.contains(sale.id))
+        .toList();
+    todayTrayStockDate = stored['todayTrayStockDate'] as String? ?? '';
+    todayTrayStockSet = stored['todayTrayStockSet'] as int? ?? 0;
+    liveGoodEggs = stored['liveGoodEggs'] as int? ?? 0;
+    liveCrackedEggs = stored['liveCrackedEggs'] as int? ?? 0;
+    liveDirtyEggs = stored['liveDirtyEggs'] as int? ?? 0;
+    liveCountersDate = stored['liveCountersDate'] as String? ?? '';
+    detectionRecords = (stored['detectionRecords'] as List<dynamic>? ?? <dynamic>[])
+        .whereType<Map>()
+        .map((Map<dynamic, dynamic> row) =>
+            DetectionRecord.fromJson(Map<String, dynamic>.from(row)))
+        .toList();
+    reconcileLinkedEggStock();
   }
 }

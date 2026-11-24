@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'app_router.dart';
 import 'app_state.dart';
+import 'app_theme.dart';
 import 'app_update.dart';
 import 'firebase_options.dart';
 import 'flutter_conversion.dart';
@@ -13,7 +14,6 @@ import 'egg_sqlite_stub.dart'
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await initEggDatabase();
   ErrorWidget.builder = (FlutterErrorDetails details) {
     return Material(
       color: const Color(0xFF140F0C),
@@ -21,7 +21,7 @@ Future<void> main() async {
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Text(
-            'Egg Sorting could not open this screen.\n${details.exceptionAsString()}',
+            'SmartSort could not open this screen.\n${details.exceptionAsString()}',
             textAlign: TextAlign.center,
             style: const TextStyle(color: Color(0xFFE4A11B), fontSize: 16),
           ),
@@ -29,12 +29,21 @@ Future<void> main() async {
       ),
     );
   };
-  try {
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
-    );
-  } catch (_) {}
+  // Show AuthScreen ASAP — do not block first paint on Firebase / SQLite.
   final AppState appState = AppState();
+  unawaited(() async {
+    try {
+      await initEggDatabase();
+    } catch (_) {}
+    try {
+      await Firebase.initializeApp(
+        options: DefaultFirebaseOptions.currentPlatform,
+      );
+    } catch (_) {}
+    try {
+      await appState.themeController.load();
+    } catch (_) {}
+  }());
   runApp(EggSystemBootstrap(appState: appState));
 }
 
@@ -61,9 +70,22 @@ class _EggSystemBootstrapState extends State<EggSystemBootstrap> {
         (Route<dynamic> route) => false,
       );
     };
+    widget.appState.themeController.addListener(_onThemeChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_afterFirstFrame());
     });
+  }
+
+  @override
+  void dispose() {
+    widget.appState.themeController.removeListener(_onThemeChanged);
+    super.dispose();
+  }
+
+  void _onThemeChanged() {
+    if (mounted) {
+      setState(() {});
+    }
   }
 
   Future<void> _afterFirstFrame() async {
@@ -131,20 +153,11 @@ class _EggSystemBootstrapState extends State<EggSystemBootstrap> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Egg Sorting',
+      title: 'SmartSort',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFFE4A11B),
-          brightness: Brightness.dark,
-        ),
-        useMaterial3: true,
-        scaffoldBackgroundColor: const Color(0xFF140F0C),
-        cardTheme: const CardThemeData(
-          elevation: 0,
-          margin: EdgeInsets.zero,
-        ),
-      ),
+      theme: AppThemes.light(),
+      darkTheme: AppThemes.dark(),
+      themeMode: widget.appState.themeController.mode,
       navigatorKey: AppRouter.navigatorKey,
       builder: (BuildContext context, Widget? child) {
         final MediaQueryData media = MediaQuery.of(context);

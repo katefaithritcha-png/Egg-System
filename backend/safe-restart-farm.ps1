@@ -17,6 +17,23 @@ $WatchPs = Join-Path $Root 'watch-egg-farm.ps1'
 $PublicUrl = 'https://egg-farm.eggsorting.site/health'
 $WorkerHealth = 'https://egg-system.paghasianjustine.workers.dev/health'
 $LocalUrl = 'http://127.0.0.1:8000/health'
+
+# Single-instance guard: the 60s keepalive / watchdog and a manual restart can
+# overlap. Two concurrent restarts kill each other's backend/tunnel mid-start.
+# The OS releases this file handle automatically when the owning process exits,
+# so a crashed run never leaves a stale lock behind.
+$RestartLock = Join-Path $env:TEMP 'egg-farm-restart.lock'
+$RestartStarted = Join-Path $env:TEMP 'egg-farm-restart.started'
+try {
+  $lockHandle = [System.IO.File]::Open($RestartLock, 'OpenOrCreate', 'ReadWrite', 'None')
+} catch {
+  Write-Step 'another farm restart is already running - skipping'
+  exit 0
+}
+# Cooldown marker: ensure-farm must not launch a second full restart right after
+# a manual one (it killed the START ALL batch window mid-flight).
+Set-Content -LiteralPath $RestartStarted -Value ([string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) -Encoding ascii
+
 $Node = 'C:\Program Files\NodeJS\node.exe'
 if (-not (Test-Path $Node)) { $Node = 'C:\Program Files\nodejs\node.exe' }
 $Wrangler = Join-Path $DeployDir 'node_modules\wrangler\bin\wrangler.js'
@@ -32,9 +49,37 @@ function Test-HttpOk([string]$Url, [int]$TimeoutSec = 3) {
   } catch { return $false }
 }
 
+# A launcher may wrap this script in an extra powershell.exe whose command line
+# also contains "safe-restart-farm". Protect the whole parent chain, or cleanup
+# kills the caller and aborts the restart halfway through.
+function Get-ProtectedPids {
+  $protected = @{}
+  $current = [int]$PID
+  for ($i = 0; $i -lt 5 -and $current -gt 0; $i++) {
+    $protected[$current] = $true
+    try {
+      $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$current" -ErrorAction Stop
+      $current = [int]$proc.ParentProcessId
+    } catch { break }
+  }
+  return $protected
+}
+
+# Do not attach cloudflared to a front door that just answered once while
+# uvicorn is still binding - that produced "actively refused" origin errors.
+function Test-LocalStable([int]$Samples = 3, [int]$GapSec = 2) {
+  for ($i = 0; $i -lt $Samples; $i++) {
+    if (-not (Test-HttpOk $LocalUrl 3)) { return $false }
+    if ($i -lt ($Samples - 1)) { Start-Sleep -Seconds $GapSec }
+  }
+  return $true
+}
+
 function Test-CloudflaredService {
   $svc = Get-Service -Name 'cloudflared' -ErrorAction SilentlyContinue
   if (-not $svc) { return $false }
+  # Service start type is set by the elevated install script, not here —
+  # Set-Service needs admin and fails on a normal user session.
   if ($svc.Status -ne 'Running') {
     try { Start-Service -Name 'cloudflared' -ErrorAction SilentlyContinue } catch {}
     Start-Sleep -Seconds 2
@@ -69,15 +114,12 @@ function Stop-ListenPorts {
 }
 
 function Stop-OldFarmBatWindows {
-  $keep = @{ $PID = $true }
-  try {
-    $parentPid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop).ParentProcessId
-    if ($parentPid) { $keep[[int]$parentPid] = $true }
-  } catch {}
+  $keep = Get-ProtectedPids
 
   $batPat = (
-    'start-egg-farm\.bat|start-egg-farm-auto\.bat|' +
-    'start-egg-tunnel|start-egg-named-tunnel|watch-egg-farm|safe-restart-farm'
+    'start-egg-farm-auto\.bat|' +
+    'start-egg-tunnel|start-egg-named-tunnel|start-egg-quality-relay|' +
+    'watch-egg-farm|safe-restart-farm'
   )
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
     Where-Object {
@@ -106,7 +148,7 @@ function Stop-FarmPythonTree {
   Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
       $_.CommandLine -and (
-        $_.CommandLine -match 'live_inspection|farm_gateway' -or
+        $_.CommandLine -match 'live_inspection|farm_gateway|egg_quality_relay' -or
         $_.CommandLine -match 'multiprocessing\.spawn|spawn_main'
       )
     } |
@@ -206,11 +248,12 @@ function Update-WorkerOrigin([string]$Url) {
 }
 
 Write-Step 'Stopping old farm processes (bat / backend / console tunnel / watchdog)...'
+$protected = Get-ProtectedPids
 Stop-OldFarmBatWindows
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'watch-egg-farm|safe-restart-farm|update-farm-origin' } |
   ForEach-Object {
-    if ($_.ProcessId -ne $PID) {
+    if (-not $protected.ContainsKey([int]$_.ProcessId)) {
       Write-Step ("Removing old watchdog/restart pid={0}" -f $_.ProcessId)
       Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
     }
@@ -251,29 +294,42 @@ $env:CRACK_MIN_CONTRAST = '26'
 $env:CRACK_MIN_LEN_FRAC = '0.18'
 $env:CRACK_MIN_ELONG = '3.8'
 $env:EGG_CONFIRM_FRAMES = '1'
-$env:TRACK_MISS_MAX = '12'
-$env:TRACK_MISS_AFTER_RESULT = '8'
-$env:FOV_CLEAR_SEC = '0.7'
+$env:TRACK_MISS_MAX = '14'
+$env:TRACK_MISS_AFTER_RESULT = '10'
+$env:TRACK_MATCH_PX = '400'
+$env:TRACK_SEARCH_PAD = '1.25'
+$env:TRACK_COAST_DECAY = '0.95'
+$env:LIVE_FOLLOW_EGG = '0'
+$env:LIVE_FOLLOW_KEEP = '0.92'
+$env:LIVE_FOLLOW_LEAD = '2.0'
+$env:FOV_CLEAR_SEC = '0.45'
+$env:FOV_CLEAR_AFTER_RESULT_SEC = '0.40'
 $env:EGG_LOST_GRACE = '6'
 $env:COUNT_COOLDOWN_SEC = '1.2'
-$env:SAME_EGG_HOLD_SEC = '8.0'
-$env:SCAN_SEC = '4.0'
-$env:SCAN_EARLY_SEC = '1.8'
+$env:SAME_EGG_HOLD_SEC = '6.0'
+# Shorter SCAN so a moving conveyor egg finishes before leaving FOV.
+$env:SCAN_SEC = '3.0'
+$env:SCAN_EARLY_SEC = '1.4'
 $env:YOLO_CONF_MIN = '0.25'
 $env:YOLO_IMG_SIZE = '320'
 $env:YOLO_CLOUD = '0'
-# Sun / LED washout: adaptive aec via heartbeat (must match firmware 0..16).
-# Bright sunlight → meter high → aec drops toward 0 so Live is not white.
+# Day/night adaptive aec via heartbeat (must match firmware 0..16).
+# Night glare → lower aec; morning dark egg → raise; empty pad never stuck at 0.
 $env:CAM_AEC_ENABLE = '1'
-$env:CAM_AEC_MIN = '0'
+$env:CAM_AEC_MIN = '2'
 $env:CAM_AEC_MAX = '14'
-$env:CAM_AEC_DEFAULT = '5'
-$env:CAM_AEC_TARGET_LUMA = '105'
+$env:CAM_AEC_DEFAULT = '6'
+$env:CAM_AEC_TARGET_LUMA = '118'
 $env:CAM_DEGLARE_ENABLE = '1'
 $env:CAM_AEC_HTTP = '0'
+# Do not pulse COM8: opening the CAM FTDI hard-resets the ESP32 and reboot-loops it.
+$env:CAM_SERIAL_WAKE = '0'
 $env:CAM_PUSH_ONLY = '0'
 # Pull LAN :82 sooner so Live stays smooth when a push blips.
 $env:CAM_LAN_PULL_AGE_SEC = '0.06'
+$env:ESP32_STREAM_URL = 'http://192.168.11.236:82/jpg'
+$env:LIVE_VIEW_MAX_AGE_SEC = '45'
+$env:LIVE_VIEW_HOLD_SEC = '900'
 $env:LIVE_PREVIEW_MAX_EDGE = '400'
 $env:LIVE_PREVIEW_Q = '70'
 $env:LIVE_MOTION_MAX_EDGE = '400'
@@ -281,13 +337,18 @@ $env:LIVE_MOTION_Q = '68'
 $env:CLASSIFY_SLEEP_SEC = '0.001'
 $env:CLASSIFY_HEAVY_SLEEP_SEC = '0.002'
 $env:LIVE_ZOOM_PCT = '100'
-$env:LIVE_DARKEN_ALPHA = '1.0'
+$env:LIVE_DARKEN_ALPHA = '1.00'
 $env:LIVE_DARKEN_BETA = '0'
 $env:LIVE_SHELL_RECOVER = '0'
 $env:LIVE_SPECULAR_ROLL = '0'
 $env:LIVE_FIX_CHROMA = '0'
 # 1 = one stable CAM JPEG path (0 mixed raw+upscale and blinked Live).
 $env:LIVE_RAW_ONLY = '1'
+# Human Live/JPEG shell detail; detection still uses untouched CAM frames.
+$env:LIVE_SHELL_DETAIL = '1'
+# LED glare compression after gain (lower knee = stronger suppression).
+$env:LIVE_GLARE_KNEE = '188'
+$env:LIVE_GLARE_STRENGTH = '0.18'
 # Long enough for DevKit tunnel HB to fetch Dirty/Crack before cue expires.
 $env:GATE_HOLD_SEC = '20.0'
 $env:PYTHONUNBUFFERED = '1'
@@ -343,6 +404,19 @@ for ($i = 0; $i -lt 240; $i++) {
 if (-not $localOk) {
   Write-Step 'ERROR: local :8000/health never became 200 (TF boot timeout)'
   exit 1
+}
+
+# Gate the tunnel on a STABLE origin, not a single lucky /health probe.
+$stableOrigin = Test-LocalStable
+if (-not $stableOrigin) {
+  Write-Step 'Origin flapping - waiting before attaching cloudflared...'
+  Start-Sleep -Seconds 5
+  $stableOrigin = Test-LocalStable
+}
+if ($stableOrigin) {
+  Write-Step 'Origin stable across consecutive /health probes'
+} else {
+  Write-Step 'WARN: origin still flapping - cloudflared may log temporary origin refusals'
 }
 
 # Named tunnel FIRST via Windows service (boot-time). Console tunnel is fallback only.

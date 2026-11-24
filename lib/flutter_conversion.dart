@@ -12,6 +12,7 @@ class AppPaths {
   static const String profile = '/profile';
   static const String accounts = '/accounts';
   static const String sales = '/sales';
+  static const String settings = '/settings';
 }
 
 class FlutterConversion {
@@ -25,6 +26,7 @@ class FlutterConversion {
     AppPaths.profile,
     AppPaths.accounts,
     AppPaths.sales,
+    AppPaths.settings,
   ];
 
   static const Map<String, String> legacyRedirects = <String, String>{

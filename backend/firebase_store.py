@@ -205,7 +205,12 @@ def mark_email_verified(email: str) -> None:
         print(f'[auth] Firestore verify update skipped: {exc}')
 
 
-def _identity_toolkit(path: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+def _identity_toolkit(
+    path: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 12,
+) -> dict[str, Any] | None:
     api_key = os.environ.get('FIREBASE_WEB_API_KEY', '').strip()
     if not api_key:
         return None
@@ -220,7 +225,7 @@ def _identity_toolkit(path: str, payload: dict[str, Any]) -> dict[str, Any] | No
         method='POST',
     )
     try:
-        with urllib.request.urlopen(request, timeout=12) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
         try:
@@ -231,6 +236,9 @@ def _identity_toolkit(path: str, payload: dict[str, Any]) -> dict[str, Any] | No
         return None
     except urllib.error.URLError as exc:
         print(f'[auth] Firebase Auth {path} skipped: {exc}')
+        return None
+    except TimeoutError as exc:
+        print(f'[auth] Firebase Auth {path} timed out: {exc}')
         return None
 
 
@@ -261,6 +269,7 @@ def firebase_password_ok(email: str, password: str) -> bool:
     normalized = email.strip().lower()
     if not normalized or not password:
         return False
+    # Keep login snappy: never block the Login button on a long Identity Toolkit wait.
     data = _identity_toolkit(
         'accounts:signInWithPassword',
         {
@@ -268,6 +277,7 @@ def firebase_password_ok(email: str, password: str) -> bool:
             'password': password,
             'returnSecureToken': False,
         },
+        timeout=2.5,
     )
     return isinstance(data, dict) and bool(data.get('localId') or data.get('email'))
 

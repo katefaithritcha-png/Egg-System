@@ -28,6 +28,15 @@ function Test-HttpOk([string]$Url, [int]$TimeoutSec = 3) {
   } catch { return $false }
 }
 
+# One 200 is not enough: wait for several clean probes before bridging traffic.
+function Test-LocalStable([int]$Samples = 3, [int]$GapSec = 2) {
+  for ($i = 0; $i -lt $Samples; $i++) {
+    if (-not (Test-HttpOk $LocalUrl 3)) { return $false }
+    if ($i -lt ($Samples - 1)) { Start-Sleep -Seconds $GapSec }
+  }
+  return $true
+}
+
 function Get-CloudflaredKind {
   $named = $false
   $quick = $false
@@ -45,6 +54,7 @@ function Get-CloudflaredKind {
 function Test-CloudflaredService {
   $svc = Get-Service -Name 'cloudflared' -ErrorAction SilentlyContinue
   if (-not $svc) { return $false }
+  # Service start type is set by the elevated install script, not here.
   if ($svc.Status -ne 'Running') {
     try { Start-Service -Name 'cloudflared' -ErrorAction SilentlyContinue } catch {}
     Start-Sleep -Seconds 2
@@ -129,6 +139,11 @@ if (-not (Test-HttpOk $LocalUrl 3)) {
     exit 1
   }
 }
+if (-not (Test-LocalStable)) {
+  Write-Step 'ERROR: origin at http://127.0.0.1:8000 is not stable - refusing to attach tunnel'
+  exit 1
+}
+Write-Step 'Origin stable - attaching tunnel'
 if (-not (Test-Path $Cf)) {
   Write-Step ("ERROR: cloudflared.exe missing at {0}" -f $Cf)
   exit 1

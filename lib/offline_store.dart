@@ -17,6 +17,8 @@ class OfflineStore {
   static const String localAccountsKey = 'egg_system.local_accounts_v1';
   static const String salesEmailsKey = 'egg_system.sales_emails_v1';
   static const String notificationReadKey = 'egg_system.notification_read_v1';
+  static const String themeModeKey = 'egg_system.theme_mode';
+  static const String lastBackupAtKey = 'egg_system.last_backup_at';
 
   static Future<SharedPreferences> get _prefs async =>
       SharedPreferences.getInstance();
@@ -217,7 +219,7 @@ class OfflineStore {
       try {
         final http.Response response = await http
             .get(Uri.parse('$baseUrl$path'))
-            .timeout(const Duration(seconds: 10));
+            .timeout(const Duration(seconds: 3));
         if (response.statusCode == 200) {
           return true;
         }
@@ -245,5 +247,25 @@ class OfflineStore {
     final List<String> kept =
         trimmed.length > 200 ? trimmed.sublist(trimmed.length - 200) : trimmed;
     await prefs.setStringList(notificationReadKey, kept);
+  }
+
+  static Future<String?> loadThemeMode() async {
+    final SharedPreferences prefs = await _prefs;
+    return prefs.getString(themeModeKey);
+  }
+
+  static Future<void> saveThemeMode(String mode) async {
+    final SharedPreferences prefs = await _prefs;
+    await prefs.setString(themeModeKey, mode);
+  }
+
+  static Future<String?> loadLastBackupAt() async {
+    final SharedPreferences prefs = await _prefs;
+    return prefs.getString(lastBackupAtKey);
+  }
+
+  static Future<void> saveLastBackupAt(String iso) async {
+    final SharedPreferences prefs = await _prefs;
+    await prefs.setString(lastBackupAtKey, iso);
   }
 }

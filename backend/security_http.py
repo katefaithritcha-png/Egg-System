@@ -184,7 +184,6 @@ def gate_farm_routes(
         '/api/status',
         '/status',
         '/api/inspect',  # station: IR stop → ask AI → servo reject
-        '/api/servo-test',  # queue one servo push via heartbeat
     }
     # Staff session required
     session_paths = {
@@ -195,8 +194,6 @@ def gate_farm_routes(
         '/stream',
         '/farm/snapshot',
         '/api/egg-records',
-        '/api/egg-sync',
-        '/api/sorted-ledger',
     }
 
     def _before():

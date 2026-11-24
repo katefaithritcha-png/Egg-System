@@ -539,45 +539,41 @@ def delete_email_tokens_for_user(user_id: int, purpose: str | None = None) -> No
 # ---- Device trusts (15-day MFA skip) ----
 
 def save_device_trust(trust: dict[str, Any]) -> None:
+    """Persist a device trust. Always mirror in-process so OTP skip works even if
+    Firestore blips; cloud write is best-effort for multi-process farm PCs."""
     token_hash = str(trust['token_hash'])
+    with _LOCK:
+        _MEMORY.setdefault('device_trusts', {})[token_hash] = deepcopy(trust)
     if firestore_enabled():
         # Soft-fail: MFA login must not 500 if trust collection write blips.
         if not _patch_doc('farm_device_trusts', token_hash, trust):
             print(
-                f'[farm-store] save_device_trust soft-fail token={token_hash[:8]}…',
+                f'[farm-store] save_device_trust soft-fail token={token_hash[:8]}… '
+                '(kept in-process; OTP skip still works until restart)',
                 flush=True,
             )
-            with _LOCK:
-                _MEMORY.setdefault('device_trusts', {})[token_hash] = deepcopy(trust)
-        return
-    with _LOCK:
-        _MEMORY.setdefault('device_trusts', {})[token_hash] = deepcopy(trust)
 
 
 def get_device_trust(token_hash: str) -> dict[str, Any] | None:
     if firestore_enabled():
-        return _get_doc('farm_device_trusts', token_hash)
+        row = _get_doc('farm_device_trusts', token_hash)
+        if row is not None:
+            with _LOCK:
+                _MEMORY.setdefault('device_trusts', {})[token_hash] = deepcopy(row)
+            return row
     with _LOCK:
         found = _MEMORY.get('device_trusts', {}).get(token_hash)
         return deepcopy(found) if found else None
 
 
 def delete_device_trust(token_hash: str) -> None:
-    if firestore_enabled():
-        _delete_doc('farm_device_trusts', token_hash)
-        return
     with _LOCK:
         _MEMORY.setdefault('device_trusts', {}).pop(token_hash, None)
+    if firestore_enabled():
+        _delete_doc('farm_device_trusts', token_hash)
 
 
 def delete_device_trusts_for_user(user_id: int) -> None:
-    if firestore_enabled():
-        for row in _list_docs('farm_device_trusts'):
-            if int(row.get('user_id') or 0) == int(user_id):
-                doc_id = str(row.get('token_hash') or row.get('_docId') or '')
-                if doc_id:
-                    _delete_doc('farm_device_trusts', doc_id)
-        return
     with _LOCK:
         drop = [
             key for key, row in _MEMORY.get('device_trusts', {}).items()
@@ -585,6 +581,14 @@ def delete_device_trusts_for_user(user_id: int) -> None:
         ]
         for key in drop:
             _MEMORY['device_trusts'].pop(key, None)
+    if firestore_enabled():
+        for row in _list_docs('farm_device_trusts'):
+            if int(row.get('user_id') or 0) == int(user_id):
+                doc_id = str(row.get('token_hash') or row.get('_docId') or '')
+                if doc_id:
+                    _delete_doc('farm_device_trusts', doc_id)
+                    with _LOCK:
+                        _MEMORY.setdefault('device_trusts', {}).pop(doc_id, None)
 
 
 # ---- Farm shared ledger ----

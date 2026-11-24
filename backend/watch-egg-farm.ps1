@@ -11,6 +11,8 @@ $Cf = Join-Path $env:USERPROFILE 'cloudflared\cloudflared.exe'
 $TokenFile = Join-Path $env:USERPROFILE 'cloudflared\egg-farm-backend.token'
 $PublicUrl = 'https://egg-farm.eggsorting.site/health'
 $LocalUrl = 'http://127.0.0.1:8000/health'
+$RelayUrl = 'http://127.0.0.1:8090/health'
+$RelayPs = Join-Path $Root 'start-egg-quality-relay.ps1'
 $Log = Join-Path $Root '_watchdog.log'
 
 function Write-Log([string]$Msg) {
@@ -28,6 +30,36 @@ function Test-HttpOk([string]$Url, [int]$TimeoutSec = 6) {
 
 function Test-LocalHealth {
   return (Test-HttpOk $LocalUrl 3)
+}
+
+# A single 200 can be a dying origin or a front door that has not bound the
+# inner uvicorn yet. Require several clean probes before attaching cloudflared.
+function Test-LocalStable([int]$Samples = 3, [int]$GapSec = 2) {
+  for ($i = 0; $i -lt $Samples; $i++) {
+    if (-not (Test-HttpOk $LocalUrl 3)) { return $false }
+    if ($i -lt ($Samples - 1)) { Start-Sleep -Seconds $GapSec }
+  }
+  return $true
+}
+
+function Test-RelayHealth {
+  try {
+    $raw = & curl.exe -4 -s --max-time 4 $RelayUrl 2>$null
+    if (-not $raw) { return $false }
+    $json = ($raw -join "`n") | ConvertFrom-Json
+    return ($json.ready -eq $true -or $json.ok -eq $true)
+  } catch { return $false }
+}
+
+function Start-Relay {
+  if (-not (Test-Path $RelayPs)) {
+    Write-Log 'relay starter missing - cannot restart :8090'
+    return
+  }
+  Write-Log 'starting local quality relay (:8090)'
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $RelayPs | ForEach-Object {
+    Write-Log ("relay: {0}" -f $_)
+  }
 }
 
 function Ensure-Listen([int]$Port) {
@@ -76,7 +108,7 @@ function Set-AppEnv {
   $env:AWAIT_WEIGHT_TIMEOUT_SEC = '25'
   $env:SCAN_SEC = '5.0'
   $env:SCAN_EARLY_SEC = '5.0'
-  # Same shared bar as safe-restart-farm — never bias Dirty easier than Crack.
+  # Same shared bar as safe-restart-farm  -  never bias Dirty easier than Crack.
   $env:DEFECT_SCORE_MIN = '68'
   $env:DEFECT_MARGIN = '12'
   $env:DEFECT_AVG_MIN = '58'
@@ -97,6 +129,10 @@ function Set-AppEnv {
   $env:SCAN_SEC = '5.0'
   $env:SCAN_EARLY_SEC = '5.0'
   $env:GATE_HOLD_SEC = '15.0'
+  # Grading must stay on the local TFLite relay, never through the public tunnel.
+  $env:QUALITY_RELAY_URL = 'http://127.0.0.1:8090'
+  $env:QUALITY_RELAY = '1'
+  $env:QUALITY_ENGINE = 'tflite_relay'
   $env:PYTHONUNBUFFERED = '1'
   $env:PYTHONIOENCODING = 'utf-8'
 }
@@ -143,6 +179,8 @@ function Test-QuickTunnelHealth {
 function Test-CloudflaredService {
   $svc = Get-Service -Name 'cloudflared' -ErrorAction SilentlyContinue
   if (-not $svc) { return $false }
+  # Service start type is set by the elevated install script, not here —
+  # Set-Service needs admin and spams "Access denied" every watchdog tick.
   if ($svc.Status -ne 'Running') {
     try { Start-Service -Name 'cloudflared' -ErrorAction SilentlyContinue } catch {}
     Start-Sleep -Seconds 2
@@ -160,7 +198,7 @@ function Get-TunnelKinds {
     ForEach-Object {
       $cmd = $_.CommandLine
       if (-not $cmd) {
-        # Service process often has empty CommandLine — treat as named if service is up.
+        # Service process often has empty CommandLine  -  treat as named if service is up.
         if ($service) { $named = $true }
         return
       }
@@ -170,9 +208,68 @@ function Get-TunnelKinds {
   return @{ Named = $named; Quick = $quick; Service = $service }
 }
 
+function Get-ServiceCloudflaredPid {
+  try {
+    return [int]((Get-CimInstance Win32_Service -Filter "Name='cloudflared'" -ErrorAction SilentlyContinue).ProcessId)
+  } catch { return 0 }
+}
+
+function Start-NamedConsoleTunnel {
+  if (-not (Test-Path $TokenFile)) {
+    Write-Log 'named token missing  -  cannot start egg-farm host'
+    return
+  }
+  $token = ((Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue) -as [string])
+  if ($null -eq $token) { $token = '' }
+  $token = $token.Trim()
+  if ($token.Length -lt 40) {
+    Write-Log 'named token short  -  cannot start egg-farm host'
+    return
+  }
+  Write-Log 'starting named cloudflared console (http2/IPv4)'
+  $namedLog = Join-Path $env:USERPROFILE 'cloudflared\named-tunnel.log'
+  Start-Process -FilePath 'cmd.exe' -ArgumentList @(
+    '/k',
+    ('title Egg Farm Tunnel & "{0}" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --logfile "{1}" --loglevel info run --token {2}' -f $Cf, $namedLog, $token)
+  ) -WorkingDirectory (Split-Path $Cf) -WindowStyle Minimized
+}
+
+function Restart-NamedTunnel {
+  # cloudflared can stay alive while edge is dead (Error 1033). Bounce it.
+  Write-Log 'restarting named tunnel (edge path heal)'
+  $svc = Get-Service -Name 'cloudflared' -ErrorAction SilentlyContinue
+  if ($svc -and $svc.Status -eq 'Running') {
+    try {
+      Restart-Service -Name 'cloudflared' -Force -ErrorAction Stop
+      Write-Log 'Windows cloudflared service restarted'
+      Start-Sleep -Seconds 4
+      return
+    } catch {
+      Write-Log ("service restart failed: {0}  -  falling back to console" -f $_.Exception.Message)
+    }
+  }
+
+  $svcPid = Get-ServiceCloudflaredPid
+  Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+      -not ($svcPid -gt 0 -and $_.ProcessId -eq $svcPid) -and
+      (
+        -not $_.CommandLine -or
+        $_.CommandLine -match 'run --token|tunnel run|--token-file'
+      )
+    } |
+    ForEach-Object {
+      Write-Log ("stopping named console cloudflared pid={0}" -f $_.ProcessId)
+      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+  Start-Sleep -Seconds 2
+  Start-NamedConsoleTunnel
+  Start-Sleep -Seconds 4
+}
+
 function Start-Tunnel {
   if (-not (Test-Path $Cf)) {
-    Write-Log 'cloudflared missing — cannot start tunnel'
+    Write-Log 'cloudflared missing  -  cannot start tunnel'
     return
   }
   $kinds = Get-TunnelKinds
@@ -181,37 +278,22 @@ function Start-Tunnel {
   # Prefer Windows service (boot-time). Do not spawn a competing console named tunnel.
   if ($kinds.Service) {
     Write-Log 'named tunnel via Windows service cloudflared'
-  } elseif (-not $kinds.Named -and (Test-Path $TokenFile)) {
-    Write-Log 'starting named cloudflared console (http2/IPv4) — service not installed'
-    $token = ((Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue) -as [string])
-    if ($null -eq $token) { $token = '' }
-    $token = $token.Trim()
-    if ($token.Length -ge 40) {
-      $namedLog = Join-Path $env:USERPROFILE 'cloudflared\named-tunnel.log'
-      Start-Process -FilePath 'cmd.exe' -ArgumentList @(
-        '/k',
-        ('title Egg Farm Tunnel & "{0}" tunnel --no-autoupdate --protocol http2 --edge-ip-version 4 --logfile "{1}" --loglevel info run --token {2}' -f $Cf, $namedLog, $token)
-      ) -WorkingDirectory (Split-Path $Cf) -WindowStyle Normal
-      Start-Sleep -Seconds 3
-      $kinds = Get-TunnelKinds
-    } else {
-      Write-Log 'named token missing/short — cannot start egg-farm host'
-    }
+  } elseif (-not $kinds.Named) {
+    Start-NamedConsoleTunnel
+    Start-Sleep -Seconds 3
+    $kinds = Get-TunnelKinds
   }
 
   if ($stableOk) {
-    # Stable DNS works — drop quick tunnel if any (never touch service PID).
-    $svcPid = 0
-    try {
-      $svcPid = [int]((Get-CimInstance Win32_Service -Filter "Name='cloudflared'" -ErrorAction SilentlyContinue).ProcessId)
-    } catch { $svcPid = 0 }
+    # Stable DNS works  -  drop quick tunnel if any (never touch service PID).
+    $svcPid = Get-ServiceCloudflaredPid
     Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
       Where-Object {
         $_.CommandLine -match '--url' -and
         -not ($svcPid -gt 0 -and $_.ProcessId -eq $svcPid)
       } |
       ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Write-Log 'stable egg-farm host healthy — named only'
+    Write-Log 'stable egg-farm host healthy  -  named only'
     return
   }
 
@@ -223,7 +305,7 @@ function Start-Tunnel {
     Start-Process -FilePath 'cmd.exe' -ArgumentList @(
       '/k',
       ('title Egg Farm Tunnel Quick & "{0}" tunnel --url http://127.0.0.1:8000 --protocol http2 --edge-ip-version 4 --logfile "{1}" --loglevel info' -f $Cf, $log)
-    ) -WorkingDirectory (Split-Path $Cf) -WindowStyle Normal
+    ) -WorkingDirectory (Split-Path $Cf) -WindowStyle Minimized
     $upd = Join-Path $env:USERPROFILE 'cloudflared\update-farm-origin.ps1'
     if (Test-Path $upd) {
       Start-Process powershell -ArgumentList @(
@@ -239,12 +321,12 @@ $failStreak = 0
 while ($true) {
   $localOk = Test-LocalHealth
   if (-not $localOk) {
-    Write-Log 'origin :8000 down or not healthy — restart detection engine'
+    Write-Log 'origin :8000 down or not healthy  -  restart detection engine'
     # Do not kill a healthy listen that is still booting TF models.
     if (-not (Ensure-Listen 8000)) {
       Start-App
     } else {
-      # Listening but /health fails — hard bounce.
+      # Listening but /health fails  -  hard bounce.
       Stop-App
       Start-App
     }
@@ -255,17 +337,27 @@ while ($true) {
     }
   }
 
+  # Public /health can stay green while grading is dead. Watch the relay too.
+  if (-not (Test-RelayHealth)) {
+    Start-Relay
+    if (Test-RelayHealth) {
+      Write-Log 'quality relay healthy again'
+    } else {
+      Write-Log 'quality relay still not ready - backend grading degraded'
+    }
+  }
+
   $cfUp = [bool](Get-Process cloudflared -ErrorAction SilentlyContinue) -or (Test-CloudflaredService)
   if (-not $cfUp) {
-    # Only attach tunnel after origin answers — avoids CF "connection refused".
-    if (Test-LocalHealth) {
+    # Only attach tunnel after the origin is stably up - avoids CF "connection refused".
+    if (Test-LocalStable) {
       Start-Tunnel
       Start-Sleep -Seconds 6
     } else {
-      Write-Log 'skip tunnel start — origin not ready'
+      Write-Log 'skip tunnel start  -  origin not stable yet'
     }
   } elseif (Test-CloudflaredService) {
-    # Service owns the named bridge — ensure it stays Running.
+    # Service owns the named bridge  -  ensure it stays Running.
     $null = Test-CloudflaredService
   }
 
@@ -278,14 +370,20 @@ while ($true) {
       $failStreak++
       Write-Log ("public path fail streak={0} (stable={1} quick={2})" -f $failStreak, $stableOk, $quickOk)
       if ($failStreak -ge 2) {
-        Write-Log 'bouncing tunnel (origin is up locally)'
-        Start-Tunnel
-        Start-Sleep -Seconds 10
+        Write-Log 'public dead while origin up  -  hard-bounce named tunnel (Error 1033 heal)'
+        Restart-NamedTunnel
+        Start-Sleep -Seconds 8
+        if (-not (Test-HttpOk $PublicUrl 12)) {
+          Write-Log 'named still down  -  Start-Tunnel (+ quick backup if needed)'
+          Start-Tunnel
+          Start-Sleep -Seconds 10
+        }
         if (-not (Test-HttpOk $PublicUrl 12) -and -not (Test-QuickTunnelHealth)) {
-          Write-Log 'public still down — bounce origin + tunnel'
+          Write-Log 'public still down  -  bounce origin + tunnel'
           Stop-App
           Start-App
           [void](Wait-LocalUp 70)
+          Restart-NamedTunnel
           Start-Tunnel
           Start-Sleep -Seconds 10
         }

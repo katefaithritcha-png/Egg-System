@@ -1,40 +1,100 @@
 <!DOCTYPE html>
 <html>
 <head>
-  <!--
-    If you are serving your web app in a path other than the root, change the
-    href value below to reflect the base path you are serving from.
-
-    The path provided below has to start and end with a slash "/" in order for
-    it to work correctly.
-
-    For more details:
-    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
-
-    This is a placeholder for base href that will be replaced by the value of
-    the `--base-href` argument provided to `flutter build`.
-  -->
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="Egg Sorting farm operations app.">
+  <meta name="description" content="SmartSort farm operations app.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-  <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="Egg Sorting">
+  <meta name="apple-mobile-web-app-title" content="SmartSort">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
-
-  <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png"/>
 
-  <title>Egg Sorting</title>
+  <title>SmartSort</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #1A120C;
+      color: #F7F3EA;
+      font-family: Segoe UI, system-ui, sans-serif;
+    }
+    #splash {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background:
+        linear-gradient(180deg, rgba(58,42,18,0.85), rgba(26,18,12,0.95)),
+        #1A120C;
+      z-index: 9999;
+    }
+    #splash .card {
+      width: min(420px, 92vw);
+      padding: 28px 24px;
+      border-radius: 22px;
+      background: rgba(36, 28, 22, 0.92);
+      border: 1px solid rgba(255,255,255,0.2);
+      box-shadow: 0 12px 28px rgba(0,0,0,0.4);
+      text-align: center;
+    }
+    #splash .brand {
+      color: #E8B84A;
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: 1.4px;
+      margin: 0 0 6px;
+    }
+    #splash .tag {
+      color: #E8B84A;
+      font-size: 12px;
+      font-weight: 600;
+      margin: 0 0 18px;
+    }
+    #splash .msg {
+      color: #C8BBA8;
+      font-size: 14px;
+      margin: 0 0 16px;
+    }
+    #splash .bar {
+      height: 3px;
+      width: 100%;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(255,255,255,0.12);
+    }
+    #splash .bar > span {
+      display: block;
+      height: 100%;
+      width: 40%;
+      background: #E8B423;
+      border-radius: inherit;
+      animation: slide 1.1s ease-in-out infinite;
+    }
+    @keyframes slide {
+      0% { transform: translateX(-120%); }
+      100% { transform: translateX(320%); }
+    }
+  </style>
 </head>
 <body>
+  <!-- Instant login shell while Flutter JS/CanvasKit downloads. -->
+  <div id="splash">
+    <div class="card">
+      <p class="brand">SMARTSORT</p>
+      <p class="tag">Egg sizing, sorting &amp; inventory — made simple</p>
+      <p class="msg">Opening sign-in…</p>
+      <div class="bar"><span></span></div>
+    </div>
+  </div>
+
   <script>
-    // Kill stale Flutter service workers / Cache Storage that pin old UI.
     (function () {
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.getRegistrations().then(function (regs) {
@@ -46,9 +106,12 @@
           keys.forEach(function (k) { caches.delete(k); });
         });
       }
+      window.addEventListener('flutter-first-frame', function () {
+        var splash = document.getElementById('splash');
+        if (splash) splash.remove();
+      });
     })();
   </script>
-  <!-- Cache-bust bootstrap so browsers cannot keep the hamburger-era UI. -->
-  <script src="flutter_bootstrap.js?v=20261116link" async></script>
+  <script src="flutter_bootstrap.js?v=20261119splash" async></script>
 </body>
 </html>

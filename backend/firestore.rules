@@ -67,6 +67,13 @@ service cloud.firestore {
       allow create, update: if signedIn() && isEggApp();
       allow delete: if signedIn();
     }
+    // 15-day MFA device trusts — without this, trusts only live in farm RAM
+    // and every login asks for a code again after restart.
+    match /farm_device_trusts/{id} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && isEggApp();
+      allow delete: if signedIn();
+    }
     match /farm_shared/{id} {
       allow read: if signedIn();
       allow create, update: if signedIn() && isEggApp();

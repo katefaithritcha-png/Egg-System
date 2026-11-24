@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -24,6 +25,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+# Mirror the visible relay console to backend/logs/egg-quality-relay.log.
+# This Python uses python311._pth, so the script directory is not on sys.path.
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from runtime_log import enable_file_log
+    enable_file_log('egg-quality-relay')
+except Exception:
+    pass
 
 import cv2
 import numpy as np
@@ -45,6 +55,13 @@ LABELS_PATH = Path(
 HOST = os.environ.get('EGG_QUALITY_RELAY_HOST', '127.0.0.1')
 PORT = int(os.environ.get('EGG_QUALITY_RELAY_PORT', '8090') or 8090)
 CONF_MIN = float(os.environ.get('EGG_QUALITY_CONF_MIN', '0.22') or 0.22)
+# Crack false-fires on clean shells are the #1 live bug — require a hotter
+# crack score than Clean/Dirty, and reject whole-egg-sized "crack" boxes.
+CRACK_CONF_MIN = float(os.environ.get('EGG_QUALITY_CRACK_CONF_MIN', '0.55') or 0.55)
+# Train boxes: clean/dirty ~0.85 image area, crack ~0.07. Anything this large
+# is a whole-egg detect mislabeled as crack → treat as clean.
+CRACK_MAX_AREA_FRAC = float(os.environ.get('EGG_QUALITY_CRACK_MAX_AREA', '0.22') or 0.22)
+CRACK_OVER_SURFACE = float(os.environ.get('EGG_QUALITY_CRACK_MARGIN', '12.0') or 12.0)
 IOU_NMS = float(os.environ.get('EGG_QUALITY_IOU', '0.45') or 0.45)
 MAX_DET = int(os.environ.get('EGG_QUALITY_MAX_DET', '5') or 5)
 IMGSZ = 640
@@ -64,6 +81,17 @@ _ready = False
 _load_error = ''
 _infer_n = 0
 _last_ms = 0.0
+
+
+def _grading_thresholds() -> dict[str, float]:
+    """Grading floors/margins shared with the backend on /health and /classify."""
+    return {
+        'confMinPct': round(CONF_MIN * 100.0 if CONF_MIN <= 1.0 else CONF_MIN, 2),
+        'crackConfMinPct': round(
+            CRACK_CONF_MIN * 100.0 if CRACK_CONF_MIN <= 1.0 else CRACK_CONF_MIN, 2,
+        ),
+        'crackMarginPct': round(CRACK_OVER_SURFACE, 2),
+    }
 
 
 def _load_labels() -> list[str]:
@@ -138,6 +166,77 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thr: float) -> list[int]:
     return keep
 
 
+def _crack_line_evidence(bgr: np.ndarray, box) -> bool:
+    """True when the crack box actually contains a dark linear fissure.
+
+    Stops clean shells (glare / pore / dirt speck) from locking Crack.
+    """
+    if bgr is None or getattr(bgr, 'size', 0) == 0 or box is None or len(box) < 4:
+        return False
+    h, w = bgr.shape[:2]
+    x1, y1, x2, y2 = [int(round(float(v))) for v in box]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return False
+    roi = bgr[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    # Dark lines on white shell.
+    edges = cv2.Canny(blur, 40, 120)
+    dark = (blur < max(40, int(np.percentile(blur, 25)))).astype(np.uint8) * 255
+    mask = cv2.bitwise_and(edges, dark)
+    # Prefer elongated components (crack) over speckles.
+    n_edge = float(np.count_nonzero(mask))
+    area = float(mask.shape[0] * mask.shape[1]) + 1e-6
+    if n_edge / area < 0.01:
+        return False
+    ys, xs = np.where(mask > 0)
+    if len(xs) < 12:
+        return False
+    # Line-ish: variance dominated by one axis or PCA stretch.
+    vx = float(np.var(xs.astype(np.float64)))
+    vy = float(np.var(ys.astype(np.float64)))
+    stretch = max(vx, vy) / (min(vx, vy) + 1e-6)
+    return stretch >= 2.2 or n_edge >= 40
+
+
+def _sanitize_crack_det(bgr: np.ndarray, det: dict, src_w: int, src_h: int) -> dict | None:
+    """Drop / remake false Crack on clean eggs.
+
+    Train prior: crack boxes are small (~7% area); clean/dirty are whole-egg
+    (~85% area). A whole-egg 'crack' is almost always a clean mislabel.
+    """
+    lab = str(det.get('label') or '').lower()
+    if lab != 'crack':
+        return det
+    conf01 = float(det.get('confidence') or 0.0)
+    if conf01 > 1.0:
+        conf01 = conf01 / 100.0
+    box = det.get('box') or [0, 0, 0, 0]
+    bw = max(0.0, float(box[2]) - float(box[0]))
+    bh = max(0.0, float(box[3]) - float(box[1]))
+    area_frac = (bw * bh) / max(1.0, float(src_w) * float(src_h))
+    # Whole-egg-sized crack → Clean (never reject a clean shell as Crack).
+    if area_frac >= CRACK_MAX_AREA_FRAC:
+        out = dict(det)
+        out['label'] = 'clean'
+        out['classId'] = _labels.index('clean') if 'clean' in _labels else 0
+        out['relabel'] = 'crack_large_box_to_clean'
+        return out
+    # Localized crack still needs a hot score + dark-line proof.
+    if conf01 < CRACK_CONF_MIN:
+        return None
+    if not _crack_line_evidence(bgr, box):
+        out = dict(det)
+        out['label'] = 'clean'
+        out['classId'] = _labels.index('clean') if 'clean' in _labels else 0
+        out['confidence'] = max(float(det.get('confidence') or 0.0), 40.0)
+        out['relabel'] = 'crack_no_line_to_clean'
+        return out
+    return det
+
+
 def _decode_yolo(out: np.ndarray, scale: float, pad_x: int, pad_y: int, src_w: int, src_h: int):
     """Decode YOLOv8 TFLite [1, 4+nc, N] → list of detections in source pixels."""
     arr = np.squeeze(out)
@@ -155,7 +254,13 @@ def _decode_yolo(out: np.ndarray, scale: float, pad_x: int, pad_y: int, src_w: i
     cls_scores = pred[:, 4:4 + nc]
     cls_ids = np.argmax(cls_scores, axis=1)
     confs = cls_scores[np.arange(len(cls_ids)), cls_ids]
-    mask = confs >= CONF_MIN
+    # Per-class floor: crack starts higher so clean shells do not pass as Crack.
+    floors = np.full(len(confs), CONF_MIN, dtype=np.float64)
+    for i, cid in enumerate(cls_ids):
+        name = _labels[int(cid)] if 0 <= int(cid) < len(_labels) else ''
+        if name == 'crack':
+            floors[i] = max(CONF_MIN, min(CRACK_CONF_MIN, 0.45))
+    mask = confs >= floors
     if not np.any(mask):
         return []
     boxes_xywh = boxes_xywh[mask]
@@ -346,7 +451,13 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
         out = _interpreter.get_tensor(_out_detail['index']).copy()
     _last_ms = (time.perf_counter() - t0) * 1000.0
     _infer_n += 1
-    dets = _decode_yolo(out, scale, pad_x, pad_y, w, h)
+    raw_dets = _decode_yolo(out, scale, pad_x, pad_y, w, h)
+    # Clean eggs were locking as Crack — sanitize before scoring/winner.
+    dets = []
+    for d in raw_dets:
+        fixed = _sanitize_crack_det(bgr, d, w, h)
+        if fixed is not None:
+            dets.append(fixed)
 
     scores = {'clean': 0.0, 'crack': 0.0, 'dirty': 0.0}
     enriched = []
@@ -380,22 +491,33 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
             'colorBgr': [int(c) for c in color],
         })
 
-    # One winning class among Clean / Dirty / Crack (Roboflow-style argmax).
-    # Detection confidence is 0..100 (see _decode_yolo). Do not promote Crack
-    # over a stronger Dirty score — manure smear ≠ crack.
+    # Surface first (Clean/Dirty). Crack only wins when it clearly beats the
+    # surface score — stops clean shells with a weak crack fire from rejecting.
     clean_s = float(scores.get('clean') or 0.0)
     dirty_s = float(scores.get('dirty') or 0.0)
     crack_s = float(scores.get('crack') or 0.0)
     surface = 'dirty' if dirty_s >= clean_s else 'clean'
     surface_score = max(clean_s, dirty_s)
-    ranked = [('dirty', dirty_s), ('crack', crack_s), ('clean', clean_s)]
-    ranked.sort(key=lambda x: x[1], reverse=True)
-    label, conf = ranked[0]
     conf_floor = CONF_MIN * 100.0 if CONF_MIN <= 1.0 else CONF_MIN
-    has_crack = label == 'crack' and conf >= conf_floor
-    if conf < conf_floor:
-        label = ''
-        conf = 0.0
+    crack_floor = max(conf_floor, CRACK_CONF_MIN * 100.0)
+    has_crack = (
+        crack_s >= crack_floor
+        and crack_s + 0.01 >= surface_score + CRACK_OVER_SURFACE
+    )
+    if has_crack:
+        label, conf = 'crack', crack_s
+    elif surface_score >= conf_floor:
+        label, conf = surface, surface_score
+    else:
+        # Fallback argmax only when surface is empty — still block soft Crack.
+        ranked = [('dirty', dirty_s), ('clean', clean_s), ('crack', crack_s)]
+        ranked.sort(key=lambda x: x[1], reverse=True)
+        label, conf = ranked[0]
+        if label == 'crack' and conf < crack_floor:
+            label, conf = '', 0.0
+        elif conf < conf_floor:
+            label, conf = '', 0.0
+        has_crack = label == 'crack'
 
     # Roboflow-style predictions (center x/y + width/height, confidence 0..1).
     class_title = {'clean': 'Clean', 'crack': 'Crack', 'dirty': 'Dirty'}
@@ -450,6 +572,7 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
         'inferMs': round(_last_ms, 1),
         'model': str(MODEL_PATH),
         'labels': list(_labels),
+        **_grading_thresholds(),
     }
 
 
@@ -534,7 +657,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Access-Control-Allow-Origin', '*')
             self.send_header('Cache-Control', 'no-store')
-            self.send_header('Connection', 'close')
+            # HTTP/1.1 + Content-Length: keep the backend's connection alive so
+            # every SCAN tick does not pay a fresh TCP handshake.
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -550,6 +674,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path in ('/health', '/'):
+            # A file on disk is NOT readiness: the backend must not start grading
+            # until the interpreter has allocated tensors and can actually infer.
             body = json.dumps({
                 'ok': _ready,
                 'ready': _ready,
@@ -561,8 +687,11 @@ class Handler(BaseHTTPRequestHandler):
                 'lastInferMs': _last_ms,
                 'error': _load_error,
                 'port': PORT,
+                # Grading settings are advertised so the backend never has to
+                # guess a different Crack floor / margin than the relay uses.
+                **_grading_thresholds(),
             }).encode('utf-8')
-            self._send(200 if _ready or MODEL_PATH.is_file() else 503, body)
+            self._send(200 if _ready else 503, body)
             return
         self._send(404, b'{"ok":false,"error":"not found"}')
 

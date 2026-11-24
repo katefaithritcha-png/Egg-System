@@ -33,10 +33,29 @@ const PROXY_PREFIXES = [
   '/ping',
   '/evidence',
   '/latest-evidence.jpg',
-  '/snapshot.jpg',
 ];
 
+/** Flutter SPA pages — must NOT be proxied to the farm API (prefix /auth/ would steal them). */
+const AUTH_SPA_PATHS = new Set([
+  '/auth',
+  '/auth/forgot',
+  '/auth/verify',
+  '/auth/reset',
+]);
+
+function normalizePath(pathname) {
+  if (pathname.length > 1 && pathname.endsWith('/')) {
+    return pathname.slice(0, -1);
+  }
+  return pathname || '/';
+}
+
 function shouldProxy(pathname) {
+  const bare = normalizePath(pathname);
+  // Keep hosted UI routes on Assets; only real /auth/* API calls go upstream.
+  if (AUTH_SPA_PATHS.has(bare)) {
+    return false;
+  }
   return PROXY_PREFIXES.some((p) => {
     if (p.endsWith('/')) {
       return pathname === p.slice(0, -1) || pathname.startsWith(p);
@@ -45,14 +64,14 @@ function shouldProxy(pathname) {
   });
 }
 
-/** /farm/health → /health so hosted UI can use same-origin /farm/* if desired. */
+/**
+ * Only rewrite known /farm aliases.
+ * Do NOT strip /farm from /farm/snapshot — that API lives at /farm/snapshot on the farm.
+ * (Old rewrite turned it into /snapshot and broke inventory sync.)
+ */
 function upstreamPath(pathname) {
-  if (pathname === '/farm' || pathname === '/farm/') {
+  if (pathname === '/farm' || pathname === '/farm/' || pathname === '/farm/health') {
     return '/health';
-  }
-  if (pathname.startsWith('/farm/')) {
-    const rest = pathname.slice('/farm'.length);
-    return rest.startsWith('/') ? rest : '/' + rest;
   }
   return pathname;
 }
@@ -140,6 +159,8 @@ export default {
           path === '/ping' ||
           path === '/api/ping' ||
           path.startsWith('/auth/') ||
+          path === '/farm/snapshot' ||
+          path.startsWith('/farm/') ||
           path === '/downloads' ||
           path.startsWith('/downloads/')
         ) {
@@ -178,23 +199,46 @@ export default {
 
     if (env.ASSETS) {
       const assetRes = await env.ASSETS.fetch(request);
-      const ct = (assetRes.headers.get('content-type') || '').toLowerCase();
       const path = url.pathname || '/';
-      const bustCache =
+      const headers = new Headers(assetRes.headers);
+
+      // Heavy engine files rarely change — cache so return visits are fast.
+      // App shell JS/HTML still no-store so deploys show up immediately.
+      const longLived =
+        path.startsWith('/canvaskit/') ||
+        path.startsWith('/assets/') ||
+        path.startsWith('/icons/') ||
+        path.endsWith('.wasm') ||
+        path.endsWith('.otf') ||
+        path.endsWith('.ttf') ||
+        path.endsWith('.png') ||
+        path.endsWith('.jpg') ||
+        path.endsWith('.jpeg') ||
+        path.endsWith('.webp') ||
+        path.endsWith('.frag');
+      const appShell =
         path === '/' ||
         path.endsWith('.html') ||
-        path.endsWith('.js') ||
-        path.endsWith('.json') ||
-        ct.includes('text/html') ||
-        ct.includes('javascript') ||
-        ct.includes('json');
-      if (!bustCache) {
-        return assetRes;
+        path.endsWith('main.dart.js') ||
+        path.endsWith('flutter.js') ||
+        path.endsWith('flutter_bootstrap.js') ||
+        path.endsWith('flutter_service_worker.js') ||
+        path.endsWith('version.json') ||
+        path.endsWith('manifest.json');
+
+      if (longLived) {
+        headers.set('Cache-Control', 'public, max-age=2592000, immutable');
+        headers.set('CDN-Cache-Control', 'public, max-age=2592000');
+        headers.delete('Pragma');
+      } else if (appShell) {
+        headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        headers.set('Pragma', 'no-cache');
+        headers.set('CDN-Cache-Control', 'no-store');
+      } else {
+        headers.set('Cache-Control', 'public, max-age=86400');
+        headers.set('CDN-Cache-Control', 'public, max-age=86400');
       }
-      const headers = new Headers(assetRes.headers);
-      headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-      headers.set('Pragma', 'no-cache');
-      headers.set('CDN-Cache-Control', 'no-store');
+
       return new Response(assetRes.body, {
         status: assetRes.status,
         statusText: assetRes.statusText,

@@ -1,0 +1,10 @@
+{
+    "versionName":  "1.1.0",
+    "versionCode":  4,
+    "apkPath":  "/downloads/smartsort.apk",
+    "apkUrl":  "https://egg-farm.eggsorting.site/downloads/smartsort.apk",
+    "apkUrlWorker":  "https://egg-system.paghasianjustine.workers.dev/downloads/smartsort.apk",
+    "downloadPage":  "https://egg-system.paghasianjustine.workers.dev/downloads",
+    "releasedAt":  "2026-11-16T06:11:31Z",
+    "changelog":  "15-day MFA device trust, dual OTP, OTA updates."
+}

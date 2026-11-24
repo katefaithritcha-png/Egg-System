@@ -4,6 +4,7 @@ import re
 import sys
 import tempfile
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 from pathlib import Path
 
@@ -152,6 +153,8 @@ class AuthTests(unittest.TestCase):
         trust = str((first.get('deviceTrust') or {}).get('token') or '')
         self.assertTrue(trust)
         self.assertEqual(int(first.get('mfaIntervalDays') or 0), 15)
+        expires_at = str((first.get('deviceTrust') or {}).get('expiresAt') or '')
+        self.assertTrue(expires_at)
         # Same device trust → password login returns a session with no OTP.
         again = self.client.post(
             '/auth/login',
@@ -165,6 +168,11 @@ class AuthTests(unittest.TestCase):
         body = again.get_json() or {}
         self.assertTrue(body.get('mfaSkipped'))
         self.assertIn('token', (body.get('session') or {}))
+        # Expiry must not slide — same expiresAt after a trusted login.
+        self.assertEqual(
+            str((body.get('deviceTrust') or {}).get('expiresAt') or ''),
+            expires_at,
+        )
         # Wrong trust still requires MFA.
         bad = self.client.post(
             '/auth/login',
@@ -176,6 +184,32 @@ class AuthTests(unittest.TestCase):
         )
         self.assertEqual(bad.status_code, 403)
         self.assertEqual(bad.get_json()['code'], 'mfa_required')
+
+    def test_expired_device_trust_requires_code_again(self) -> None:
+        """After 15 days the stored trust is dead — every user must get a new code."""
+        first = self._login_with_mfa('admin@eggsystem.local', 'AdminPass1')
+        trust = str((first.get('deviceTrust') or {}).get('token') or '')
+        self.assertTrue(trust)
+        row = auth.farm_store.get_device_trust(auth.hash_token(trust))
+        assert row is not None
+        # Force expiry as if 15 days already passed.
+        row['expires_at'] = auth._iso(auth._utcnow() - timedelta(seconds=5))
+        auth.farm_store.save_device_trust(row)
+        again = self.client.post(
+            '/auth/login',
+            json={
+                'email': 'admin@eggsystem.local',
+                'password': 'AdminPass1',
+                'deviceTrustToken': trust,
+            },
+        )
+        self.assertEqual(again.status_code, 403, again.get_data(as_text=True))
+        body = again.get_json() or {}
+        self.assertEqual(body.get('code'), 'mfa_required')
+        self.assertTrue(body.get('mfaRequired'))
+        self.assertNotIn('session', body)
+        # Trust record removed once expired.
+        self.assertIsNone(auth.farm_store.get_device_trust(auth.hash_token(trust)))
 
     def test_firebase_password_opens_account_missing_from_farm_db(self) -> None:
         email = 'firebase-only@eggsystem.local'

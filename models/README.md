@@ -4,13 +4,11 @@ ESP32-CAM pushes JPEG only. Classification runs on the laptop via a **local rela
 
 | File / folder | Role |
 |---------------|------|
-| `weight1.tflite` | Latest trained export (installed 2026-11-16) |
-| `weight.tflite` | **Source of truth** — same bytes as current `weight1.tflite` |
-| `egg_quality_detection.tflite` | **LIVE** copy used by relay `:8090` (same bytes as `weight.tflite`) |
+| `egg_quality_detection.tflite` | **LIVE** model used by relay `:8090` |
 | `egg_quality_detection.labels.txt` | Class order: `clean`, `crack`, `dirty` |
-| `savedmodel/` | Empty / presence helper (optional) |
+| `savedmodel/` | Boot presence helper for farm start |
 
-Legacy Ultralytics `.pt` egg weights (`egg_quality.pt`, `best.pt`, `cleanegg.pt`, etc.) were removed. Live grading is TFLite-only (`QUALITY_ENGINE=tflite_relay`).
+Duplicate `weight.tflite` / `weight1.tflite` copies were removed (same bytes as live; not loaded by the relay). Live grading is TFLite-only (`QUALITY_ENGINE=tflite_relay`).
 
 ## Live stream paint (matches Roboflow train)
 
@@ -25,5 +23,5 @@ When both apply you see e.g. purple/red whole-egg + sky-blue crack spot (`Clean+
 
 Started by `start-egg-farm.bat` / `backend\start-egg-quality-relay.ps1`:
 
-- Health: `http://127.0.0.1:8090/health`  
-- Classify: `POST http://127.0.0.1:8090/classify` (raw JPEG body)
+- Health: `http://127.0.0.1:8090/health` — **200 only when the model is actually loaded** (503 while warming/failed). Also publishes `confMinPct`, `crackConfMinPct`, `crackMarginPct` so the backend never guesses the relay's grading floors.  
+- Classify: `POST http://127.0.0.1:8090/classify` (raw JPEG body) — returns `label` / `surface` / `hasCrack` plus the same thresholds. The backend uses this verdict directly; the TF sidecar forwards it (and the polygons) to the Live Camera HUD.

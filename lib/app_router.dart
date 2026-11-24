@@ -13,7 +13,9 @@ import 'csv_download.dart';
 import 'egg_breakpoints.dart';
 import 'iot_egg_reading.dart';
 import 'flutter_conversion.dart';
+import 'app_theme.dart';
 import 'live_cam_mjpeg.dart';
+import 'settings_screen.dart';
 
 String _homeRoute(AppState appState) {
   return appState.isSales ? AppPaths.sales : AppPaths.dashboard;
@@ -32,6 +34,7 @@ class AppRouter {
     AppPaths.profile,
     AppPaths.accounts,
     AppPaths.sales,
+    AppPaths.settings,
   };
 
   static Route<dynamic> onGenerateRoute(
@@ -93,15 +96,13 @@ class AppRouter {
       return _page(settings, AuthRequiredScreen(requestedPath: path));
     }
 
-    // Seller desk: only sales routes (plus profile).
+    // Seller desk: sales routes + Profile + Settings.
     if (appState.isSales &&
         path != AppPaths.sales &&
         path != AppPaths.profile &&
+        path != AppPaths.settings &&
         path != AppPaths.reports) {
-      return _page(
-        settings,
-        RedirectScreen(from: path, to: AppPaths.sales),
-      );
+      return _page(settings, RedirectScreen(from: path, to: AppPaths.sales));
     }
 
     // Egg Sales desk is seller-only; admin uses dashboard sales widgets.
@@ -112,7 +113,8 @@ class AppRouter {
       );
     }
 
-    // Worker floor: no Egg Sales desk / accounts / inventory / reports sales.
+    // Worker floor: no Egg Sales desk / accounts / inventory.
+    // Settings (theme) is available to every signed-in role.
     if (appState.isWorker &&
         (path == AppPaths.sales ||
             path == AppPaths.accounts ||
@@ -123,9 +125,7 @@ class AppRouter {
       );
     }
 
-    if (path == AppPaths.reports &&
-        !appState.isAdmin &&
-        !appState.isSales) {
+    if (path == AppPaths.reports && !appState.isAdmin && !appState.isSales) {
       return _page(
         settings,
         AccessDeniedScreen(appState: appState, requestedPath: path),
@@ -156,6 +156,16 @@ class AppRouter {
         return _page(settings, ProfileScreen(appState: appState));
       case AppPaths.accounts:
         return _page(settings, AccountScreen(appState: appState));
+      case AppPaths.settings:
+        return _page(
+          settings,
+          EggScaffold(
+            appState: appState,
+            title: 'Settings',
+            selectedRoute: AppPaths.settings,
+            body: SettingsBody(appState: appState),
+          ),
+        );
       case AppPaths.sales:
         return _page(settings, EggSalesScreen(appState: appState));
       default:
@@ -225,9 +235,9 @@ class _AuthRequiredScreenState extends State<AuthRequiredScreen> {
   @override
   Widget build(BuildContext context) {
     return _StatusScaffold(
-      title: 'Authentication Required',
-      message: 'Sign in to open ${widget.requestedPath}.',
-      actionLabel: 'Open sign in',
+      title: 'Please sign in',
+      message: 'Sign in to continue to SmartSort.',
+      actionLabel: 'Sign in',
       onPressed: () =>
           Navigator.of(context).pushReplacementNamed(AppPaths.auth),
     );
@@ -247,10 +257,10 @@ class AccessDeniedScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _StatusScaffold(
-      title: 'Access Denied',
+      title: 'This page isn’t available',
       message:
-          '$requestedPath is not available for your role (${appState.role?.name ?? 'guest'}).',
-      actionLabel: 'Back to dashboard',
+          'Your account doesn’t have access to this part of SmartSort. Ask an admin if you need it.',
+      actionLabel: 'Back to Home',
       onPressed: () =>
           Navigator.of(context).pushReplacementNamed(AppPaths.dashboard),
     );
@@ -277,14 +287,12 @@ class NotFoundScreen extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           const Text(
-            'The requested route is not defined in the Flutter scaffold.',
-            style: TextStyle(fontSize: 16),
+            'We couldn’t find that page. It may have moved, or the link is outdated.',
+            style: TextStyle(fontSize: 16, height: 1.4),
           ),
-          const SizedBox(height: 12),
-          Text('Requested route: $requestedPath'),
           const SizedBox(height: 24),
           const Text(
-            'Try one of these routes:',
+            'Try one of these:',
             style: TextStyle(fontWeight: FontWeight.bold),
           ),
           const SizedBox(height: 12),
@@ -294,7 +302,25 @@ class NotFoundScreen extends StatelessWidget {
             children: FlutterConversion.primaryRoutes
                 .map(
                   (String route) => ActionChip(
-                    label: Text(route),
+                    label: Text(
+                      route == AppPaths.dashboard
+                          ? 'Home'
+                          : route == AppPaths.production
+                          ? 'Production'
+                          : route == AppPaths.inventory
+                          ? 'Inventory'
+                          : route == AppPaths.sales
+                          ? 'Sales'
+                          : route == AppPaths.reports
+                          ? 'Reports'
+                          : route == AppPaths.profile
+                          ? 'Profile'
+                          : route == AppPaths.settings
+                          ? 'Settings'
+                          : route == AppPaths.accounts
+                          ? 'Accounts'
+                          : route,
+                    ),
                     onPressed: () =>
                         Navigator.of(context).pushReplacementNamed(route),
                   ),
@@ -482,7 +508,9 @@ class _AuthScreenState extends State<AuthScreen> {
     String mode = 'verify',
   }) {
     if (message != null && message.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
     }
     Navigator.of(context).pushNamed(
       AppPaths.verifyEmail,
@@ -501,23 +529,26 @@ class _AuthScreenState extends State<AuthScreen> {
     setState(() {
       _awaitingMfa = true;
       _error = null;
-      _info = info ??
-          'Password accepted. Enter the 6-digit code we sent to your Gmail.';
+      _info =
+          info ??
+          'Almost there — enter the 6-digit code we sent to your Gmail.';
       _submitting = false;
     });
   }
 
   Future<void> _submit() async {
-    final FormState? form = _formKey.currentState;
-    if (form == null || !form.validate()) {
-      return;
-    }
-
     final String email = _emailController.text.trim();
     final String password = _passwordController.text;
 
+    // MFA step: skip Form validators (disabled email/password still re-validate
+    // on some web builds and can block Finish sign-in silently).
     if (_awaitingMfa) {
       await _submitMfaCode(email: email, password: password);
+      return;
+    }
+
+    final FormState? form = _formKey.currentState;
+    if (form == null || !form.validate()) {
       return;
     }
 
@@ -539,37 +570,46 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) {
         return;
       }
-      // SMS / Gmail MFA after password (skipped for 15 days once this device is trusted).
-      if (error.code == 'phone_required') {
-        setState(() => _error = error.message);
-        return;
-      }
+      // Channel MFA after password (skipped for 15 days once this device is trusted).
       if (error.isMfaRequired ||
           error.code == 'email_delivery_failed' ||
-          error.code == 'otp_delivery_failed') {
-        final String dest = (error.phoneMasked ?? '').trim().isNotEmpty
-            ? error.phoneMasked!
+          error.code == 'otp_delivery_failed' ||
+          error.code == 'phone_required') {
+        final bool sms =
+            error.isSmsChannel ||
+            ((error.phoneMasked ?? '').trim().isNotEmpty &&
+                error.message.toLowerCase().contains('sms'));
+        final String dest = sms
+            ? ((error.phoneMasked ?? '').trim().isNotEmpty
+                  ? error.phoneMasked!
+                  : 'your phone')
             : email;
         _enterMfaStep(
           presetCode: error.verificationCode,
-          info: error.code == 'otp_delivery_failed' ||
-                  error.code == 'email_delivery_failed'
+          info:
+              error.code == 'otp_delivery_failed' ||
+                  error.code == 'email_delivery_failed' ||
+                  error.code == 'phone_required'
               ? error.message
-              : error.message.toLowerCase().contains('sms otp failed')
-                  ? 'Password accepted. SMS failed — enter the 6-digit code from Gmail ($email). '
-                      'After this, this device stays trusted for 15 days.'
-                  : 'Password accepted. Enter the 6-digit code sent to $dest (SMS) and $email (Gmail). '
-                      'After this, this device stays trusted for 15 days.',
+              : sms
+              ? 'Great — enter the 6-digit code sent by SMS to $dest. '
+                    'This device will stay signed in for 15 days.'
+              : 'Great — enter the 6-digit code sent to $email. '
+                    'This device will stay signed in for 15 days.',
         );
+        // _enterMfaStep already clears _submitting so the MFA fields are usable.
         return;
       }
       if (error.isUnverified) {
+        final bool sms = error.isSmsChannel;
         _openVerifyEmail(
           email: email,
           password: password,
           verificationCode: error.verificationCode,
           mode: 'verify',
-          message: 'Check $email for the 6-digit code.',
+          message: sms
+              ? 'Check your phone for the 6-digit code.'
+              : 'Check $email for the 6-digit code — and Spam if you don’t see it.',
         );
         return;
       }
@@ -581,7 +621,7 @@ class _AuthScreenState extends State<AuthScreen> {
       setState(() {
         _error = error is AuthException
             ? error.message
-            : 'Cannot reach the farm server. Check your connection and try again.';
+            : 'Can’t connect right now. Check your internet and try again.';
       });
     } finally {
       if (mounted && !_awaitingMfa) {
@@ -596,7 +636,7 @@ class _AuthScreenState extends State<AuthScreen> {
   }) async {
     final String code = _mfaCodeController.text.replaceAll(RegExp(r'\D'), '');
     if (code.length != 6) {
-      setState(() => _error = 'Enter all 6 digits from your Gmail.');
+      setState(() => _error = 'Please enter all 6 digits from your code.');
       return;
     }
     setState(() {
@@ -614,12 +654,25 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = error.message);
-    } catch (_) {
+      setState(() {
+        _info = null;
+        _error = error.message;
+      });
+    } catch (error) {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to verify the code. Try again.');
+      final String detail = error.toString();
+      setState(() {
+        _info = null;
+        _error = detail.contains('TimeoutException')
+            ? 'That took a little too long. Wait a moment, then try the newest code.'
+            : detail.contains('SocketException') ||
+                  detail.contains('ClientException') ||
+                  detail.contains('Failed to fetch')
+            ? 'Can’t connect right now. Check your internet and try again.'
+            : 'That code didn’t work. Double-check the newest one and try again.';
+      });
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -631,7 +684,7 @@ class _AuthScreenState extends State<AuthScreen> {
     final String email = _emailController.text.trim();
     final String password = _passwordController.text;
     if (email.isEmpty) {
-      setState(() => _error = 'Enter your Gmail first.');
+      setState(() => _error = 'Please enter your Gmail first.');
       return;
     }
     setState(() {
@@ -646,11 +699,25 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) {
         return;
       }
+      // Always clear the old digits — a resend invalidates the previous code.
       if ((result.verificationCode ?? '').trim().isNotEmpty) {
         _mfaCodeController.text = result.verificationCode!.trim();
+      } else {
+        _mfaCodeController.clear();
       }
+      final bool sms =
+          result.smsSent ||
+          (result.otpChannel ?? '').trim().toLowerCase() == 'sms';
+      final String dest = sms
+          ? ((result.phoneMasked ?? '').trim().isNotEmpty
+                ? result.phoneMasked!
+                : 'your phone')
+          : email;
       setState(() {
-        _info = 'A new sign-in code was sent to $email. Check Gmail (and Spam).';
+        _error = null;
+        _info = sms
+            ? 'We sent a fresh code by SMS to $dest. Use the newest one.'
+            : 'We sent a fresh code to $email. Use the newest one from Gmail (check Spam too).';
       });
     } on AuthException catch (error) {
       if (!mounted) {
@@ -661,7 +728,10 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to resend the code right now.');
+      setState(
+        () =>
+            _error = 'Couldn’t resend just now. Please try again in a moment.',
+      );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -750,8 +820,9 @@ class _AuthScreenState extends State<AuthScreen> {
           SafeArea(
             child: LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
-                final double formWidth =
-                    constraints.maxWidth.clamp(0, 420).toDouble();
+                final double formWidth = constraints.maxWidth
+                    .clamp(0, 420)
+                    .toDouble();
                 return SingleChildScrollView(
                   padding: EdgeInsets.fromLTRB(
                     20,
@@ -770,320 +841,369 @@ class _AuthScreenState extends State<AuthScreen> {
                           mainAxisAlignment: MainAxisAlignment.center,
                           mainAxisSize: MainAxisSize.min,
                           children: <Widget>[
-                      // Brand icon sits on the card — one leveled block.
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: const Color(0xD9241C16),
-                          borderRadius: BorderRadius.circular(22),
-                          border: Border.all(color: const Color(0x33FFFFFF)),
-                          boxShadow: const <BoxShadow>[
-                            BoxShadow(
-                              color: Color(0x66000000),
-                              blurRadius: 28,
-                              offset: Offset(0, 12),
-                            ),
-                          ],
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(24, 22, 24, 22),
-                          child: Form(
-                            key: _formKey,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: <Widget>[
-                    Center(
-                      child: ClipOval(
-                        child: Image.asset(
-                          'assets/egg-logo.png',
-                          width: 64,
-                          height: 64,
-                          fit: BoxFit.cover,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'SMARTSORT',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Color(0xFFE8B84A),
-                        fontSize: 24,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.4,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    const Text(
-                      'EGG SIZING, SORTING & INVENTORY SYSTEM',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: Color(0xFFE8B84A),
-                        fontSize: 9,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.2,
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    Text(
-                      _awaitingMfa ? '2-step verification' : 'Welcome Back!',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: _ink,
-                        fontSize: 26,
-                        fontWeight: FontWeight.w800,
-                        height: 1.15,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      _awaitingMfa
-                          ? 'Enter the code from your Gmail to finish signing in'
-                          : 'Log in to continue to SMARTSORT',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: _muted,
-                        fontSize: 14,
-                        height: 1.3,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    _fieldLabel('Email'),
-                    TextFormField(
-                      controller: _emailController,
-                      enabled: !_awaitingMfa,
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: TextInputAction.next,
-                      cursorColor: _orange,
-                      style: const TextStyle(color: Colors.white, fontSize: 15),
-                      validator: _validateEmail,
-                      decoration: _fieldDecoration(
-                        icon: Icons.mail_outline_rounded,
-                        hintText: 'Enter your email',
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    _fieldLabel('Password'),
-                    TextFormField(
-                      controller: _passwordController,
-                      enabled: !_awaitingMfa,
-                      obscureText: _obscurePassword,
-                      textInputAction: _awaitingMfa
-                          ? TextInputAction.next
-                          : TextInputAction.done,
-                      cursorColor: _orange,
-                      style: const TextStyle(color: Colors.white, fontSize: 15),
-                      onFieldSubmitted: (_) {
-                        if (!_awaitingMfa) {
-                          _submit();
-                        }
-                      },
-                      validator: (String? value) {
-                        if ((value ?? '').isEmpty) {
-                          return 'Password is required';
-                        }
-                        return null;
-                      },
-                      decoration: _fieldDecoration(
-                        icon: Icons.lock_outline_rounded,
-                        hintText: 'Enter your password',
-                        suffixIcon: IconButton(
-                          onPressed: () {
-                            setState(() {
-                              _obscurePassword = !_obscurePassword;
-                            });
-                          },
-                          icon: Icon(
-                            _obscurePassword
-                                ? Icons.visibility_outlined
-                                : Icons.visibility_off_outlined,
-                            color: const Color(0xFFB7AA9A),
-                            size: 20,
-                          ),
-                        ),
-                      ),
-                    ),
-                    if (_awaitingMfa) ...<Widget>[
-                      const SizedBox(height: 16),
-                      _fieldLabel('Sign-in code'),
-                      TextFormField(
-                        controller: _mfaCodeController,
-                        keyboardType: TextInputType.number,
-                        textInputAction: TextInputAction.done,
-                        cursorColor: _orange,
-                        maxLength: 6,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 22,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 8,
-                        ),
-                        inputFormatters: <TextInputFormatter>[
-                          FilteringTextInputFormatter.digitsOnly,
-                          LengthLimitingTextInputFormatter(6),
-                        ],
-                        onFieldSubmitted: (_) => _submit(),
-                        decoration: _fieldDecoration(
-                          icon: Icons.pin_outlined,
-                          hintText: '6-digit code',
-                        ).copyWith(counterText: ''),
-                      ),
-                    ],
-                    if (!_awaitingMfa) ...<Widget>[
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        alignment: WrapAlignment.spaceBetween,
-                        children: <Widget>[
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: Checkbox(
-                                  value: _rememberMe,
-                                  onChanged: (bool? value) {
-                                    setState(
-                                      () => _rememberMe = value ?? false,
-                                    );
-                                  },
-                                  activeColor: _orange,
-                                  side: const BorderSide(
-                                    color: Color(0xFFB7AA9A),
+                            // Brand icon sits on the card — one leveled block.
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xD9241C16),
+                                borderRadius: BorderRadius.circular(22),
+                                border: Border.all(
+                                  color: const Color(0x33FFFFFF),
+                                ),
+                                boxShadow: const <BoxShadow>[
+                                  BoxShadow(
+                                    color: Color(0x66000000),
+                                    blurRadius: 28,
+                                    offset: Offset(0, 12),
                                   ),
-                                  materialTapTargetSize:
-                                      MaterialTapTargetSize.shrinkWrap,
-                                  visualDensity: VisualDensity.compact,
+                                ],
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  24,
+                                  22,
+                                  24,
+                                  22,
+                                ),
+                                child: Form(
+                                  key: _formKey,
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: <Widget>[
+                                      Center(
+                                        child: ClipOval(
+                                          child: Image.asset(
+                                            'assets/egg-logo.png',
+                                            width: 64,
+                                            height: 64,
+                                            fit: BoxFit.cover,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      const Text(
+                                        'SMARTSORT',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: Color(0xFFE8B84A),
+                                          fontSize: 24,
+                                          fontWeight: FontWeight.w800,
+                                          letterSpacing: 1.4,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      const Text(
+                                        'Egg sizing, sorting & inventory — made simple',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          color: Color(0xFFE8B84A),
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          letterSpacing: 0.1,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 18),
+                                      Text(
+                                        _awaitingMfa
+                                            ? 'One more step'
+                                            : 'Welcome back',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: _ink,
+                                          fontSize: 26,
+                                          fontWeight: FontWeight.w800,
+                                          height: 1.15,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        _awaitingMfa
+                                            ? 'Enter the code from your Gmail to finish signing in'
+                                            : 'Sign in to continue to your farm dashboard',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: _muted,
+                                          fontSize: 14,
+                                          height: 1.3,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 24),
+                                      _fieldLabel('Email'),
+                                      TextFormField(
+                                        controller: _emailController,
+                                        enabled: !_awaitingMfa,
+                                        keyboardType:
+                                            TextInputType.emailAddress,
+                                        textInputAction: TextInputAction.next,
+                                        cursorColor: _orange,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 15,
+                                        ),
+                                        validator: _validateEmail,
+                                        decoration: _fieldDecoration(
+                                          icon: Icons.mail_outline_rounded,
+                                          hintText: 'yourname@gmail.com',
+                                        ),
+                                      ),
+                                      const SizedBox(height: 16),
+                                      _fieldLabel('Password'),
+                                      TextFormField(
+                                        controller: _passwordController,
+                                        enabled: !_awaitingMfa,
+                                        obscureText: _obscurePassword,
+                                        textInputAction: _awaitingMfa
+                                            ? TextInputAction.next
+                                            : TextInputAction.done,
+                                        cursorColor: _orange,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 15,
+                                        ),
+                                        onFieldSubmitted: (_) {
+                                          if (!_awaitingMfa) {
+                                            _submit();
+                                          }
+                                        },
+                                        validator: (String? value) {
+                                          if ((value ?? '').isEmpty) {
+                                            return 'Please enter your password';
+                                          }
+                                          return null;
+                                        },
+                                        decoration: _fieldDecoration(
+                                          icon: Icons.lock_outline_rounded,
+                                          hintText: 'Your password',
+                                          suffixIcon: IconButton(
+                                            onPressed: () {
+                                              setState(() {
+                                                _obscurePassword =
+                                                    !_obscurePassword;
+                                              });
+                                            },
+                                            icon: Icon(
+                                              _obscurePassword
+                                                  ? Icons.visibility_outlined
+                                                  : Icons
+                                                        .visibility_off_outlined,
+                                              color: const Color(0xFFB7AA9A),
+                                              size: 20,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      if (_awaitingMfa) ...<Widget>[
+                                        const SizedBox(height: 16),
+                                        _fieldLabel('Sign-in code'),
+                                        TextFormField(
+                                          controller: _mfaCodeController,
+                                          keyboardType: TextInputType.number,
+                                          textInputAction: TextInputAction.done,
+                                          cursorColor: _orange,
+                                          maxLength: 6,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 22,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: 8,
+                                          ),
+                                          inputFormatters: <TextInputFormatter>[
+                                            FilteringTextInputFormatter
+                                                .digitsOnly,
+                                            LengthLimitingTextInputFormatter(6),
+                                          ],
+                                          onFieldSubmitted: (_) => _submit(),
+                                          decoration: _fieldDecoration(
+                                            icon: Icons.pin_outlined,
+                                            hintText: '6-digit code',
+                                          ).copyWith(counterText: ''),
+                                        ),
+                                      ],
+                                      if (!_awaitingMfa) ...<Widget>[
+                                        const SizedBox(height: 8),
+                                        Wrap(
+                                          spacing: 8,
+                                          runSpacing: 4,
+                                          crossAxisAlignment:
+                                              WrapCrossAlignment.center,
+                                          alignment: WrapAlignment.spaceBetween,
+                                          children: <Widget>[
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: <Widget>[
+                                                SizedBox(
+                                                  width: 22,
+                                                  height: 22,
+                                                  child: Checkbox(
+                                                    value: _rememberMe,
+                                                    onChanged: (bool? value) {
+                                                      setState(
+                                                        () => _rememberMe =
+                                                            value ?? false,
+                                                      );
+                                                    },
+                                                    activeColor: _orange,
+                                                    side: const BorderSide(
+                                                      color: Color(0xFFB7AA9A),
+                                                    ),
+                                                    materialTapTargetSize:
+                                                        MaterialTapTargetSize
+                                                            .shrinkWrap,
+                                                    visualDensity:
+                                                        VisualDensity.compact,
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                const Text(
+                                                  'Remember me',
+                                                  style: TextStyle(
+                                                    color: _muted,
+                                                    fontSize: 14,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            TextButton(
+                                              onPressed: () =>
+                                                  Navigator.of(
+                                                    context,
+                                                  ).pushNamed(
+                                                    AppPaths.forgotPassword,
+                                                  ),
+                                              style: TextButton.styleFrom(
+                                                foregroundColor: _orange,
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 4,
+                                                    ),
+                                              ),
+                                              child: const Text(
+                                                'Forgot Password?',
+                                                style: TextStyle(
+                                                  color: _orange,
+                                                  fontWeight: FontWeight.w600,
+                                                  fontSize: 14,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                      if (_info != null) ...<Widget>[
+                                        const SizedBox(height: 10),
+                                        Text(
+                                          _info!,
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            color: Color(0xFFE8B84A),
+                                            height: 1.35,
+                                            fontSize: 13.5,
+                                          ),
+                                        ),
+                                      ],
+                                      if (_error != null) ...<Widget>[
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          _error!,
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            color: Color(0xFFDC2626),
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                      ],
+                                      const SizedBox(height: 16),
+                                      FilledButton(
+                                        onPressed: _submitting ? null : _submit,
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: _orange,
+                                          foregroundColor: const Color(
+                                            0xFF2A2118,
+                                          ),
+                                          disabledBackgroundColor: _orange
+                                              .withValues(alpha: 0.55),
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 16,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
+                                          ),
+                                          textStyle: const TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        child: _submitting
+                                            ? const SizedBox(
+                                                width: 22,
+                                                height: 22,
+                                                child:
+                                                    CircularProgressIndicator(
+                                                      strokeWidth: 2.4,
+                                                      color: Color(0xFF2A2118),
+                                                    ),
+                                              )
+                                            : Text(
+                                                _awaitingMfa
+                                                    ? 'Finish signing in'
+                                                    : 'Sign in',
+                                              ),
+                                      ),
+                                      if (!_awaitingMfa) ...<Widget>[
+                                        const SizedBox(height: 8),
+                                        TextButton.icon(
+                                          onPressed: _submitting
+                                              ? null
+                                              : () {
+                                                  unawaited(
+                                                    AppUpdateService.openDownloadPage(),
+                                                  );
+                                                },
+                                          icon: const Icon(
+                                            Icons.android_rounded,
+                                            color: _orange,
+                                          ),
+                                          label: const Text(
+                                            'Get the Android app',
+                                            style: TextStyle(color: _orange),
+                                          ),
+                                        ),
+                                      ],
+                                      if (_awaitingMfa) ...<Widget>[
+                                        const SizedBox(height: 4),
+                                        TextButton(
+                                          onPressed: _submitting
+                                              ? null
+                                              : _resendMfaCode,
+                                          child: const Text(
+                                            'Send a new code',
+                                            style: TextStyle(color: _muted),
+                                          ),
+                                        ),
+                                        TextButton(
+                                          onPressed: _submitting
+                                              ? null
+                                              : () {
+                                                  setState(() {
+                                                    _awaitingMfa = false;
+                                                    _mfaCodeController.clear();
+                                                    _info = null;
+                                                    _error = null;
+                                                  });
+                                                },
+                                          child: const Text(
+                                            'Back',
+                                            style: TextStyle(color: _orange),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              const Text(
-                                'Remember me',
-                                style: TextStyle(color: _muted, fontSize: 14),
-                              ),
-                            ],
-                          ),
-                          TextButton(
-                            onPressed: () => Navigator.of(
-                              context,
-                            ).pushNamed(AppPaths.forgotPassword),
-                            style: TextButton.styleFrom(
-                              foregroundColor: _orange,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                              ),
                             ),
-                            child: const Text(
-                              'Forgot Password?',
-                              style: TextStyle(
-                                color: _orange,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 14,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                    if (_info != null) ...<Widget>[
-                      const SizedBox(height: 10),
-                      Text(
-                        _info!,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Color(0xFFE8B84A),
-                          height: 1.35,
-                          fontSize: 13.5,
-                        ),
-                      ),
-                    ],
-                    if (_error != null) ...<Widget>[
-                      const SizedBox(height: 8),
-                      Text(
-                        _error!,
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Color(0xFFDC2626),
-                          height: 1.35,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 16),
-                    FilledButton(
-                      onPressed: _submitting ? null : _submit,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: _orange,
-                        foregroundColor: const Color(0xFF2A2118),
-                        disabledBackgroundColor:
-                            _orange.withValues(alpha: 0.55),
-                        padding: const EdgeInsets.symmetric(vertical: 16),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        textStyle: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      child: _submitting
-                          ? const SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2.4,
-                                color: Color(0xFF2A2118),
-                              ),
-                            )
-                          : Text(_awaitingMfa ? 'Finish sign-in' : 'Log In'),
-                    ),
-                    if (!_awaitingMfa) ...<Widget>[
-                      const SizedBox(height: 8),
-                      TextButton.icon(
-                        onPressed: _submitting
-                            ? null
-                            : () {
-                                unawaited(AppUpdateService.openDownloadPage());
-                              },
-                        icon: const Icon(Icons.android_rounded, color: _orange),
-                        label: const Text(
-                          'Download Android APK',
-                          style: TextStyle(color: _orange),
-                        ),
-                      ),
-                    ],
-                    if (_awaitingMfa) ...<Widget>[
-                      const SizedBox(height: 4),
-                      TextButton(
-                        onPressed: _submitting ? null : _resendMfaCode,
-                        child: const Text(
-                          'Resend SMS / email code',
-                          style: TextStyle(color: _muted),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: _submitting
-                            ? null
-                            : () {
-                                setState(() {
-                                  _awaitingMfa = false;
-                                  _mfaCodeController.clear();
-                                  _info = null;
-                                  _error = null;
-                                });
-                              },
-                        child: const Text(
-                          'Back to password',
-                          style: TextStyle(color: _orange),
-                        ),
-                      ),
-                    ],
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
                           ],
                         ),
                       ),
@@ -1138,6 +1258,10 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
         return;
       }
       setState(() => _message = message);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+      Navigator.of(context).pushNamed(AppPaths.resetPassword);
     } on AuthException catch (error) {
       if (!mounted) {
         return;
@@ -1147,7 +1271,10 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to reach the authentication server.');
+      setState(
+        () => _error =
+            'Can’t connect right now. Check your internet and try again.',
+      );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -1165,9 +1292,12 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             const Text(
-              'Enter your email. If an account exists, we will send a single-use link that expires in one hour.',
+              'Enter your email. If an account exists, we will send a 6-digit reset code that expires in one hour.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: _AuthPalette.mutedForeground, height: 1.45),
+              style: TextStyle(
+                color: _AuthPalette.mutedForeground,
+                height: 1.45,
+              ),
             ),
             const SizedBox(height: 18),
             _AuthTextField(
@@ -1201,7 +1331,10 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
               Text(
                 _message!,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: _AuthPalette.foreground, height: 1.4),
+                style: const TextStyle(
+                  color: _AuthPalette.foreground,
+                  height: 1.4,
+                ),
               ),
             ],
             const SizedBox(height: 18),
@@ -1212,13 +1345,13 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                 foregroundColor: _AuthPalette.primaryForeground,
                 padding: const EdgeInsets.symmetric(vertical: 16),
               ),
-              child: Text(_submitting ? 'Sending…' : 'Send reset link'),
+              child: Text(_submitting ? 'Sending…' : 'Send reset code'),
             ),
             TextButton(
               onPressed: () =>
                   Navigator.of(context).pushNamed(AppPaths.resetPassword),
               child: const Text(
-                'Already have a reset token?',
+                'Already have a reset code?',
                 style: TextStyle(color: _AuthPalette.mutedForeground),
               ),
             ),
@@ -1250,6 +1383,7 @@ class VerifyEmailScreen extends StatefulWidget {
   final String? email;
   final String? password;
   final String? verificationCode;
+
   /// `login` = 2-step MFA after password; `verify` = first-time email verify.
   final String mode;
 
@@ -1321,7 +1455,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to reach the authentication server.');
+      setState(
+        () => _error =
+            'Can’t connect right now. Check your internet and try again.',
+      );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -1332,7 +1469,9 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
   Future<void> _resend() async {
     final String email = widget.email?.trim() ?? '';
     if (email.isEmpty) {
-      setState(() => _error = 'Return to sign up and enter your email to resend.');
+      setState(
+        () => _error = 'Return to sign up and enter your email to resend.',
+      );
       return;
     }
     setState(() {
@@ -1362,7 +1501,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to reach the authentication server.');
+      setState(
+        () => _error =
+            'Can’t connect right now. Check your internet and try again.',
+      );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -1404,9 +1546,9 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
             ? 'Gmail confirmed, but the farm could not email your sign-in code. Fix SMTP, then tap Resend.'
             : 'Gmail confirmed. Enter the 6-digit sign-in code sent to $email.';
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(note)),
-          );
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(note)));
         }
         Navigator.of(context).pushReplacementNamed(
           AppPaths.verifyEmail,
@@ -1426,7 +1568,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to reach the authentication server.');
+      setState(
+        () => _error =
+            'Can’t connect right now. Check your internet and try again.',
+      );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -1459,7 +1604,9 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                     border: Border.all(color: const Color(0x66EFB73E)),
                   ),
                   child: Icon(
-                    _verified ? Icons.verified_rounded : Icons.mark_email_unread_outlined,
+                    _verified
+                        ? Icons.verified_rounded
+                        : Icons.mark_email_unread_outlined,
                     color: _AuthPalette.primary,
                     size: 28,
                   ),
@@ -1469,8 +1616,8 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                   _verified
                       ? 'Email confirmed'
                       : (_isLoginMfa
-                          ? 'Enter your sign-in code'
-                          : 'Enter the 6-digit code'),
+                            ? 'Enter your sign-in code'
+                            : 'Enter the 6-digit code'),
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: _AuthPalette.foreground,
@@ -1481,13 +1628,13 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
                 const SizedBox(height: 8),
                 Text(
                   _verified
-                      ? 'Your account is verified. You can sign in and start using Egg System.'
+                      ? 'You’re verified. You can sign in and start using SmartSort.'
                       : _isLoginMfa
                       ? (widget.email == null
-                          ? 'Password accepted. Open Gmail for the 6-digit sign-in code. After this, this device is trusted for 15 days.'
-                          : 'Password accepted. Enter the 6-digit code sent to ${widget.email}. This device will stay trusted for 15 days.')
+                            ? 'Password accepted. Open Gmail for the 6-digit sign-in code. After this, this device is trusted for 15 days.'
+                            : 'Password accepted. Enter the 6-digit code sent to ${widget.email}. This device will stay trusted for 15 days.')
                       : widget.email == null
-                      ? 'Open your Gmail for the Egg System message. Enter the 6-digit code, or open the verification link then tap Continue below.'
+                      ? 'Open your Gmail for the SmartSort message. Enter the 6-digit code, or open the verification link then tap Continue below.'
                       : 'We emailed ${widget.email}. Enter the 6-digit code from Gmail, or open the verification link in that message then tap “I opened the Gmail link”.',
                   textAlign: TextAlign.center,
                   style: const TextStyle(
@@ -1520,7 +1667,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
             Text(
               _message!,
               textAlign: TextAlign.center,
-              style: const TextStyle(color: _AuthPalette.foreground, height: 1.4),
+              style: const TextStyle(
+                color: _AuthPalette.foreground,
+                height: 1.4,
+              ),
             ),
           ],
           const SizedBox(height: 22),
@@ -1569,9 +1719,10 @@ class _VerifyEmailScreenState extends State<VerifyEmailScreen> {
               ),
           ],
           TextButton(
-            onPressed: () => Navigator.of(
-              context,
-            ).pushNamedAndRemoveUntil(AppPaths.auth, (Route<dynamic> route) => false),
+            onPressed: () => Navigator.of(context).pushNamedAndRemoveUntil(
+              AppPaths.auth,
+              (Route<dynamic> route) => false,
+            ),
             child: const Text(
               'Back to sign in',
               style: TextStyle(color: _AuthPalette.primary),
@@ -1606,7 +1757,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
     super.initState();
     final String? queryToken = Uri.base.queryParameters['token'];
     if (queryToken != null && queryToken.isNotEmpty) {
-      _tokenController.text = queryToken;
+      _tokenController.text = _digitsOnly(queryToken);
     }
   }
 
@@ -1618,6 +1769,11 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
   }
 
   Future<void> _submit() async {
+    final String code = _digitsOnly(_tokenController.text);
+    if (code.length != 6) {
+      setState(() => _error = 'Enter all 6 digits from your email.');
+      return;
+    }
     if (!(_formKey.currentState?.validate() ?? false)) {
       return;
     }
@@ -1628,7 +1784,7 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
     });
     try {
       final String message = await widget.appState.resetPassword(
-        token: _extractAuthToken(_tokenController.text),
+        token: code,
         password: _passwordController.text,
       );
       if (!mounted) {
@@ -1644,7 +1800,10 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to reach the authentication server.');
+      setState(
+        () => _error =
+            'Can’t connect right now. Check your internet and try again.',
+      );
     } finally {
       if (mounted) {
         setState(() => _submitting = false);
@@ -1662,22 +1821,18 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             const Text(
-              'Paste the reset token from your email. It expires in one hour and can be used once.',
+              'Enter the 6-digit reset code from your email, then choose a new password. The code expires in one hour and can be used once.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: _AuthPalette.mutedForeground, height: 1.45),
+              style: TextStyle(
+                color: _AuthPalette.mutedForeground,
+                height: 1.45,
+              ),
             ),
             const SizedBox(height: 18),
-            _AuthTextField(
+            _OtpCodeField(
               controller: _tokenController,
-              hintText: 'Reset token',
-              prefixIcon: Icons.key_outlined,
-              textInputAction: TextInputAction.next,
-              validator: (String? value) {
-                if ((value ?? '').trim().isEmpty) {
-                  return 'Token is required';
-                }
-                return null;
-              },
+              enabled: !_submitting,
+              onSubmitted: _submit,
             ),
             const SizedBox(height: 14),
             _AuthTextField(
@@ -1721,7 +1876,10 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
               Text(
                 _message!,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: _AuthPalette.foreground, height: 1.4),
+                style: const TextStyle(
+                  color: _AuthPalette.foreground,
+                  height: 1.4,
+                ),
               ),
             ],
             const SizedBox(height: 18),
@@ -1735,9 +1893,10 @@ class _ResetPasswordScreenState extends State<ResetPasswordScreen> {
               child: Text(_submitting ? 'Updating…' : 'Update password'),
             ),
             TextButton(
-              onPressed: () => Navigator.of(
-                context,
-              ).pushNamedAndRemoveUntil(AppPaths.auth, (Route<dynamic> route) => false),
+              onPressed: () => Navigator.of(context).pushNamedAndRemoveUntil(
+                AppPaths.auth,
+                (Route<dynamic> route) => false,
+              ),
               child: const Text(
                 'Back to sign in',
                 style: TextStyle(color: _AuthPalette.primary),
@@ -1778,29 +1937,29 @@ class _AuthFormScaffold extends StatelessWidget {
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(24),
                     child: Container(
-                        decoration: BoxDecoration(
-                          color: _AuthPalette.glassBackground,
-                          borderRadius: BorderRadius.circular(24),
-                          border: Border.all(color: _AuthPalette.glassBorder),
-                        ),
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          children: <Widget>[
-                            Text(
-                              title.toUpperCase(),
-                              style: const TextStyle(
-                                color: _AuthPalette.foreground,
-                                fontSize: 22,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 1.6,
-                              ),
+                      decoration: BoxDecoration(
+                        color: _AuthPalette.glassBackground,
+                        borderRadius: BorderRadius.circular(24),
+                        border: Border.all(color: _AuthPalette.glassBorder),
+                      ),
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        children: <Widget>[
+                          Text(
+                            title.toUpperCase(),
+                            style: const TextStyle(
+                              color: _AuthPalette.foreground,
+                              fontSize: 22,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.6,
                             ),
-                            const SizedBox(height: 18),
-                            child,
-                          ],
-                        ),
+                          ),
+                          const SizedBox(height: 18),
+                          child,
+                        ],
                       ),
                     ),
+                  ),
                 ),
               ),
             ),
@@ -1917,17 +2076,20 @@ String _formatDashboardDate() {
   return '${months[now.month - 1]} ${now.day}, ${now.year}';
 }
 
-/// Login-page factory photo. Used behind every screen; the sidebar stays solid.
+/// Login-page factory photo. Used behind every screen.
 class _FactoryBackdrop extends StatelessWidget {
   const _FactoryBackdrop();
 
   @override
   Widget build(BuildContext context) {
-    return const Stack(
+    final bool light = Theme.of(context).brightness == Brightness.light;
+    return Stack(
       fit: StackFit.expand,
       children: <Widget>[
-        ColoredBox(color: Color(0xFF1A120C)),
-        Image(
+        ColoredBox(
+          color: light ? const Color(0xFFF7F1E8) : const Color(0xFF1A120C),
+        ),
+        const Image(
           image: AssetImage('assets/egg-factory-bg.jpg'),
           fit: BoxFit.cover,
         ),
@@ -1936,11 +2098,17 @@ class _FactoryBackdrop extends StatelessWidget {
             gradient: LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: <Color>[
-                Color(0xCC3A2A12),
-                Color(0xB31A120C),
-                Color(0xE6140E0A),
-              ],
+              colors: light
+                  ? const <Color>[
+                      Color(0xE6F7F1E8),
+                      Color(0xCCF3EADF),
+                      Color(0xF2EFE4D4),
+                    ]
+                  : const <Color>[
+                      Color(0xCC3A2A12),
+                      Color(0xB31A120C),
+                      Color(0xE6140E0A),
+                    ],
             ),
           ),
         ),
@@ -1956,8 +2124,9 @@ class _DashboardPalette {
   static const Color primaryForeground = _AuthPalette.primaryForeground;
   static const Color border = _AuthPalette.border;
   static const Color tabBackground = _AuthPalette.tabBackground;
-  static const Color glassBackground = _AuthPalette.glassBackground;
-  static const Color glassBorder = _AuthPalette.glassBorder;
+  // Content cards + chrome stay see-through over the dim factory backdrop.
+  static const Color glassBackground = Color(0x00000000);
+  static const Color glassBorder = Color(0x55F6F1E7);
   static const Color overlayTop = Color(0xCC18110D);
   static const Color overlayBottom = Color(0xE5221813);
   static const Color success = Color(0xFF3DBA6A);
@@ -2058,7 +2227,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (user == null || !appState.isAuthenticated) {
       return AuthRequiredScreen(requestedPath: AppPaths.dashboard);
     }
-    final bool isWorker = !appState.isAdmin;
+    // Sales is neither admin nor worker — do not treat "!admin" as worker.
+    final bool isWorker = appState.isWorker;
 
     return EggScaffold(
       appState: appState,
@@ -2068,17 +2238,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
         builder: (BuildContext context, BoxConstraints constraints) {
           final Widget inspect = _LiveInspectionLedger(appState: appState);
           if (!isWorker) {
-            return _AdminDashboardBody(
-              appState: appState,
-              inspect: inspect,
-            );
+            return _AdminDashboardBody(appState: appState, inspect: inspect);
           }
           // Worker home: Live Inspection only (no Overview / analytics / quick links).
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              inspect,
-            ],
+            children: <Widget>[inspect],
           );
         },
       ),
@@ -2087,10 +2252,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 }
 
 class _AdminDashboardBody extends StatefulWidget {
-  const _AdminDashboardBody({
-    required this.appState,
-    required this.inspect,
-  });
+  const _AdminDashboardBody({required this.appState, required this.inspect});
 
   final AppState appState;
   final Widget inspect;
@@ -2129,8 +2291,7 @@ class _AdminDashboardBodyState extends State<_AdminDashboardBody> {
     setState(() {});
   }
 
-  bool get _isViewingToday =>
-      _viewDay == _dashboardDay(DateTime.now());
+  bool get _isViewingToday => _viewDay == _dashboardDay(DateTime.now());
 
   String get _viewDayLabel {
     final String month = <String>[
@@ -2193,9 +2354,7 @@ class _AdminDashboardBodyState extends State<_AdminDashboardBody> {
       ),
       _DashboardStat(
         label: _isViewingToday ? 'Today\'s Sales' : 'Sales · $_viewDayLabel',
-        value: salesEggs > 0
-            ? '₱${salesRevenue.toStringAsFixed(0)}'
-            : '₱0',
+        value: salesEggs > 0 ? '₱${salesRevenue.toStringAsFixed(0)}' : '₱0',
         unit: salesEggs > 0 ? '$salesEggs eggs sold' : 'Eggs Sold',
         icon: Icons.payments_outlined,
         accent: _DashboardPalette.primary,
@@ -2229,9 +2388,8 @@ class _AdminDashboardBodyState extends State<_AdminDashboardBody> {
             ),
             if (!_isViewingToday)
               TextButton(
-                onPressed: () => setState(
-                  () => _viewDay = _dashboardDay(DateTime.now()),
-                ),
+                onPressed: () =>
+                    setState(() => _viewDay = _dashboardDay(DateTime.now())),
                 child: const Text('Back to today'),
               ),
           ],
@@ -2252,8 +2410,7 @@ class _AdminDashboardBodyState extends State<_AdminDashboardBody> {
           ),
           child: LayoutBuilder(
             builder: (BuildContext context, BoxConstraints constraints) {
-              final bool fourUp =
-                  constraints.maxWidth >= EggBreakpoints.medium;
+              final bool fourUp = constraints.maxWidth >= EggBreakpoints.medium;
               int eggsFor(String size) {
                 if (_isViewingToday) {
                   return appState.eggsAvailableForSize(size);
@@ -2374,8 +2531,10 @@ class _ProductionScreenState extends State<ProductionScreen> {
         children: <Widget>[
           _ModulePageHeader(
             icon: Icons.egg_alt_outlined,
-            title: 'EGG PRODUCTION',
-            subtitle: '',
+            title: 'Production',
+            subtitle: isWorker
+                ? 'Live sorting and today’s egg counts'
+                : 'Track sorting, quality, and daily output',
             actions: isWorker
                 ? null
                 : <Widget>[
@@ -2399,7 +2558,7 @@ class _ProductionScreenState extends State<ProductionScreen> {
                         onPressed: () => setState(
                           () => _viewDay = _dashboardDay(DateTime.now()),
                         ),
-                        child: const Text('Jump to today'),
+                        child: const Text('Back to today'),
                       ),
                     ],
                   ],
@@ -2748,11 +2907,7 @@ class _QualityControlSectionState extends State<_QualityControlSection> {
     'Large',
     'Jumbo',
   ];
-  static const List<String> _qualities = <String>[
-    'Good',
-    'Cracked',
-    'Dirty',
-  ];
+  static const List<String> _qualities = <String>['Good', 'Cracked', 'Dirty'];
 
   late List<_GradingEntry> _records;
 
@@ -2838,12 +2993,18 @@ class _QualityControlSectionState extends State<_QualityControlSection> {
     }
     if (_isSameDay(day, DateTime.now())) {
       final AppState app = widget.appState;
-      counts['Good'] = <int>[counts['Good'] ?? 0, app.liveGoodEggs]
-          .reduce((int a, int b) => a > b ? a : b);
-      counts['Cracked'] = <int>[counts['Cracked'] ?? 0, app.liveCrackedEggs]
-          .reduce((int a, int b) => a > b ? a : b);
-      counts['Dirty'] = <int>[counts['Dirty'] ?? 0, app.liveDirtyEggs]
-          .reduce((int a, int b) => a > b ? a : b);
+      counts['Good'] = <int>[
+        counts['Good'] ?? 0,
+        app.liveGoodEggs,
+      ].reduce((int a, int b) => a > b ? a : b);
+      counts['Cracked'] = <int>[
+        counts['Cracked'] ?? 0,
+        app.liveCrackedEggs,
+      ].reduce((int a, int b) => a > b ? a : b);
+      counts['Dirty'] = <int>[
+        counts['Dirty'] ?? 0,
+        app.liveDirtyEggs,
+      ].reduce((int a, int b) => a > b ? a : b);
     }
     return counts;
   }
@@ -2951,15 +3112,19 @@ class _QualityControlSectionState extends State<_QualityControlSection> {
 
   @override
   Widget build(BuildContext context) {
-    final bool isWorker = !widget.appState.isAdmin;
+    final bool isWorker = widget.appState.isWorker;
     final DateTime day = _viewDay;
     final Map<String, int> qualityBreakdown = _breakdownByQuality(day);
     final Map<String, int> sizeBreakdown = _breakdownBySize(day);
-    final int qualityTotal =
-        qualityBreakdown.values.fold<int>(0, (int a, int b) => a + b);
+    final int qualityTotal = qualityBreakdown.values.fold<int>(
+      0,
+      (int a, int b) => a + b,
+    );
     final int qualityGood = qualityBreakdown['Good'] ?? 0;
-    final int sizeTotal =
-        sizeBreakdown.values.fold<int>(0, (int a, int b) => a + b);
+    final int sizeTotal = sizeBreakdown.values.fold<int>(
+      0,
+      (int a, int b) => a + b,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3150,7 +3315,7 @@ class _GradingRecordsTable extends StatelessWidget {
         padding: EdgeInsets.symmetric(vertical: 40),
         child: Center(
           child: Text(
-            'No grading batches for this day',
+            'No grading records for this day yet',
             style: TextStyle(color: _DashboardPalette.mutedForeground),
           ),
         ),
@@ -3249,8 +3414,10 @@ class _GradingRecordsTable extends StatelessWidget {
   static Widget _gradingBodyCell(
     Widget child, {
     bool alignEnd = false,
-    EdgeInsetsGeometry padding =
-        const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
+    EdgeInsetsGeometry padding = const EdgeInsets.symmetric(
+      horizontal: 14,
+      vertical: 18,
+    ),
   }) {
     return Padding(
       padding: padding,
@@ -3441,8 +3608,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         .fold<int>(0, (int sum, GradingRecord record) => sum + record.quantity);
   }
 
-  int _traysForSize(String size) =>
-      _eggsForSize(size) ~/ AppState.eggsPerTray;
+  int _traysForSize(String size) => _eggsForSize(size) ~/ AppState.eggsPerTray;
 
   int get _sellableEggs {
     if (_isViewingToday) {
@@ -3458,102 +3624,33 @@ class _InventoryScreenState extends State<InventoryScreen> {
   Widget build(BuildContext context) {
     final int sellableEggs = _sellableEggs;
     final int rejected = _rejectedEggs;
+    final int fullTrays = AppState.sellableEggSizes.fold<int>(
+      0,
+      (int sum, String size) => sum + _traysForSize(size),
+    );
     final List<_ProductionStat> stats = <_ProductionStat>[
       _ProductionStat(
         icon: Icons.egg_alt_outlined,
         iconColor: _DashboardPalette.primary,
-        label: _isViewingToday ? 'Sellable eggs' : 'Good eggs this day',
+        label: _isViewingToday ? 'Ready to sell' : 'Good eggs this day',
         value: sellableEggs.toString(),
         suffix: 'eggs',
       ),
       _ProductionStat(
+        icon: Icons.grid_view_rounded,
+        iconColor: const Color(0xFF8BB4E8),
+        label: _isViewingToday ? 'Full trays' : 'Full trays this day',
+        value: fullTrays.toString(),
+        suffix: fullTrays == 1 ? 'tray' : 'trays',
+      ),
+      _ProductionStat(
         icon: Icons.delete_outline_rounded,
         iconColor: const Color(0xFFFF6B6B),
-        label: _isViewingToday ? 'Rejected eggs' : 'Rejected this day',
+        label: _isViewingToday ? 'Rejected' : 'Rejected this day',
         value: rejected.toString(),
-        suffix: 'waste',
+        suffix: 'eggs',
       ),
     ];
-
-    final Widget stockColumn = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        const _ModulePageHeader(
-          icon: Icons.inventory_2_outlined,
-          title: 'INVENTORY',
-          subtitle:
-              '',
-        ),
-        const SizedBox(height: 16),
-        _ProductionStatGrid(stats: stats),
-        const SizedBox(height: 16),
-        _GlassSection(
-          title: 'Stock by size',
-          titleIcon: Icons.grid_view_rounded,
-          trailing: Text(
-            _isViewingToday
-                ? '30 eggs = 1 tray'
-                : '$_activeDateString · 30 eggs = 1 tray',
-            style: const TextStyle(
-              color: _DashboardPalette.mutedForeground,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          child: LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              final bool fourUp =
-                  constraints.maxWidth >= EggBreakpoints.medium;
-              final bool twoUp =
-                  constraints.maxWidth >= EggBreakpoints.compact;
-              if (fourUp) {
-                return IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      for (int i = 0;
-                          i < AppState.sellableEggSizes.length;
-                          i++) ...<Widget>[
-                        if (i > 0) const SizedBox(width: 12),
-                        Expanded(
-                          child: _SizeStockCard(
-                            size: AppState.sellableEggSizes[i],
-                            eggs: _eggsForSize(
-                              AppState.sellableEggSizes[i],
-                            ),
-                            trays: _traysForSize(
-                              AppState.sellableEggSizes[i],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                );
-              }
-              final int columns = twoUp ? 2 : 1;
-              final double width =
-                  (constraints.maxWidth - 12 * (columns - 1)) / columns;
-              return Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                children: <Widget>[
-                  for (final String size in AppState.sellableEggSizes)
-                    SizedBox(
-                      width: width,
-                      child: _SizeStockCard(
-                        size: size,
-                        eggs: _eggsForSize(size),
-                        trays: _traysForSize(size),
-                      ),
-                    ),
-                ],
-              );
-            },
-          ),
-        ),
-      ],
-    );
 
     final Widget dayCalendar = _InventoryDayCalendar(
       appState: widget.appState,
@@ -3561,6 +3658,135 @@ class _InventoryScreenState extends State<InventoryScreen> {
       onDaySelected: (DateTime day) {
         setState(() => _viewDay = _dashboardDay(day));
       },
+    );
+
+    final Widget stockColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        _ModulePageHeader(
+          icon: Icons.inventory_2_outlined,
+          title: 'Inventory',
+          subtitle: _isViewingToday
+              ? 'What’s available to sell today · ${_shortMonthDay(_viewDay)}'
+              : 'Stock snapshot for ${_shortMonthDay(_viewDay)}',
+          actions: <Widget>[
+            if (!_isViewingToday)
+              TextButton.icon(
+                onPressed: () =>
+                    setState(() => _viewDay = _dashboardDay(DateTime.now())),
+                icon: const Icon(Icons.today_outlined, size: 18),
+                label: const Text('Back to today'),
+                style: TextButton.styleFrom(
+                  foregroundColor: _DashboardPalette.primary,
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        _ProductionStatGrid(stats: stats),
+        const SizedBox(height: 16),
+        _GlassSection(
+          title: 'Stock by size',
+          titleIcon: Icons.scale_outlined,
+          trailing: const Text(
+            '1 tray = 30 eggs',
+            style: TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          child: sellableEggs == 0
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
+                  child: Column(
+                    children: <Widget>[
+                      Icon(
+                        Icons.inventory_2_outlined,
+                        size: 36,
+                        color: _DashboardPalette.mutedForeground.withValues(
+                          alpha: 0.7,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        _isViewingToday
+                            ? 'No sellable eggs in stock yet — sorting will fill this.'
+                            : 'No good eggs recorded for ${_shortMonthDay(_viewDay)} yet.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: _DashboardPalette.mutedForeground,
+                          height: 1.4,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Pick another day on the calendar, or wait for new sorting.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: _DashboardPalette.mutedForeground,
+                          fontSize: 12.5,
+                          height: 1.35,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : LayoutBuilder(
+                  builder: (BuildContext context, BoxConstraints constraints) {
+                    final bool fourUp =
+                        constraints.maxWidth >= EggBreakpoints.medium;
+                    final bool twoUp =
+                        constraints.maxWidth >= EggBreakpoints.compact;
+                    if (fourUp) {
+                      return IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: <Widget>[
+                            for (
+                              int i = 0;
+                              i < AppState.sellableEggSizes.length;
+                              i++
+                            ) ...<Widget>[
+                              if (i > 0) const SizedBox(width: 12),
+                              Expanded(
+                                child: _SizeStockCard(
+                                  size: AppState.sellableEggSizes[i],
+                                  eggs: _eggsForSize(
+                                    AppState.sellableEggSizes[i],
+                                  ),
+                                  trays: _traysForSize(
+                                    AppState.sellableEggSizes[i],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }
+                    final int columns = twoUp ? 2 : 1;
+                    final double width =
+                        (constraints.maxWidth - 12 * (columns - 1)) / columns;
+                    return Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      children: <Widget>[
+                        for (final String size in AppState.sellableEggSizes)
+                          SizedBox(
+                            width: width,
+                            child: _SizeStockCard(
+                              size: size,
+                              eggs: _eggsForSize(size),
+                              trays: _traysForSize(size),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+        ),
+      ],
     );
 
     return EggScaffold(
@@ -3574,15 +3800,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                Align(
-                  alignment: Alignment.topRight,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 340),
-                    child: dayCalendar,
-                  ),
-                ),
-                const SizedBox(height: 16),
                 stockColumn,
+                const SizedBox(height: 16),
+                dayCalendar,
               ],
             );
           }
@@ -3591,7 +3811,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
             children: <Widget>[
               Expanded(child: stockColumn),
               const SizedBox(width: 16),
-              SizedBox(width: 320, child: dayCalendar),
+              SizedBox(width: 300, child: dayCalendar),
             ],
           );
         },
@@ -3661,11 +3881,14 @@ class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
   Widget build(BuildContext context) {
     final DateTime today = _dashboardDay(DateTime.now());
     final DateTime selected = _dashboardDay(widget.selected);
-    final int daysInMonth =
-        DateTime(_visibleMonth.year, _visibleMonth.month + 1, 0).day;
+    final int daysInMonth = DateTime(
+      _visibleMonth.year,
+      _visibleMonth.month + 1,
+      0,
+    ).day;
     final int leading =
         DateTime(_visibleMonth.year, _visibleMonth.month, 1).weekday -
-            DateTime.monday;
+        DateTime.monday;
     final List<DateTime?> cells = <DateTime?>[
       ...List<DateTime?>.filled(leading, null),
       for (int day = 1; day <= daysInMonth; day++)
@@ -3699,7 +3922,7 @@ class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
               const SizedBox(width: 8),
               const Expanded(
                 child: Text(
-                  'Day inventory',
+                  'Pick a day',
                   style: TextStyle(
                     color: _DashboardPalette.foreground,
                     fontWeight: FontWeight.w800,
@@ -3723,8 +3946,8 @@ class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
           const SizedBox(height: 4),
           Text(
             viewingToday
-                ? 'Showing live stock · today'
-                : 'Showing stock for ${_shortMonthDay(selected)}',
+                ? 'Green dots = days with good eggs · viewing today'
+                : 'Green dots = days with good eggs · ${_shortMonthDay(selected)}',
             style: const TextStyle(
               color: _DashboardPalette.mutedForeground,
               fontSize: 12,
@@ -3821,15 +4044,24 @@ class _SizeStockCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final Color accent = _gradingSizeColor(size);
     final int remainder = eggs % AppState.eggsPerTray;
+    final int needed = remainder == 0 && eggs > 0
+        ? 0
+        : AppState.eggsPerTray - remainder;
+    final double progress = eggs == 0
+        ? 0
+        : (remainder == 0 ? 1.0 : remainder / AppState.eggsPerTray);
+    final String trayLabel = trays == 1 ? '1 full tray' : '$trays full trays';
+    final String nextLabel = eggs == 0
+        ? 'Waiting for eggs'
+        : (needed == 0 ? 'Tray complete' : 'Needs $needed more for next tray');
+
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
       decoration: BoxDecoration(
-        color: const Color(0xFF241C16),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: accent.withValues(alpha: 0.35),
-        ),
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: accent.withValues(alpha: 0.45)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -3837,8 +4069,8 @@ class _SizeStockCard extends StatelessWidget {
           Row(
             children: <Widget>[
               Container(
-                width: 7,
-                height: 7,
+                width: 8,
+                height: 8,
                 decoration: BoxDecoration(
                   color: accent,
                   shape: BoxShape.circle,
@@ -3850,40 +4082,56 @@ class _SizeStockCard extends StatelessWidget {
                 style: TextStyle(
                   color: accent,
                   fontWeight: FontWeight.w800,
-                  fontSize: 11,
+                  fontSize: 12,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 10),
           Text(
             '$eggs',
             style: const TextStyle(
               color: _DashboardPalette.foreground,
               fontWeight: FontWeight.w800,
-              fontSize: 20,
+              fontSize: 26,
               height: 1,
             ),
           ),
-          const SizedBox(height: 3),
-          Text(
-            trays == 1 ? '1 full tray' : '$trays full trays',
-            style: const TextStyle(
+          const SizedBox(height: 2),
+          const Text(
+            'eggs',
+            style: TextStyle(
               color: _DashboardPalette.mutedForeground,
-              fontSize: 10,
+              fontSize: 11,
               fontWeight: FontWeight.w600,
             ),
           ),
-          // Fixed slot so all size cards stay the same height.
-          const SizedBox(height: 4),
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(99),
+            child: LinearProgressIndicator(
+              value: progress,
+              minHeight: 6,
+              backgroundColor: accent.withValues(alpha: 0.14),
+              color: accent,
+            ),
+          ),
+          const SizedBox(height: 8),
           Text(
-            remainder > 0 ? '+$remainder toward next' : ' ',
-            style: TextStyle(
-              color: remainder > 0
-                  ? accent.withValues(alpha: 0.85)
-                  : Colors.transparent,
-              fontSize: 10,
+            trayLabel,
+            style: const TextStyle(
+              color: _DashboardPalette.mutedForeground,
+              fontSize: 11,
               fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            nextLabel,
+            style: TextStyle(
+              color: accent.withValues(alpha: 0.9),
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
             ),
           ),
         ],
@@ -3968,9 +4216,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
         ),
         if (!_isChartAnchorToday)
           TextButton(
-            onPressed: () => setState(
-              () => _chartAnchorDay = _dashboardDay(DateTime.now()),
-            ),
+            onPressed: () =>
+                setState(() => _chartAnchorDay = _dashboardDay(DateTime.now())),
             style: TextButton.styleFrom(
               foregroundColor: _DashboardPalette.primary,
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -4200,10 +4447,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
         content: Text(
           empty
               ? (_sellerMode
-                  ? 'No sales in this period yet — record a sale first.'
-                  : 'No rows to export yet — log production or wait for live eggs.')
+                    ? 'No sales in this period yet — record your first sale to get started.'
+                    : 'Nothing to export yet — keep sorting, or check back after live eggs come in.')
               : 'Downloaded $fileName'
-                  '${_sellerMode ? ' (${_salesInPeriod.length} sale(s))' : ' (${_trendPoints.length} day(s))'}.',
+                    '${_sellerMode ? ' (${_salesInPeriod.length} sale(s))' : ' (${_trendPoints.length} day(s))'}.',
         ),
       ),
     );
@@ -4224,8 +4471,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       0,
       (double sum, EggSale sale) => sum + sale.total,
     );
-    final String dayTag =
-        _isSalesViewingToday ? 'today' : _salesViewDayIso;
+    final String dayTag = _isSalesViewingToday ? 'today' : _salesViewDayIso;
 
     return _GlassSection(
       title: 'Sales',
@@ -4235,9 +4481,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
         children: <Widget>[
           if (!_isSalesViewingToday)
             TextButton(
-              onPressed: () => setState(
-                () => _salesViewDay = _dashboardDay(DateTime.now()),
-              ),
+              onPressed: () =>
+                  setState(() => _salesViewDay = _dashboardDay(DateTime.now())),
               child: const Text('Today'),
             ),
           OutlinedButton.icon(
@@ -4306,44 +4551,44 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   LayoutBuilder(
                     builder:
                         (BuildContext context, BoxConstraints constraints) {
-                      final int columns =
-                          constraints.maxWidth >= EggBreakpoints.medium
+                          final int columns =
+                              constraints.maxWidth >= EggBreakpoints.medium
                               ? 3
                               : constraints.maxWidth >= EggBreakpoints.compact
-                                  ? 2
-                                  : 1;
-                      final double width =
-                          (constraints.maxWidth - 12 * (columns - 1)) /
+                              ? 2
+                              : 1;
+                          final double width =
+                              (constraints.maxWidth - 12 * (columns - 1)) /
                               columns;
-                      final List<Widget> cards = <Widget>[
-                        _SalesMetric(
-                          icon: Icons.egg_alt_outlined,
-                          label: 'Eggs sold · $dayTag',
-                          value: '$eggsSold',
-                        ),
-                        _SalesMetric(
-                          icon: Icons.inventory_2_outlined,
-                          label: 'Trays sold · $dayTag',
-                          value: '$traysSold',
-                        ),
-                        _SalesMetric(
-                          icon: Icons.payments_outlined,
-                          label: 'Revenue · $dayTag',
-                          value: _peso(revenue),
-                          accent: _DashboardPalette.success,
-                        ),
-                      ];
-                      return Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: cards
-                            .map(
-                              (Widget card) =>
-                                  SizedBox(width: width, child: card),
-                            )
-                            .toList(),
-                      );
-                    },
+                          final List<Widget> cards = <Widget>[
+                            _SalesMetric(
+                              icon: Icons.egg_alt_outlined,
+                              label: 'Eggs sold · $dayTag',
+                              value: '$eggsSold',
+                            ),
+                            _SalesMetric(
+                              icon: Icons.inventory_2_outlined,
+                              label: 'Trays sold · $dayTag',
+                              value: '$traysSold',
+                            ),
+                            _SalesMetric(
+                              icon: Icons.payments_outlined,
+                              label: 'Revenue · $dayTag',
+                              value: _peso(revenue),
+                              accent: _DashboardPalette.success,
+                            ),
+                          ];
+                          return Wrap(
+                            spacing: 12,
+                            runSpacing: 12,
+                            children: cards
+                                .map(
+                                  (Widget card) =>
+                                      SizedBox(width: width, child: card),
+                                )
+                                .toList(),
+                          );
+                        },
                   ),
                   const SizedBox(height: 16),
                   const Text(
@@ -4358,52 +4603,53 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   LayoutBuilder(
                     builder:
                         (BuildContext context, BoxConstraints constraints) {
-                      final int columns =
-                          constraints.maxWidth >= EggBreakpoints.medium
+                          final int columns =
+                              constraints.maxWidth >= EggBreakpoints.medium
                               ? 4
                               : constraints.maxWidth >= EggBreakpoints.compact
-                                  ? 2
-                                  : 1;
-                      final double width =
-                          (constraints.maxWidth - 12 * (columns - 1)) /
+                              ? 2
+                              : 1;
+                          final double width =
+                              (constraints.maxWidth - 12 * (columns - 1)) /
                               columns;
-                      return Wrap(
-                        spacing: 12,
-                        runSpacing: 12,
-                        children: <Widget>[
-                          for (final String size in _salesSizes)
-                            SizedBox(
-                              width: width,
-                              child: _SalesSizeSoldTile(
-                                size: size,
-                                eggs: sizeScope
-                                    .where((EggSale s) => s.size == size)
-                                    .fold<int>(
-                                      0,
-                                      (int sum, EggSale s) =>
-                                          sum + s.eggCount,
-                                    ),
-                                trays: sizeScope
-                                    .where(
-                                      (EggSale s) =>
-                                          s.size == size && s.perTray,
-                                    )
-                                    .fold<int>(
-                                      0,
-                                      (int sum, EggSale s) =>
-                                          sum + s.quantity,
-                                    ),
-                                selected: _salesSizeFilter == size,
-                                onTap: () => setState(() {
-                                  _salesSizeFilter = _salesSizeFilter == size
-                                      ? 'all'
-                                      : size;
-                                }),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
+                          return Wrap(
+                            spacing: 12,
+                            runSpacing: 12,
+                            children: <Widget>[
+                              for (final String size in _salesSizes)
+                                SizedBox(
+                                  width: width,
+                                  child: _SalesSizeSoldTile(
+                                    size: size,
+                                    eggs: sizeScope
+                                        .where((EggSale s) => s.size == size)
+                                        .fold<int>(
+                                          0,
+                                          (int sum, EggSale s) =>
+                                              sum + s.eggCount,
+                                        ),
+                                    trays: sizeScope
+                                        .where(
+                                          (EggSale s) =>
+                                              s.size == size && s.perTray,
+                                        )
+                                        .fold<int>(
+                                          0,
+                                          (int sum, EggSale s) =>
+                                              sum + s.quantity,
+                                        ),
+                                    selected: _salesSizeFilter == size,
+                                    onTap: () => setState(() {
+                                      _salesSizeFilter =
+                                          _salesSizeFilter == size
+                                          ? 'all'
+                                          : size;
+                                    }),
+                                  ),
+                                ),
+                            ],
+                          );
+                        },
                   ),
                   if (filtered.isNotEmpty) ...<Widget>[
                     const SizedBox(height: 16),
@@ -4483,9 +4729,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   ),
                 ),
                 icon: const Icon(Icons.download_rounded),
-                label: Text(
-                  _sellerMode ? 'Generate / Download' : 'Export CSV',
-                ),
+                label: Text(_sellerMode ? 'Generate / Download' : 'Export CSV'),
               );
               if (stackHeader) {
                 return Column(
@@ -4493,10 +4737,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   children: <Widget>[
                     titleBlock,
                     const SizedBox(height: 12),
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: exportButton,
-                    ),
+                    Align(alignment: Alignment.centerLeft, child: exportButton),
                   ],
                 );
               }
@@ -4577,8 +4818,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
               title: _selectedPeriod == _ReportPeriod.monthly
                   ? 'Monthly Breakdown by Day'
                   : _selectedPeriod == _ReportPeriod.daily
-                      ? 'Daily Breakdown'
-                      : 'Weekly Breakdown by Day',
+                  ? 'Daily Breakdown'
+                  : 'Weekly Breakdown by Day',
               titleIcon: Icons.bar_chart_rounded,
               trailing: _chartCalendarTrailing(),
               child: _ReportsBreakdownChart(rows: _breakdownRows),
@@ -4611,7 +4852,7 @@ class _ReportsPeriodChip extends StatelessWidget {
         decoration: BoxDecoration(
           color: selected
               ? _DashboardPalette.primary.withValues(alpha: 0.14)
-              : _DashboardPalette.tabBackground,
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
             color: selected
@@ -4634,10 +4875,7 @@ class _ReportsPeriodChip extends StatelessWidget {
 }
 
 class _ReportsTrendChart extends StatelessWidget {
-  const _ReportsTrendChart({
-    required this.points,
-    required this.periodLabel,
-  });
+  const _ReportsTrendChart({required this.points, required this.periodLabel});
 
   final List<ReportTrendPoint> points;
   final String periodLabel;
@@ -4653,7 +4891,7 @@ class _ReportsTrendChart extends StatelessWidget {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 24),
         child: Text(
-          'No trend data for this period yet.',
+          'No trend data for this period yet. Check back after a few busy sorting days.',
           style: TextStyle(color: _DashboardPalette.mutedForeground),
         ),
       );
@@ -4664,12 +4902,18 @@ class _ReportsTrendChart extends StatelessWidget {
       (int s, ReportTrendPoint p) =>
           s + (p.totalClassified > 0 ? p.totalClassified : p.production),
     );
-    final int cleanSum =
-        points.fold<int>(0, (int s, ReportTrendPoint p) => s + p.clean);
-    final int crackedSum =
-        points.fold<int>(0, (int s, ReportTrendPoint p) => s + p.cracked);
-    final int dirtySum =
-        points.fold<int>(0, (int s, ReportTrendPoint p) => s + p.dirty);
+    final int cleanSum = points.fold<int>(
+      0,
+      (int s, ReportTrendPoint p) => s + p.clean,
+    );
+    final int crackedSum = points.fold<int>(
+      0,
+      (int s, ReportTrendPoint p) => s + p.cracked,
+    );
+    final int dirtySum = points.fold<int>(
+      0,
+      (int s, ReportTrendPoint p) => s + p.dirty,
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4683,32 +4927,20 @@ class _ReportsTrendChart extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 14),
-        SizedBox(
-          height: 300,
-          child: _ClassificationLineChart(points: points),
-        ),
+        SizedBox(height: 300, child: _ClassificationLineChart(points: points)),
         const SizedBox(height: 14),
         Wrap(
           alignment: WrapAlignment.center,
           spacing: 10,
           runSpacing: 8,
           children: <Widget>[
-            _TrendLegendChip(
-              color: _totalColor,
-              label: 'Total ($totalSum)',
-            ),
-            _TrendLegendChip(
-              color: _cleanColor,
-              label: 'Clean ($cleanSum)',
-            ),
+            _TrendLegendChip(color: _totalColor, label: 'Total ($totalSum)'),
+            _TrendLegendChip(color: _cleanColor, label: 'Clean ($cleanSum)'),
             _TrendLegendChip(
               color: _crackedColor,
               label: 'Cracked ($crackedSum)',
             ),
-            _TrendLegendChip(
-              color: _dirtyColor,
-              label: 'Dirty ($dirtySum)',
-            ),
+            _TrendLegendChip(color: _dirtyColor, label: 'Dirty ($dirtySum)'),
           ],
         ),
       ],
@@ -4727,9 +4959,9 @@ class _TrendLegendChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       decoration: BoxDecoration(
-        color: const Color(0xFF221A16),
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: const Color(0xFF3A302A)),
+        border: Border.all(color: _DashboardPalette.glassBorder),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -4737,10 +4969,7 @@ class _TrendLegendChip extends StatelessWidget {
           Container(
             width: 10,
             height: 10,
-            decoration: BoxDecoration(
-              color: color,
-              shape: BoxShape.circle,
-            ),
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
           ),
           const SizedBox(width: 8),
           Text(
@@ -4841,11 +5070,7 @@ class _ClassificationLineChartPainter extends CustomPainter {
     for (int i = 0; i <= tickCount; i++) {
       final double value = i * tickStep;
       final double y = plot.bottom - (value / niceMax) * plot.height;
-      canvas.drawLine(
-        Offset(plot.left, y),
-        Offset(plot.right, y),
-        gridPaint,
-      );
+      canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), gridPaint);
       final TextPainter label = TextPainter(
         text: TextSpan(
           text: value.round().toString(),
@@ -4869,16 +5094,12 @@ class _ClassificationLineChartPainter extends CustomPainter {
     }
 
     List<Offset> seriesOf(int Function(ReportTrendPoint) pick) {
-      return List<Offset>.generate(
-        n,
-        (int i) => pointAt(i, pick(points[i])),
-      );
+      return List<Offset>.generate(n, (int i) => pointAt(i, pick(points[i])));
     }
 
     final List<Offset> totalPts = seriesOf(_dayTotal);
     final List<Offset> cleanPts = seriesOf((ReportTrendPoint p) => p.clean);
-    final List<Offset> crackedPts =
-        seriesOf((ReportTrendPoint p) => p.cracked);
+    final List<Offset> crackedPts = seriesOf((ReportTrendPoint p) => p.cracked);
     final List<Offset> dirtyPts = seriesOf((ReportTrendPoint p) => p.dirty);
 
     void drawArea(List<Offset> pts, Color color) {
@@ -4997,10 +5218,7 @@ class _ClassificationLineChartPainter extends CustomPainter {
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      label.paint(
-        canvas,
-        Offset(xPoint.dx - label.width / 2, plot.bottom + 8),
-      );
+      label.paint(canvas, Offset(xPoint.dx - label.width / 2, plot.bottom + 8));
     }
   }
 
@@ -5012,12 +5230,12 @@ class _ClassificationLineChartPainter extends CustomPainter {
     final double mag = step <= 1
         ? 1
         : step <= 2
-            ? 2
-            : step <= 5
-                ? 5
-                : step <= 10
-                    ? 10
-                    : (step / 10).ceil() * 10.0;
+        ? 2
+        : step <= 5
+        ? 5
+        : step <= 10
+        ? 10
+        : (step / 10).ceil() * 10.0;
     return (mag * 8).ceil();
   }
 
@@ -5059,7 +5277,7 @@ class _ReportsBreakdownChartState extends State<_ReportsBreakdownChart> {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 24),
         child: Text(
-          'No breakdown data for this period yet.',
+          'No breakdown for this period yet. Data will appear as eggs are sorted.',
           style: TextStyle(color: _DashboardPalette.mutedForeground),
         ),
       );
@@ -5078,12 +5296,13 @@ class _ReportsBreakdownChartState extends State<_ReportsBreakdownChart> {
     final bool scroll = rows.length > 8;
     final double fixedGroupWidth = scroll ? 56.0 : 0;
     final int? selectedIndex = _selectedIndex;
-    final ReportBreakdownRow? selected =
-        selectedIndex == null ? null : rows[selectedIndex];
+    final ReportBreakdownRow? selected = selectedIndex == null
+        ? null
+        : rows[selectedIndex];
     final double tipWidth =
         MediaQuery.sizeOf(context).width < EggBreakpoints.compact
-            ? 200.0
-            : 250.0;
+        ? 200.0
+        : 250.0;
     const double tipHeight = 196;
     const double axisWidth = 44;
 
@@ -5123,8 +5342,7 @@ class _ReportsBreakdownChartState extends State<_ReportsBreakdownChart> {
                     selected: selectedIndex == index,
                     onTap: () {
                       setState(() {
-                        _selectedIndex =
-                            _selectedIndex == index ? null : index;
+                        _selectedIndex = _selectedIndex == index ? null : index;
                       });
                     },
                   );
@@ -5139,8 +5357,9 @@ class _ReportsBreakdownChartState extends State<_ReportsBreakdownChart> {
               if (selected != null && selectedIndex != null) {
                 final double plotWidth = (constraints.maxWidth - axisWidth)
                     .clamp(1.0, double.infinity);
-                final double groupWidth =
-                    scroll ? fixedGroupWidth : plotWidth / rows.length;
+                final double groupWidth = scroll
+                    ? fixedGroupWidth
+                    : plotWidth / rows.length;
                 double tipLeft =
                     axisWidth + selectedIndex * groupWidth + groupWidth + 8;
                 if (tipLeft + tipWidth > constraints.maxWidth - 2) {
@@ -5219,11 +5438,7 @@ class _BreakdownYAxis extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final List<int> ticks = <int>[
-      maxValue,
-      (maxValue * 0.5).round(),
-      0,
-    ];
+    final List<int> ticks = <int>[maxValue, (maxValue * 0.5).round(), 0];
     return SizedBox(
       width: 36,
       child: Column(
@@ -5352,8 +5567,9 @@ class _VerticalBreakdownBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final double factor =
-        maxValue <= 0 ? 0 : (value / maxValue).clamp(0.0, 1.0).toDouble();
+    final double factor = maxValue <= 0
+        ? 0
+        : (value / maxValue).clamp(0.0, 1.0).toDouble();
     return Expanded(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 1.5),
@@ -5515,8 +5731,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
     return price * _quantity;
   }
 
-  int get _eggCount =>
-      _perTray ? _quantity * AppState.eggsPerTray : _quantity;
+  int get _eggCount => _perTray ? _quantity * AppState.eggsPerTray : _quantity;
 
   int get _sizeEggsLeft => widget.appState.eggsAvailableForSize(_size);
 
@@ -5527,8 +5742,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
     final double? price = _unitPrice;
     if (_quantity < 1) {
       setState(
-        () => _error =
-            'Enter how many ${_perTray ? 'trays' : 'pieces'}.',
+        () => _error = 'Enter how many ${_perTray ? 'trays' : 'pieces'}.',
       );
       return;
     }
@@ -5577,7 +5791,9 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
       return;
     }
     if (!saved) {
-      setState(() => _error = 'Could not record sale — stock may have changed.');
+      setState(
+        () => _error = 'Could not record sale — stock may have changed.',
+      );
       return;
     }
     _priceController.clear();
@@ -5591,8 +5807,9 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
   @override
   Widget build(BuildContext context) {
     final DateTime today = _dashboardDay(DateTime.now());
-    final List<EggSale> todaySales =
-        widget.appState.eggSales.where((EggSale sale) {
+    final List<EggSale> todaySales = widget.appState.eggSales.where((
+      EggSale sale,
+    ) {
       final DateTime? parsed = DateTime.tryParse(sale.createdAt);
       return parsed != null && _dashboardDay(parsed) == today;
     }).toList();
@@ -5611,7 +5828,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
 
     return EggScaffold(
       appState: widget.appState,
-      title: 'Egg Monitoring System',
+      title: 'Sales desk',
       selectedRoute: AppPaths.sales,
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5631,11 +5848,12 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
             titleIcon: Icons.inventory_2_outlined,
             child: LayoutBuilder(
               builder: (BuildContext context, BoxConstraints constraints) {
-                final int columns = constraints.maxWidth >= EggBreakpoints.medium
+                final int columns =
+                    constraints.maxWidth >= EggBreakpoints.medium
                     ? 4
                     : constraints.maxWidth >= EggBreakpoints.compact
-                        ? 2
-                        : 1;
+                    ? 2
+                    : 1;
                 final double width =
                     (constraints.maxWidth - 12 * (columns - 1)) / columns;
                 return Wrap(
@@ -5664,8 +5882,8 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
               final int columns = constraints.maxWidth >= EggBreakpoints.medium
                   ? 3
                   : constraints.maxWidth >= EggBreakpoints.compact
-                      ? 2
-                      : 1;
+                  ? 2
+                  : 1;
               final double width =
                   (constraints.maxWidth - 12 * (columns - 1)) / columns;
               final List<Widget> cards = <Widget>[
@@ -5704,12 +5922,12 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
               children: <Widget>[
                 Text(
                   _sizeEggsLeft <= 0
-                      ? 'No $_size eggs in stock yet — wait for SmartSort weigh or Admin grading.'
+                      ? 'No $_size eggs in stock yet — wait for SmartSort to weigh good eggs, or ask admin to grade.'
                       : _perTray
-                          ? 'Selling $_size by tray · $_sizeTraysLeft tray(s) ready '
-                              '(${_sizeEggsLeft} eggs total).'
-                          : 'Selling $_size by piece · $_sizeEggsLeft egg(s) left'
-                              '${_sizeTraysLeft > 0 ? ' · $_sizeTraysLeft tray(s) also ready' : ' · tray unlocks at 30 eggs'}.',
+                      ? 'Selling $_size by tray · $_sizeTraysLeft tray(s) ready '
+                            '(${_sizeEggsLeft} eggs total).'
+                      : 'Selling $_size by piece · $_sizeEggsLeft egg(s) left'
+                            '${_sizeTraysLeft > 0 ? ' · $_sizeTraysLeft tray(s) also ready' : ' · tray unlocks at 30 eggs'}.',
                   style: TextStyle(
                     color: _sizeEggsLeft <= 0
                         ? _DashboardPalette.warning
@@ -5777,7 +5995,9 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                           _QtyButton(
                             icon: Icons.remove,
                             onTap: _quantity > 1
-                                ? () => setState(() => _setQuantity(_quantity - 1))
+                                ? () => setState(
+                                    () => _setQuantity(_quantity - 1),
+                                  )
                                 : null,
                           ),
                           Expanded(
@@ -5796,8 +6016,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                               onTap: () {
                                 _quantityController.selection = TextSelection(
                                   baseOffset: 0,
-                                  extentOffset:
-                                      _quantityController.text.length,
+                                  extentOffset: _quantityController.text.length,
                                 );
                               },
                               onEditingComplete: () {
@@ -5885,13 +6104,12 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                 Container(
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF241C16),
+                    color: Colors.transparent,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: const Color(0xFF3A322B)),
+                    border: Border.all(color: _DashboardPalette.glassBorder),
                   ),
                   child: LayoutBuilder(
-                    builder:
-                        (BuildContext context, BoxConstraints constraints) {
+                    builder: (BuildContext context, BoxConstraints constraints) {
                       final Widget summary = Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
@@ -5959,7 +6177,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
             titleIcon: Icons.history_rounded,
             child: widget.appState.eggSales.isEmpty
                 ? const Text(
-                    'No sales recorded yet.',
+                    'No sales recorded yet. Your first sale will show up here.',
                     style: TextStyle(color: _DashboardPalette.mutedForeground),
                   )
                 : Column(
@@ -6017,9 +6235,9 @@ class _SalesMetric extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF1C1612),
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF3A322B)),
+        border: Border.all(color: _DashboardPalette.glassBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -6071,12 +6289,12 @@ class _SalesFilterChip extends StatelessWidget {
         decoration: BoxDecoration(
           color: selected
               ? _DashboardPalette.primary.withValues(alpha: 0.14)
-              : const Color(0xFF241C16),
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(999),
           border: Border.all(
             color: selected
                 ? _DashboardPalette.primary
-                : const Color(0xFF4A4038),
+                : _DashboardPalette.glassBorder,
           ),
         ),
         child: AnimatedDefaultTextStyle(
@@ -6121,9 +6339,7 @@ class _SalesSizeSoldTile extends StatelessWidget {
         duration: const Duration(milliseconds: 160),
         padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
         decoration: BoxDecoration(
-          color: selected
-              ? accent.withValues(alpha: 0.12)
-              : const Color(0xFF1C1612),
+          color: selected ? accent.withValues(alpha: 0.12) : Colors.transparent,
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
             color: selected ? accent : accent.withValues(alpha: 0.35),
@@ -6212,8 +6428,8 @@ class _SellerSizeStockTile extends StatelessWidget {
             color: selected
                 ? accent
                 : hasStock
-                    ? accent.withValues(alpha: 0.35)
-                    : const Color(0xFF3A322B),
+                ? accent.withValues(alpha: 0.35)
+                : const Color(0xFF3A322B),
             width: selected ? 1.4 : 1,
           ),
         ),
@@ -6251,8 +6467,8 @@ class _SellerSizeStockTile extends StatelessWidget {
               trays > 0
                   ? '$trays full tray${trays == 1 ? '' : 's'} ready'
                   : eggs > 0
-                      ? '${30 - (eggs % 30 == 0 ? 30 : eggs % 30)} more to next tray'
-                      : 'tray needs 30 eggs',
+                  ? '${30 - (eggs % 30 == 0 ? 30 : eggs % 30)} more to next tray'
+                  : 'tray needs 30 eggs',
               style: const TextStyle(
                 color: _DashboardPalette.mutedForeground,
                 fontSize: 12,
@@ -6288,16 +6504,23 @@ class _SaleModeCard extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.all(14),
         decoration: BoxDecoration(
-          color: const Color(0xFF241C16),
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: selected ? _DashboardPalette.primary : const Color(0xFF4A4038),
+            color: selected
+                ? _DashboardPalette.primary
+                : _DashboardPalette.glassBorder,
             width: selected ? 1.4 : 1,
           ),
         ),
         child: Row(
           children: <Widget>[
-            Icon(icon, color: selected ? _DashboardPalette.primary : _DashboardPalette.mutedForeground),
+            Icon(
+              icon,
+              color: selected
+                  ? _DashboardPalette.primary
+                  : _DashboardPalette.mutedForeground,
+            ),
             const SizedBox(width: 10),
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -6305,11 +6528,19 @@ class _SaleModeCard extends StatelessWidget {
                 Text(
                   title,
                   style: TextStyle(
-                    color: selected ? _DashboardPalette.primary : _DashboardPalette.foreground,
+                    color: selected
+                        ? _DashboardPalette.primary
+                        : _DashboardPalette.foreground,
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-                Text(subtitle, style: const TextStyle(color: _DashboardPalette.mutedForeground, fontSize: 12)),
+                Text(
+                  subtitle,
+                  style: const TextStyle(
+                    color: _DashboardPalette.mutedForeground,
+                    fontSize: 12,
+                  ),
+                ),
               ],
             ),
           ],
@@ -6382,9 +6613,9 @@ class _SaleHistoryRow extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: const Color(0xFF241C16),
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF3A322B)),
+        border: Border.all(color: _DashboardPalette.glassBorder),
       ),
       child: Row(
         children: <Widget>[
@@ -6406,10 +6637,19 @@ class _SaleHistoryRow extends StatelessWidget {
                     if (sale.payment.trim().isNotEmpty) sale.payment.trim(),
                     if (sale.buyer.isNotEmpty) sale.buyer,
                   ].join(' · '),
-                  style: const TextStyle(color: _DashboardPalette.mutedForeground, fontSize: 12),
+                  style: const TextStyle(
+                    color: _DashboardPalette.mutedForeground,
+                    fontSize: 12,
+                  ),
                 ),
                 if (when.isNotEmpty)
-                  Text(when, style: const TextStyle(color: _DashboardPalette.mutedForeground, fontSize: 12)),
+                  Text(
+                    when,
+                    style: const TextStyle(
+                      color: _DashboardPalette.mutedForeground,
+                      fontSize: 12,
+                    ),
+                  ),
               ],
             ),
           ),
@@ -6448,12 +6688,14 @@ class _AccountScreenState extends State<AccountScreen> {
   bool _saving = false;
   bool _loading = true;
   bool _salesAccount = false;
+  bool _smsRegistration = false;
   String _roleFilter = 'all';
   String? _error;
   String? _success;
   String? _listError;
   String? _busyEmail;
   List<DemoUser> _accounts = <DemoUser>[];
+  StateSetter? _inviteDialogSetState;
 
   @override
   void initState() {
@@ -6499,7 +6741,8 @@ class _AccountScreenState extends State<AccountScreen> {
         return;
       }
       setState(() {
-        _listError = 'Unable to load accounts from Firebase.';
+        _listError =
+            'Couldn’t load staff accounts. Check your connection and try again.';
         _loading = false;
       });
     }
@@ -6519,31 +6762,44 @@ class _AccountScreenState extends State<AccountScreen> {
     return null;
   }
 
-  Future<void> _createAccount() async {
+  void _inviteSetState(VoidCallback fn) {
+    setState(fn);
+    _inviteDialogSetState?.call(() {});
+  }
+
+  Future<void> _createAccount({bool closeDialogOnSuccess = false}) async {
     final FormState? form = _formKey.currentState;
     if (form == null || !form.validate()) {
       return;
     }
-    setState(() {
+    _inviteSetState(() {
       _saving = true;
       _error = null;
       _success = null;
     });
     try {
-      final ({String message, String? verificationCode, bool emailSent, bool smsSent})
-          created = _salesAccount
-              ? await widget.appState.createSalesAccount(
-                  name: _nameController.text.trim(),
-                  email: _emailController.text.trim(),
-                  password: _passwordController.text,
-                  phone: _phoneController.text.trim(),
-                )
-              : await widget.appState.createWorkerAccount(
-                  name: _nameController.text.trim(),
-                  email: _emailController.text.trim(),
-                  password: _passwordController.text,
-                  phone: _phoneController.text.trim(),
-                );
+      final String otpChannel = _smsRegistration ? 'sms' : 'gmail';
+      final ({
+        String message,
+        String? verificationCode,
+        bool emailSent,
+        bool smsSent,
+      })
+      created = _salesAccount
+          ? await widget.appState.createSalesAccount(
+              name: _nameController.text.trim(),
+              email: _emailController.text.trim(),
+              password: _passwordController.text,
+              phone: _phoneController.text.trim(),
+              otpChannel: otpChannel,
+            )
+          : await widget.appState.createWorkerAccount(
+              name: _nameController.text.trim(),
+              email: _emailController.text.trim(),
+              password: _passwordController.text,
+              phone: _phoneController.text.trim(),
+              otpChannel: otpChannel,
+            );
       if (!mounted) {
         return;
       }
@@ -6552,26 +6808,315 @@ class _AccountScreenState extends State<AccountScreen> {
       _phoneController.clear();
       _passwordController.clear();
       _confirmController.clear();
-      final String emailed = created.emailSent
-          ? ' Verification code sent to their Gmail.'
-          : '';
-      setState(() => _success = '${created.message}$emailed');
+      final String delivered = created.smsSent
+          ? ' Verification code sent by SMS.'
+          : (created.emailSent
+                ? ' Verification code sent to their Gmail.'
+                : '');
+      final String message = '${created.message}$delivered';
+      _inviteSetState(() => _success = message);
       await _loadAccounts();
+      if (closeDialogOnSuccess && mounted) {
+        Navigator.of(context).pop();
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
     } on AuthException catch (error) {
       if (!mounted) {
         return;
       }
-      setState(() => _error = error.message);
+      _inviteSetState(() => _error = error.message);
     } catch (_) {
       if (!mounted) {
         return;
       }
-      setState(() => _error = 'Unable to create the account.');
+      _inviteSetState(
+        () => _error = 'Couldn’t create that account. Please try again.',
+      );
     } finally {
       if (mounted) {
-        setState(() => _saving = false);
+        _inviteSetState(() => _saving = false);
       }
     }
+  }
+
+  Future<void> _openInviteStaffDialog() async {
+    _error = null;
+    _success = null;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: !_saving,
+      builder: (BuildContext dialogContext) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setDialogState) {
+            _inviteDialogSetState = setDialogState;
+            return Dialog(
+              backgroundColor: Colors.transparent,
+              insetPadding: const EdgeInsets.symmetric(
+                horizontal: 20,
+                vertical: 24,
+              ),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
+                child: Material(
+                  color: const Color(0xFF1E1814),
+                  borderRadius: BorderRadius.circular(18),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            const Icon(
+                              Icons.person_add_alt_1_outlined,
+                              color: _DashboardPalette.primary,
+                              size: 22,
+                            ),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Text(
+                                'Invite staff',
+                                style: TextStyle(
+                                  color: _DashboardPalette.foreground,
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 18,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Close',
+                              onPressed: _saving
+                                  ? null
+                                  : () => Navigator.of(dialogContext).pop(),
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                color: _DashboardPalette.mutedForeground,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Form(
+                          key: _formKey,
+                          child: _buildInviteStaffForm(
+                            onSubmit: () => unawaited(
+                              _createAccount(closeDialogOnSuccess: true),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+    _inviteDialogSetState = null;
+  }
+
+  Widget _buildInviteStaffForm({required VoidCallback onSubmit}) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          _smsRegistration
+              ? 'Creates a Gmail login with SMS verification. Codes are sent to the mobile number. Workers use production; sellers use sales only. SMS only works after PhilSMS Sender ID is Approved (Settings → SMS OTP setup).'
+              : 'Creates a Gmail login with Gmail verification. Codes are emailed to that Gmail. Workers use production; sellers use sales only.',
+          style: const TextStyle(
+            color: _DashboardPalette.mutedForeground,
+            height: 1.45,
+            fontSize: 13.5,
+          ),
+        ),
+        const SizedBox(height: 18),
+        _AccountRoleToggle(
+          salesSelected: _salesAccount,
+          onChanged: (bool sales) =>
+              _inviteSetState(() => _salesAccount = sales),
+        ),
+        const SizedBox(height: 12),
+        _AccountOtpChannelToggle(
+          smsSelected: _smsRegistration,
+          onChanged: (bool sms) =>
+              _inviteSetState(() => _smsRegistration = sms),
+        ),
+        const SizedBox(height: 18),
+        LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            final bool wide = constraints.maxWidth >= EggBreakpoints.compact;
+            final List<Widget> fields = <Widget>[
+              TextFormField(
+                controller: _nameController,
+                style: const TextStyle(color: _DashboardPalette.foreground),
+                decoration: _decoration('Full name'),
+                validator: (String? value) =>
+                    (value ?? '').trim().isEmpty ? 'Name is required' : null,
+              ),
+              TextFormField(
+                controller: _emailController,
+                keyboardType: TextInputType.emailAddress,
+                style: const TextStyle(color: _DashboardPalette.foreground),
+                decoration: _decoration('Gmail address'),
+                validator: (String? value) {
+                  final String email = (value ?? '').trim().toLowerCase();
+                  if (!AppState.isRealGmail(email)) {
+                    return 'Only @gmail.com (no Yahoo, Outlook, etc.)';
+                  }
+                  return null;
+                },
+              ),
+              TextFormField(
+                controller: _phoneController,
+                keyboardType: TextInputType.phone,
+                style: const TextStyle(color: _DashboardPalette.foreground),
+                decoration: _decoration(
+                  _smsRegistration
+                      ? 'Mobile (required for SMS)'
+                      : 'Mobile (optional)',
+                ),
+                validator: (String? value) {
+                  final String raw = (value ?? '').trim();
+                  if (raw.isEmpty) {
+                    return _smsRegistration
+                        ? 'SMS registration needs 09XXXXXXXXX'
+                        : null;
+                  }
+                  final String digits = raw.replaceAll(RegExp(r'\D'), '');
+                  final bool ok =
+                      (digits.length == 11 && digits.startsWith('09')) ||
+                      (digits.length == 12 && digits.startsWith('639')) ||
+                      (digits.length == 10 && digits.startsWith('9'));
+                  if (!ok) {
+                    return 'Use a PH mobile like 09XXXXXXXXX';
+                  }
+                  return null;
+                },
+              ),
+              TextFormField(
+                controller: _passwordController,
+                obscureText: _obscurePassword,
+                style: const TextStyle(color: _DashboardPalette.foreground),
+                decoration: _decoration(
+                  'Temporary password',
+                  suffixIcon: IconButton(
+                    onPressed: () => _inviteSetState(
+                      () => _obscurePassword = !_obscurePassword,
+                    ),
+                    icon: Icon(
+                      _obscurePassword
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                      color: const Color(0xFFB7AA9A),
+                    ),
+                  ),
+                ),
+                validator: _validatePassword,
+              ),
+              TextFormField(
+                controller: _confirmController,
+                obscureText: _obscurePassword,
+                style: const TextStyle(color: _DashboardPalette.foreground),
+                decoration: _decoration('Confirm password'),
+                validator: (String? value) {
+                  if ((value ?? '') != _passwordController.text) {
+                    return 'Passwords do not match';
+                  }
+                  return null;
+                },
+              ),
+            ];
+
+            if (!wide) {
+              return Column(
+                children: <Widget>[
+                  for (int i = 0; i < fields.length; i++) ...<Widget>[
+                    if (i > 0) const SizedBox(height: 12),
+                    fields[i],
+                  ],
+                ],
+              );
+            }
+
+            return Column(
+              children: <Widget>[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Expanded(child: fields[0]),
+                    const SizedBox(width: 12),
+                    Expanded(child: fields[1]),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Expanded(child: fields[2]),
+                    const SizedBox(width: 12),
+                    Expanded(child: fields[3]),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                fields[4],
+              ],
+            );
+          },
+        ),
+        if (_error != null) ...<Widget>[
+          const SizedBox(height: 14),
+          Text(
+            _error!,
+            style: const TextStyle(
+              color: _DashboardPalette.danger,
+              height: 1.35,
+            ),
+          ),
+        ],
+        if (_success != null) ...<Widget>[
+          const SizedBox(height: 14),
+          Text(
+            _success!,
+            style: const TextStyle(
+              color: _DashboardPalette.success,
+              height: 1.35,
+            ),
+          ),
+        ],
+        const SizedBox(height: 18),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton(
+            onPressed: _saving ? null : onSubmit,
+            style: FilledButton.styleFrom(
+              backgroundColor: _DashboardPalette.primary,
+              foregroundColor: const Color(0xFF2A2118),
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            child: _saving
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
+                  )
+                : Text(
+                    _salesAccount
+                        ? 'Create seller account'
+                        : 'Create worker account',
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+          ),
+        ),
+      ],
+    );
   }
 
   Future<void> _setRole(DemoUser user, String role) async {
@@ -6596,9 +7141,9 @@ class _AccountScreenState extends State<AccountScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
     } finally {
       if (mounted) {
         setState(() => _busyEmail = null);
@@ -6628,9 +7173,9 @@ class _AccountScreenState extends State<AccountScreen> {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
     } finally {
       if (mounted) {
         setState(() => _busyEmail = null);
@@ -6653,7 +7198,10 @@ class _AccountScreenState extends State<AccountScreen> {
       border: border,
       enabledBorder: border,
       focusedBorder: border.copyWith(
-        borderSide: const BorderSide(color: _DashboardPalette.primary, width: 1.4),
+        borderSide: const BorderSide(
+          color: _DashboardPalette.primary,
+          width: 1.4,
+        ),
       ),
     );
   }
@@ -6707,10 +7255,12 @@ class _AccountScreenState extends State<AccountScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final int workerCount =
-        _accounts.where((DemoUser u) => u.role == AppRole.worker).length;
-    final int sellerCount =
-        _accounts.where((DemoUser u) => u.role == AppRole.sales).length;
+    final int workerCount = _accounts
+        .where((DemoUser u) => u.role == AppRole.worker)
+        .length;
+    final int sellerCount = _accounts
+        .where((DemoUser u) => u.role == AppRole.sales)
+        .length;
     final List<DemoUser> visible = _filteredAccounts;
 
     return EggScaffold(
@@ -6729,7 +7279,8 @@ class _AccountScreenState extends State<AccountScreen> {
                   children: <Widget>[
                     Text(
                       'ACCOUNT MANAGEMENT',
-                      style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      style: Theme.of(context).textTheme.headlineSmall
+                          ?.copyWith(
                             color: _DashboardPalette.foreground,
                             fontWeight: FontWeight.w800,
                             letterSpacing: 1.1,
@@ -6746,6 +7297,26 @@ class _AccountScreenState extends State<AccountScreen> {
                   ],
                 ),
               ),
+              FilledButton.icon(
+                onPressed: _openInviteStaffDialog,
+                style: FilledButton.styleFrom(
+                  backgroundColor: _DashboardPalette.primary,
+                  foregroundColor: const Color(0xFF2A2118),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                icon: const Icon(Icons.person_add_alt_1_outlined, size: 18),
+                label: const Text(
+                  'Invite staff',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+              ),
+              const SizedBox(width: 8),
               IconButton(
                 tooltip: 'Refresh',
                 onPressed: _loading ? null : _loadAccounts,
@@ -6764,7 +7335,7 @@ class _AccountScreenState extends State<AccountScreen> {
           ),
           const SizedBox(height: 20),
           _GlassSection(
-            title: 'Staff directory',
+            title: 'Your team',
             titleIcon: Icons.groups_outlined,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6838,215 +7409,6 @@ class _AccountScreenState extends State<AccountScreen> {
               ],
             ),
           ),
-          const SizedBox(height: 18),
-          Form(
-            key: _formKey,
-            child: _GlassSection(
-              title: 'Invite staff',
-              titleIcon: Icons.person_add_alt_1_outlined,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  const Text(
-                    'Creates a Gmail login with Philippine mobile for PhilSMS OTP. Workers use production; sellers use sales only.',
-                    style: TextStyle(
-                      color: _DashboardPalette.mutedForeground,
-                      height: 1.45,
-                      fontSize: 13.5,
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-                  _AccountRoleToggle(
-                    salesSelected: _salesAccount,
-                    onChanged: (bool sales) =>
-                        setState(() => _salesAccount = sales),
-                  ),
-                  const SizedBox(height: 18),
-                  LayoutBuilder(
-                    builder:
-                        (BuildContext context, BoxConstraints constraints) {
-                      final bool wide = constraints.maxWidth >= EggBreakpoints.compact;
-                      final List<Widget> fields = <Widget>[
-                        TextFormField(
-                          controller: _nameController,
-                          style: const TextStyle(
-                            color: _DashboardPalette.foreground,
-                          ),
-                          decoration: _decoration('Full name'),
-                          validator: (String? value) =>
-                              (value ?? '').trim().isEmpty
-                                  ? 'Name is required'
-                                  : null,
-                        ),
-                        TextFormField(
-                          controller: _emailController,
-                          keyboardType: TextInputType.emailAddress,
-                          style: const TextStyle(
-                            color: _DashboardPalette.foreground,
-                          ),
-                          decoration: _decoration('Gmail address'),
-                          validator: (String? value) {
-                            final String email =
-                                (value ?? '').trim().toLowerCase();
-                            if (!AppState.isRealGmail(email)) {
-                              return 'Only @gmail.com (no Yahoo, Outlook, etc.)';
-                            }
-                            return null;
-                          },
-                        ),
-                        TextFormField(
-                          controller: _phoneController,
-                          keyboardType: TextInputType.phone,
-                          style: const TextStyle(
-                            color: _DashboardPalette.foreground,
-                          ),
-                          decoration: _decoration('Mobile (09XXXXXXXXX)'),
-                          validator: (String? value) {
-                            final String digits =
-                                (value ?? '').replaceAll(RegExp(r'\D'), '');
-                            final bool ok = (digits.length == 11 &&
-                                    digits.startsWith('09')) ||
-                                (digits.length == 12 &&
-                                    digits.startsWith('639')) ||
-                                (digits.length == 10 && digits.startsWith('9'));
-                            if (!ok) {
-                              return 'Use a PH mobile like 09XXXXXXXXX';
-                            }
-                            return null;
-                          },
-                        ),
-                        TextFormField(
-                          controller: _passwordController,
-                          obscureText: _obscurePassword,
-                          style: const TextStyle(
-                            color: _DashboardPalette.foreground,
-                          ),
-                          decoration: _decoration(
-                            'Temporary password',
-                            suffixIcon: IconButton(
-                              onPressed: () => setState(
-                                () => _obscurePassword = !_obscurePassword,
-                              ),
-                              icon: Icon(
-                                _obscurePassword
-                                    ? Icons.visibility_outlined
-                                    : Icons.visibility_off_outlined,
-                                color: const Color(0xFFB7AA9A),
-                              ),
-                            ),
-                          ),
-                          validator: _validatePassword,
-                        ),
-                        TextFormField(
-                          controller: _confirmController,
-                          obscureText: _obscurePassword,
-                          style: const TextStyle(
-                            color: _DashboardPalette.foreground,
-                          ),
-                          decoration: _decoration('Confirm password'),
-                          validator: (String? value) {
-                            if ((value ?? '') != _passwordController.text) {
-                              return 'Passwords do not match';
-                            }
-                            return null;
-                          },
-                        ),
-                      ];
-
-                      if (!wide) {
-                        return Column(
-                          children: <Widget>[
-                            for (int i = 0; i < fields.length; i++) ...<Widget>[
-                              if (i > 0) const SizedBox(height: 12),
-                              fields[i],
-                            ],
-                          ],
-                        );
-                      }
-
-                      return Column(
-                        children: <Widget>[
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Expanded(child: fields[0]),
-                              const SizedBox(width: 12),
-                              Expanded(child: fields[1]),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Expanded(child: fields[2]),
-                              const SizedBox(width: 12),
-                              Expanded(child: fields[3]),
-                            ],
-                          ),
-                          const SizedBox(height: 12),
-                          fields[4],
-                        ],
-                      );
-                    },
-                  ),
-                  if (_error != null) ...<Widget>[
-                    const SizedBox(height: 14),
-                    Text(
-                      _error!,
-                      style: const TextStyle(
-                        color: _DashboardPalette.danger,
-                        height: 1.35,
-                      ),
-                    ),
-                  ],
-                  if (_success != null) ...<Widget>[
-                    const SizedBox(height: 14),
-                    Text(
-                      _success!,
-                      style: const TextStyle(
-                        color: _DashboardPalette.success,
-                        height: 1.35,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 18),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: FilledButton(
-                      onPressed: _saving ? null : _createAccount,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: _DashboardPalette.primary,
-                        foregroundColor: const Color(0xFF2A2118),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 22,
-                          vertical: 14,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      child: _saving
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2.4,
-                              ),
-                            )
-                          : Text(
-                              _salesAccount
-                                  ? 'Create seller account'
-                                  : 'Create worker account',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
         ],
       ),
     );
@@ -7054,30 +7416,25 @@ class _AccountScreenState extends State<AccountScreen> {
 }
 
 class _AccountFilterBar extends StatelessWidget {
-  const _AccountFilterBar({
-    required this.selected,
-    required this.onChanged,
-  });
+  const _AccountFilterBar({required this.selected, required this.onChanged});
 
   final String selected;
   final ValueChanged<String> onChanged;
 
   static const List<MapEntry<String, String>> _filters =
       <MapEntry<String, String>>[
-    MapEntry<String, String>('all', 'All'),
-    MapEntry<String, String>('worker', 'Workers'),
-    MapEntry<String, String>('sales', 'Sellers'),
-    MapEntry<String, String>('admin', 'Admin'),
-    MapEntry<String, String>('disabled', 'Disabled'),
-  ];
+        MapEntry<String, String>('all', 'All'),
+        MapEntry<String, String>('worker', 'Workers'),
+        MapEntry<String, String>('sales', 'Sellers'),
+        MapEntry<String, String>('admin', 'Admin'),
+        MapEntry<String, String>('disabled', 'Disabled'),
+      ];
 
   @override
   Widget build(BuildContext context) {
     return Container(
       decoration: const BoxDecoration(
-        border: Border(
-          bottom: BorderSide(color: Color(0xFF332A24)),
-        ),
+        border: Border(bottom: BorderSide(color: Color(0xFF332A24))),
       ),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
@@ -7137,9 +7494,9 @@ class _AccountRoleToggle extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
-        color: const Color(0xFF221C18),
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF332A24)),
+        border: Border.all(color: _DashboardPalette.glassBorder),
       ),
       child: Row(
         children: <Widget>[
@@ -7156,6 +7513,48 @@ class _AccountRoleToggle extends StatelessWidget {
               label: 'Seller',
               subtitle: 'Sales desk',
               selected: salesSelected,
+              onTap: () => onChanged(true),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AccountOtpChannelToggle extends StatelessWidget {
+  const _AccountOtpChannelToggle({
+    required this.smsSelected,
+    required this.onChanged,
+  });
+
+  final bool smsSelected;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _DashboardPalette.glassBorder),
+      ),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: _AccountRoleToggleItem(
+              label: 'Gmail',
+              subtitle: 'Email code',
+              selected: !smsSelected,
+              onTap: () => onChanged(false),
+            ),
+          ),
+          Expanded(
+            child: _AccountRoleToggleItem(
+              label: 'SMS',
+              subtitle: 'Mobile code',
+              selected: smsSelected,
               onTap: () => onChanged(true),
             ),
           ),
@@ -7242,21 +7641,21 @@ class _AccountManageRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bool isSoleAdmin =
-        user.email.trim().toLowerCase() == kSoleAdminEmail;
+    final bool isSoleAdmin = user.email.trim().toLowerCase() == kSoleAdminEmail;
     final String initial = user.name.trim().isNotEmpty
         ? user.name.trim()[0].toUpperCase()
         : (user.email.isNotEmpty ? user.email[0].toUpperCase() : '?');
-    final String displayName =
-        user.name.isEmpty ? user.email.split('@').first : user.name;
+    final String displayName = user.name.isEmpty
+        ? user.email.split('@').first
+        : user.name;
     final String statusLabel = user.disabled
         ? 'Disabled'
         : (user.emailVerified ? 'Verified' : 'Pending verify');
     final Color statusColor = user.disabled
         ? _DashboardPalette.danger
         : (user.emailVerified
-            ? _DashboardPalette.success
-            : _DashboardPalette.warning);
+              ? _DashboardPalette.success
+              : _DashboardPalette.warning);
 
     final Widget avatar = Container(
       width: 42,
@@ -7299,7 +7698,7 @@ class _AccountManageRow extends StatelessWidget {
         if ((user.phoneMasked ?? '').trim().isNotEmpty) ...<Widget>[
           const SizedBox(height: 3),
           Text(
-            'SMS ${user.phoneMasked}',
+            'Mobile ${user.phoneMasked}',
             style: const TextStyle(
               color: _DashboardPalette.mutedForeground,
               fontSize: 12,
@@ -7308,7 +7707,7 @@ class _AccountManageRow extends StatelessWidget {
         ],
         const SizedBox(height: 6),
         Text(
-          statusLabel,
+          '${user.usesSmsOtp ? 'SMS' : 'Gmail'} · $statusLabel',
           style: TextStyle(
             color: statusColor,
             fontSize: 12,
@@ -7353,15 +7752,15 @@ class _AccountManageRow extends StatelessWidget {
             onSelected: onRoleChanged,
             itemBuilder: (BuildContext context) =>
                 const <PopupMenuEntry<String>>[
-              PopupMenuItem<String>(value: 'worker', child: Text('Worker')),
-              PopupMenuItem<String>(value: 'sales', child: Text('Seller')),
-            ],
+                  PopupMenuItem<String>(value: 'worker', child: Text('Worker')),
+                  PopupMenuItem<String>(value: 'sales', child: Text('Seller')),
+                ],
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
-                color: const Color(0xFF221C18),
+                color: Colors.transparent,
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF332A24)),
+                border: Border.all(color: _DashboardPalette.glassBorder),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -7402,9 +7801,7 @@ class _AccountManageRow extends StatelessWidget {
       decoration: BoxDecoration(
         border: isLast
             ? null
-            : const Border(
-                bottom: BorderSide(color: Color(0xFF2A221C)),
-              ),
+            : const Border(bottom: BorderSide(color: Color(0xFF2A221C))),
       ),
       child: LayoutBuilder(
         builder: (BuildContext context, BoxConstraints constraints) {
@@ -7458,19 +7855,73 @@ class _ProfileScreenState extends State<ProfileScreen> {
   final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _confirmPasswordController =
       TextEditingController();
+  final TextEditingController _phoneController = TextEditingController();
 
   Map<String, String> _errors = <String, String>{};
   bool _saving = false;
+  bool _savingOtp = false;
   bool _showCurrentPassword = false;
   bool _showPassword = false;
   bool _showConfirmPassword = false;
+  bool _preferSmsOtp = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final DemoUser? user = widget.appState.currentUser;
+    _preferSmsOtp = user?.usesSmsOtp ?? false;
+    _phoneController.text = (user?.phone ?? '').trim();
+  }
 
   @override
   void dispose() {
     _currentPasswordController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
+    _phoneController.dispose();
     super.dispose();
+  }
+
+  Future<void> _saveOtpSetup() async {
+    setState(() => _savingOtp = true);
+    try {
+      await widget.appState.updateMyPhoneAndOtp(
+        phone: _phoneController.text.trim(),
+        otpChannel: _preferSmsOtp ? 'sms' : 'gmail',
+      );
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _preferSmsOtp
+                ? 'Sign-in codes will use SMS when PhilSMS is ready.'
+                : 'Sign-in codes will use Gmail.',
+          ),
+        ),
+      );
+    } on AuthException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Couldn’t save mobile / sign-in channel.'),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _savingOtp = false);
+      }
+    }
   }
 
   Future<void> _submitPasswordChange() async {
@@ -7514,9 +7965,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _currentPasswordController.clear();
       _passwordController.clear();
       _confirmPasswordController.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Password updated')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Password updated')));
     } on AuthException catch (error) {
       if (!mounted) {
         return;
@@ -7528,7 +7979,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       }
       setState(
         () => _errors = <String, String>{
-          'current': 'Unable to reach the authentication server.',
+          'current':
+              'Can’t connect right now. Check your internet and try again.',
         },
       );
     } finally {
@@ -7570,16 +8022,18 @@ class _ProfileScreenState extends State<ProfileScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(
-            'PROFILE',
+            user.name.trim().isNotEmpty
+                ? user.name.trim()
+                : user.email.split('@').first,
             style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  color: _DashboardPalette.foreground,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                ),
+              color: _DashboardPalette.foreground,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.2,
+            ),
           ),
           const SizedBox(height: 4),
           const Text(
-            'Your personal information for this farm account',
+            'Your account details for this farm',
             style: TextStyle(
               color: _DashboardPalette.mutedForeground,
               height: 1.35,
@@ -7587,7 +8041,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
           const SizedBox(height: 18),
           _GlassSection(
-            title: 'Personal information',
+            title: 'About you',
             titleIcon: Icons.person_outline_rounded,
             child: Column(
               children: <Widget>[
@@ -7598,10 +8052,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       height: 64,
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
-                        color: _DashboardPalette.primary.withValues(alpha: 0.16),
+                        color: _DashboardPalette.primary.withValues(
+                          alpha: 0.16,
+                        ),
                         borderRadius: BorderRadius.circular(18),
                         border: Border.all(
-                          color: _DashboardPalette.primary.withValues(alpha: 0.35),
+                          color: _DashboardPalette.primary.withValues(
+                            alpha: 0.35,
+                          ),
                         ),
                       ),
                       child: Text(
@@ -7683,7 +8141,68 @@ class _ProfileScreenState extends State<ProfileScreen> {
           ),
           const SizedBox(height: 18),
           _GlassSection(
-            title: 'Security',
+            title: 'Sign-in code channel',
+            titleIcon: Icons.sms_outlined,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  'Choose where your 6-digit sign-in codes go. SMS needs a Philippine mobile and an approved PhilSMS Sender ID.',
+                  style: TextStyle(
+                    color: _DashboardPalette.mutedForeground,
+                    height: 1.45,
+                    fontSize: 13.5,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                _ProductionField(
+                  label: 'Mobile (09XXXXXXXXX)',
+                  child: _ProductionTextField(
+                    controller: _phoneController,
+                    hintText: '09XXXXXXXXX',
+                    keyboardType: TextInputType.phone,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Send codes by SMS',
+                    style: TextStyle(
+                      color: _DashboardPalette.foreground,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  subtitle: Text(
+                    _preferSmsOtp
+                        ? 'Codes go to your mobile when PhilSMS is ready'
+                        : 'Codes go to your Gmail (recommended until SMS is approved)',
+                    style: const TextStyle(
+                      color: _DashboardPalette.mutedForeground,
+                    ),
+                  ),
+                  value: _preferSmsOtp,
+                  activeThumbColor: _DashboardPalette.primary,
+                  onChanged: (bool value) {
+                    setState(() => _preferSmsOtp = value);
+                  },
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton(
+                    onPressed: _savingOtp ? null : _saveOtpSetup,
+                    child: Text(
+                      _savingOtp ? 'Saving…' : 'Save sign-in channel',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          _GlassSection(
+            title: 'Password & security',
             titleIcon: Icons.lock_outline_rounded,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -7722,7 +8241,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 const SizedBox(height: 12),
                 LayoutBuilder(
                   builder: (BuildContext context, BoxConstraints constraints) {
-                    final bool medium = constraints.maxWidth >= EggBreakpoints.compact;
+                    final bool medium =
+                        constraints.maxWidth >= EggBreakpoints.compact;
                     final double width = medium
                         ? (constraints.maxWidth - 12) / 2
                         : constraints.maxWidth;
@@ -7737,11 +8257,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             errorText: _errors['password'],
                             child: _ProductionTextField(
                               controller: _passwordController,
-                              hintText: 'At least $_minPasswordLength characters',
+                              hintText:
+                                  'At least $_minPasswordLength characters',
                               obscureText: !_showPassword,
                               suffixIcon: IconButton(
                                 onPressed: () {
-                                  setState(() => _showPassword = !_showPassword);
+                                  setState(
+                                    () => _showPassword = !_showPassword,
+                                  );
                                 },
                                 icon: Icon(
                                   _showPassword
@@ -7807,7 +8330,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ),
                         )
                       : const Icon(Icons.save_outlined),
-                  label: const Text('Update password'),
+                  label: const Text('Save new password'),
                 ),
               ],
             ),
@@ -7877,7 +8400,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                   ),
-                  child: const Text('Logout'),
+                  child: const Text('Sign out'),
                 ),
               ],
             ),
@@ -7966,24 +8489,48 @@ class _ProfileInfoRow extends StatelessWidget {
   }
 }
 
+bool _isAccountNavRoute(String route) {
+  return route == AppPaths.profile ||
+      route == AppPaths.accounts ||
+      route == AppPaths.settings;
+}
+
+List<_NavItem> _accountNavItems(AppState appState) {
+  // ACCOUNT block order: Account Management (admin) → Settings → Profile.
+  return <_NavItem>[
+    if (appState.isAdmin)
+      const _NavItem(
+        label: 'Account Management',
+        route: AppPaths.accounts,
+        icon: Icons.manage_accounts_outlined,
+      ),
+    const _NavItem(
+      label: 'Settings',
+      route: AppPaths.settings,
+      icon: Icons.settings_outlined,
+    ),
+    const _NavItem(
+      label: 'Profile',
+      route: AppPaths.profile,
+      icon: Icons.person_outline,
+    ),
+  ];
+}
+
 List<_NavItem> _slideMenuItems(AppState appState) {
   if (appState.isSales) {
-    return const <_NavItem>[
-      _NavItem(
+    return <_NavItem>[
+      const _NavItem(
         label: 'Egg Sales',
         route: AppPaths.sales,
         icon: Icons.shopping_cart_outlined,
       ),
-      _NavItem(
+      const _NavItem(
         label: 'Reports',
         route: AppPaths.reports,
         icon: Icons.assessment_outlined,
       ),
-      _NavItem(
-        label: 'Profile',
-        route: AppPaths.profile,
-        icon: Icons.person_outline,
-      ),
+      ..._accountNavItems(appState),
     ];
   }
   return <_NavItem>[
@@ -8009,26 +8556,15 @@ List<_NavItem> _slideMenuItems(AppState appState) {
         route: AppPaths.reports,
         icon: Icons.assessment_outlined,
       ),
-    const _NavItem(
-      label: 'Profile',
-      route: AppPaths.profile,
-      icon: Icons.person_outline,
-    ),
-    if (appState.isAdmin)
-      const _NavItem(
-        label: 'Account Management',
-        route: AppPaths.accounts,
-        icon: Icons.manage_accounts_outlined,
-      ),
+    ..._accountNavItems(appState),
   ];
 }
 
 void _performSignOut(BuildContext context, AppState appState) {
   appState.signOut();
-  Navigator.of(context).pushNamedAndRemoveUntil(
-    AppPaths.auth,
-    (Route<dynamic> route) => false,
-  );
+  Navigator.of(
+    context,
+  ).pushNamedAndRemoveUntil(AppPaths.auth, (Route<dynamic> route) => false);
 }
 
 class _Sidebar extends StatelessWidget {
@@ -8063,12 +8599,10 @@ class _Sidebar extends StatelessWidget {
     return Container(
       width: inDrawer ? null : 268,
       decoration: BoxDecoration(
-        color: const Color(0xFF130F0D),
+        color: Colors.transparent,
         border: inDrawer
             ? null
-            : const Border(
-                right: BorderSide(color: Color(0xFF2A211B)),
-              ),
+            : Border(right: BorderSide(color: _DashboardPalette.glassBorder)),
       ),
       child: SafeArea(
         right: false,
@@ -8078,18 +8612,10 @@ class _Sidebar extends StatelessWidget {
             Container(
               width: double.infinity,
               padding: const EdgeInsets.fromLTRB(16, 16, 6, 14),
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: <Color>[
-                    Color(0xFF3A2A18),
-                    Color(0xFF241910),
-                    Color(0xFF1A140F),
-                  ],
-                ),
+              decoration: BoxDecoration(
+                color: Colors.transparent,
                 border: Border(
-                  bottom: BorderSide(color: Color(0xFF2A211B)),
+                  bottom: BorderSide(color: _DashboardPalette.glassBorder),
                 ),
               ),
               child: Row(
@@ -8101,9 +8627,14 @@ class _Sidebar extends StatelessWidget {
                       width: 40,
                       height: 40,
                       fit: BoxFit.cover,
-                      errorBuilder: (BuildContext context, Object error, StackTrace? stackTrace) {
-                        return const SizedBox(width: 40, height: 40);
-                      },
+                      errorBuilder:
+                          (
+                            BuildContext context,
+                            Object error,
+                            StackTrace? stackTrace,
+                          ) {
+                            return const SizedBox(width: 40, height: 40);
+                          },
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -8112,7 +8643,7 @@ class _Sidebar extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
                         Text(
-                          'EGG SORTING',
+                          'SmartSort',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -8124,12 +8655,12 @@ class _Sidebar extends StatelessWidget {
                         ),
                         SizedBox(height: 2),
                         Text(
-                          'IOT SYSTEM',
+                          'Farm egg sorting',
                           style: TextStyle(
                             color: _DashboardPalette.mutedForeground,
                             fontWeight: FontWeight.w600,
                             fontSize: 11,
-                            letterSpacing: 1.1,
+                            letterSpacing: 0.2,
                           ),
                         ),
                       ],
@@ -8151,29 +8682,41 @@ class _Sidebar extends StatelessWidget {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(12, 16, 12, 8),
                 children: <Widget>[
-                  for (final _NavItem item in navItems) ...<Widget>[
-                    if (item.route == AppPaths.profile)
-                      const Padding(
-                        padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
-                        child: Text(
-                          'ACCOUNT',
-                          style: TextStyle(
-                            color: Color(0xFF8A7968),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.2,
+                  ...() {
+                    final List<Widget> tiles = <Widget>[];
+                    bool accountHeaderShown = false;
+                    for (final _NavItem item in navItems) {
+                      if (_isAccountNavRoute(item.route) &&
+                          !accountHeaderShown) {
+                        accountHeaderShown = true;
+                        tiles.add(
+                          const Padding(
+                            padding: EdgeInsets.fromLTRB(14, 12, 14, 8),
+                            child: Text(
+                              'ACCOUNT',
+                              style: TextStyle(
+                                color: Color(0xFF8A7968),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 1.2,
+                              ),
+                            ),
+                          ),
+                        );
+                      }
+                      tiles.add(
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: _SidebarTile(
+                            item: item,
+                            selected: item.route == selectedRoute,
+                            onTap: () => _go(context, item.route),
                           ),
                         ),
-                      ),
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: _SidebarTile(
-                        item: item,
-                        selected: item.route == selectedRoute,
-                        onTap: () => _go(context, item.route),
-                      ),
-                    ),
-                  ],
+                      );
+                    }
+                    return tiles;
+                  }(),
                 ],
               ),
             ),
@@ -8224,7 +8767,7 @@ class _Sidebar extends StatelessWidget {
             const Padding(
               padding: EdgeInsets.fromLTRB(18, 0, 18, 14),
               child: Text(
-                'v1.0 - IoT Egg Monitor',
+                'SmartSort · made for the farm',
                 style: TextStyle(color: Color(0xFF63564B), fontSize: 11),
               ),
             ),
@@ -8270,6 +8813,7 @@ void _showNotificationPanel(BuildContext context, AppState appState) {
   }
 
   final bool narrow = MediaQuery.sizeOf(context).width < 520;
+  final BuildContext hostContext = context;
 
   showGeneralDialog<void>(
     context: context,
@@ -8277,45 +8821,69 @@ void _showNotificationPanel(BuildContext context, AppState appState) {
     barrierLabel: 'Dismiss notifications',
     barrierColor: Colors.black.withValues(alpha: 0.35),
     transitionDuration: const Duration(milliseconds: 160),
-    pageBuilder: (
-      BuildContext dialogContext,
-      Animation<double> animation,
-      Animation<double> secondaryAnimation,
-    ) {
-      return SafeArea(
-        child: Stack(
-          children: <Widget>[
-            Positioned(
-              top: narrow ? 12 : top,
-              right: narrow ? 12 : right,
-              left: narrow ? 12 : null,
-              child: FadeTransition(
-                opacity: CurvedAnimation(
-                  parent: animation,
-                  curve: Curves.easeOutCubic,
-                ),
-                child: Material(
-                  color: Colors.transparent,
-                  child: AnimatedBuilder(
-                    animation: appState,
-                    builder: (BuildContext context, Widget? child) {
-                      return _NotificationDropdownPanel(appState: appState);
-                    },
+    pageBuilder:
+        (
+          BuildContext dialogContext,
+          Animation<double> animation,
+          Animation<double> secondaryAnimation,
+        ) {
+          return SafeArea(
+            child: Stack(
+              children: <Widget>[
+                Positioned(
+                  top: narrow ? 12 : top,
+                  right: narrow ? 12 : right,
+                  left: narrow ? 12 : null,
+                  child: FadeTransition(
+                    opacity: CurvedAnimation(
+                      parent: animation,
+                      curve: Curves.easeOutCubic,
+                    ),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: AnimatedBuilder(
+                        animation: appState,
+                        builder: (BuildContext context, Widget? child) {
+                          return _NotificationDropdownPanel(
+                            appState: appState,
+                            hostContext: hostContext,
+                          );
+                        },
+                      ),
+                    ),
                   ),
                 ),
-              ),
+              ],
             ),
-          ],
-        ),
-      );
-    },
+          );
+        },
   );
 }
 
 class _NotificationDropdownPanel extends StatelessWidget {
-  const _NotificationDropdownPanel({required this.appState});
+  const _NotificationDropdownPanel({
+    required this.appState,
+    required this.hostContext,
+  });
 
   final AppState appState;
+
+  /// Context from the page under the dialog — used for real navigation.
+  final BuildContext hostContext;
+
+  void _openNotification(BuildContext panelContext, WorkerNotification note) {
+    appState.markNotificationRead(note.id);
+    final String route = note.route.trim();
+    Navigator.of(panelContext).pop();
+    if (route.isEmpty) {
+      return;
+    }
+    final String? current = ModalRoute.of(hostContext)?.settings.name;
+    if (current == route) {
+      return;
+    }
+    Navigator.of(hostContext).pushReplacementNamed(route);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -8391,11 +8959,8 @@ class _NotificationDropdownPanel extends StatelessWidget {
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   child: const Text(
-                    'Clear all',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 13,
-                    ),
+                    'Mark all read',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
                   ),
                 ),
               ],
@@ -8426,13 +8991,8 @@ class _NotificationDropdownPanel extends StatelessWidget {
                       final WorkerNotification note = notes[index];
                       return _WorkerNotificationTile(
                         notification: note,
-                        onTap: () {
-                          if (!note.read) {
-                            appState.markNotificationRead(note.id);
-                          }
-                        },
-                        onDismiss: () =>
-                            appState.markNotificationRead(note.id),
+                        onTap: () => _openNotification(context, note),
+                        onDismiss: () => appState.markNotificationRead(note.id),
                       );
                     },
                   ),
@@ -8500,7 +9060,9 @@ class _SidebarTile extends StatelessWidget {
         duration: const Duration(milliseconds: 150),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
         decoration: BoxDecoration(
-          color: selected ? const Color(0xFF2A211B) : Colors.transparent,
+          color: selected
+              ? _DashboardPalette.primary.withValues(alpha: 0.12)
+              : Colors.transparent,
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: selected
@@ -8514,7 +9076,9 @@ class _SidebarTile extends StatelessWidget {
               width: 3,
               height: 22,
               decoration: BoxDecoration(
-                color: selected ? _DashboardPalette.primary : Colors.transparent,
+                color: selected
+                    ? _DashboardPalette.primary
+                    : Colors.transparent,
                 borderRadius: BorderRadius.circular(4),
               ),
             ),
@@ -8558,14 +9122,10 @@ class _ConnectionBanner extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: online
-            ? const Color(0x332E7D4F)
-            : const Color(0x33E4A11B),
+        color: online ? const Color(0x332E7D4F) : const Color(0x33E4A11B),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(
-          color: online
-              ? const Color(0x663DBA6A)
-              : const Color(0x66E4A11B),
+          color: online ? const Color(0x663DBA6A) : const Color(0x66E4A11B),
         ),
       ),
       child: Row(
@@ -8573,17 +9133,15 @@ class _ConnectionBanner extends StatelessWidget {
           Icon(
             online ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
             size: 18,
-            color: online
-                ? const Color(0xFF3DBA6A)
-                : _DashboardPalette.primary,
+            color: online ? const Color(0xFF3DBA6A) : _DashboardPalette.primary,
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               online
                   ? (appState.farmSyncPending
-                      ? 'Online — saving to the farm database…'
-                      : 'Online — farm data is saved on this device and in the database')
+                        ? 'Online — saving to the farm database…'
+                        : 'Online — farm data is saved on this device and in the database')
                   : 'Offline mode — all entries stay saved on this device and upload when signal returns',
               maxLines: 3,
               overflow: TextOverflow.ellipsis,
@@ -8748,10 +9306,20 @@ class _EggScaffoldState extends State<EggScaffold> {
     final bool wide = EggBreakpoints.isExpanded(context);
 
     final DemoUser? headerUser = appState.currentUser;
-    final String headerInitial = () {
-      final String n = (headerUser?.name ?? 'A').trim();
-      return n.isEmpty ? 'A' : n.substring(0, 1).toUpperCase();
+    final String headerName = () {
+      final String n = (headerUser?.name ?? '').trim();
+      if (n.isNotEmpty) {
+        return n;
+      }
+      final String email = (headerUser?.email ?? '').trim();
+      if (email.contains('@')) {
+        return email.split('@').first;
+      }
+      return email.isNotEmpty ? email : 'Profile';
     }();
+    final String headerInitial = headerName.isEmpty
+        ? 'A'
+        : headerName.substring(0, 1).toUpperCase();
 
     Widget header = Row(
       children: <Widget>[
@@ -8772,7 +9340,7 @@ class _EggScaffoldState extends State<EggScaffold> {
         ),
         const SizedBox(width: 10),
         Tooltip(
-          message: headerUser?.name ?? 'Profile',
+          message: headerName,
           child: InkWell(
             onTap: () {
               if (selectedRoute != AppPaths.profile) {
@@ -8810,17 +9378,21 @@ class _EggScaffoldState extends State<EggScaffold> {
             children: <Widget>[
               Text(
                 (appState.isSales
-                    ? 'EGG MONITORING SYSTEM'
+                    ? 'Sales desk'
+                    : selectedRoute == AppPaths.profile
+                    ? headerName
                     : selectedRoute == AppPaths.dashboard
                     ? 'Home'
-                    : title.toUpperCase()),
+                    : title),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: _DashboardPalette.foreground,
                   fontSize: wide ? 18 : 15,
                   fontWeight: FontWeight.w800,
-                  letterSpacing: wide ? 1.4 : 0.6,
+                  letterSpacing: selectedRoute == AppPaths.profile
+                      ? 0.2
+                      : (wide ? 1.4 : 0.6),
                 ),
               ),
               const SizedBox(height: 2),
@@ -8848,10 +9420,7 @@ class _EggScaffoldState extends State<EggScaffold> {
           child: ClipRRect(
             borderRadius: BorderRadius.circular(24),
             child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 14,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
               decoration: BoxDecoration(
                 color: _DashboardPalette.glassBackground,
                 borderRadius: BorderRadius.circular(24),
@@ -8934,8 +9503,9 @@ class _EggScaffoldState extends State<EggScaffold> {
       ),
     );
 
+    final EggColors eggColors = EggColors.of(context);
     return Scaffold(
-      backgroundColor: const Color(0xFF1A120C),
+      backgroundColor: eggColors.scaffold,
       bottomNavigationBar: showBottomNav
           ? Theme(
               data: Theme.of(context).copyWith(
@@ -8943,9 +9513,9 @@ class _EggScaffoldState extends State<EggScaffold> {
                 highlightColor: Colors.transparent,
               ),
               child: Container(
-                decoration: const BoxDecoration(
-                  color: Color(0xFF16110F),
-                  border: Border(top: BorderSide(color: Color(0xFF332A24))),
+                decoration: BoxDecoration(
+                  color: Colors.transparent,
+                  border: Border(top: BorderSide(color: eggColors.glassBorder)),
                 ),
                 child: BottomNavigationBar(
                   currentIndex: bottomIndex,
@@ -8966,8 +9536,7 @@ class _EggScaffoldState extends State<EggScaffold> {
                   ),
                   unselectedLabelStyle: const TextStyle(fontSize: 10),
                   showSelectedLabels: true,
-                  showUnselectedLabels:
-                      MediaQuery.sizeOf(context).width >= 390,
+                  showUnselectedLabels: MediaQuery.sizeOf(context).width >= 390,
                   items: bottomItems
                       .map(
                         (_NavItem item) => BottomNavigationBarItem(
@@ -9025,7 +9594,7 @@ class _EggScaffoldState extends State<EggScaffold> {
                         width: slideMenuWidth,
                         child: Material(
                           elevation: _slideMenuOpen ? 12 : 0,
-                          color: const Color(0xFF130F0D),
+                          color: Colors.transparent,
                           child: sidebar,
                         ),
                       ),
@@ -9085,11 +9654,17 @@ class _StatusScaffold extends StatelessWidget {
                   children: <Widget>[
                     const CircularProgressIndicator(),
                     const SizedBox(height: 20),
-                    Text(title, style: Theme.of(context).textTheme.headlineSmall),
+                    Text(
+                      title,
+                      style: Theme.of(context).textTheme.headlineSmall,
+                    ),
                     const SizedBox(height: 8),
                     Text(message, textAlign: TextAlign.center),
                     const SizedBox(height: 20),
-                    FilledButton(onPressed: onPressed, child: Text(actionLabel)),
+                    FilledButton(
+                      onPressed: onPressed,
+                      child: Text(actionLabel),
+                    ),
                   ],
                 ),
               ),
@@ -9166,17 +9741,20 @@ class _DashboardStatCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: const Color(0xFF1C1613),
+      color: Colors.transparent,
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
-        onTap: stat.onTap ??
+        onTap:
+            stat.onTap ??
             () => Navigator.of(context).pushReplacementNamed(stat.route),
         borderRadius: BorderRadius.circular(14),
         child: Ink(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
             border: Border.all(
-              color: stat.selected ? stat.accent : const Color(0xFF3A302A),
+              color: stat.selected
+                  ? stat.accent
+                  : _DashboardPalette.glassBorder,
               width: stat.selected ? 1.4 : 1,
             ),
           ),
@@ -9286,11 +9864,12 @@ class _QuickLinkGrid extends StatelessWidget {
                 (_QuickLinkItem item) => SizedBox(
                   width: width,
                   child: Material(
-                    color: const Color(0xFF1C1613),
+                    color: Colors.transparent,
                     borderRadius: BorderRadius.circular(14),
                     child: InkWell(
-                      onTap: () =>
-                          Navigator.of(context).pushReplacementNamed(item.route),
+                      onTap: () => Navigator.of(
+                        context,
+                      ).pushReplacementNamed(item.route),
                       borderRadius: BorderRadius.circular(14),
                       child: Ink(
                         padding: const EdgeInsets.symmetric(
@@ -9299,7 +9878,9 @@ class _QuickLinkGrid extends StatelessWidget {
                         ),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: const Color(0xFF3A302A)),
+                          border: Border.all(
+                            color: _DashboardPalette.glassBorder,
+                          ),
                         ),
                         child: Column(
                           children: <Widget>[
@@ -9307,8 +9888,9 @@ class _QuickLinkGrid extends StatelessWidget {
                               width: 40,
                               height: 40,
                               decoration: BoxDecoration(
-                                color: _DashboardPalette.primary
-                                    .withValues(alpha: 0.12),
+                                color: _DashboardPalette.primary.withValues(
+                                  alpha: 0.12,
+                                ),
                                 borderRadius: BorderRadius.circular(12),
                               ),
                               child: Icon(
@@ -9377,7 +9959,8 @@ class _EggAnalyticsBoard extends StatelessWidget {
     final int dirty = appState.liveDirtyEggs;
     final int inspected = good + cracked + dirty;
     final int producedToday = appState.todayProductionTotal;
-    final bool hasRecords = inspected > 0 ||
+    final bool hasRecords =
+        inspected > 0 ||
         producedToday > 0 ||
         appState.productionRecords.isNotEmpty ||
         appState.iotReadings.isNotEmpty ||
@@ -9419,7 +10002,10 @@ class _EggAnalyticsBoard extends StatelessWidget {
             children: <Widget>[
               _AnalyticsPill(label: 'Inspected', value: '$inspected'),
               _AnalyticsPill(label: 'Good', value: '$goodPercent%'),
-              _AnalyticsPill(label: 'Today production', value: '$producedToday'),
+              _AnalyticsPill(
+                label: 'Today production',
+                value: '$producedToday',
+              ),
             ],
           ),
           const SizedBox(height: 14),
@@ -9484,11 +10070,12 @@ class _EggAnalyticsBoard extends StatelessWidget {
                     final String w = rej
                         ? 'Reject'
                         : (reading.weightGrams >= 5.0
-                            ? '${reading.weightGrams.toStringAsFixed(1)} g'
-                            : (reading.sizeClass.toLowerCase() == 'pending'
-                                ? 'weight pending'
-                                : 'no weight'));
-                    final String sz = (!rej &&
+                              ? '${reading.weightGrams.toStringAsFixed(1)} g'
+                              : (reading.sizeClass.toLowerCase() == 'pending'
+                                    ? 'weight pending'
+                                    : 'no weight'));
+                    final String sz =
+                        (!rej &&
                             reading.weightGrams >= 5.0 &&
                             reading.sizeClass.isNotEmpty)
                         ? reading.sizeClass
@@ -9519,7 +10106,7 @@ class _AnalyticsPill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: _DashboardPalette.tabBackground,
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: _DashboardPalette.glassBorder),
       ),
@@ -9725,7 +10312,8 @@ int _eggsOnDay(AppState appState, DateTime day) {
   }
   int live = 0;
   if (date == _dashboardDay(DateTime.now())) {
-    live = appState.liveGoodEggs +
+    live =
+        appState.liveGoodEggs +
         appState.liveCrackedEggs +
         appState.liveDirtyEggs;
   }
@@ -9924,9 +10512,14 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
     final AppState appState = widget.appState;
     final DateTime today = _dashboardDay(DateTime.now());
     final DateTime start = _weekStart(_focusDay);
-    final List<_SeriesPoint> points = List<_SeriesPoint>.generate(7, (int index) {
+    final List<_SeriesPoint> points = List<_SeriesPoint>.generate(7, (
+      int index,
+    ) {
       final DateTime day = start.add(Duration(days: index));
-      return _SeriesPoint(_weekDayLabels[index], _eggsOnDay(appState, day).toDouble());
+      return _SeriesPoint(
+        _weekDayLabels[index],
+        _eggsOnDay(appState, day).toDouble(),
+      );
     });
     final int weekTotal = points.fold<int>(
       0,
@@ -9985,7 +10578,8 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
             showAxis: true,
             showPointValues: false,
             callout: _DayHarvestCallout(
-              day: '${_fullWeekDayLabels[selected.weekday - DateTime.monday]} · ${_shortMonthDay(selected)}',
+              day:
+                  '${_fullWeekDayLabels[selected.weekday - DateTime.monday]} · ${_shortMonthDay(selected)}',
               total: calloutTotal,
               good: harvest.good,
               dirty: harvest.rejected,
@@ -9998,9 +10592,7 @@ class _WeeklyProductionOverviewState extends State<_WeeklyProductionOverview> {
           if (widget.showDayQualityStrip) ...<Widget>[
             const SizedBox(height: 14),
             _ProductionDayQualityStrip(
-              dayLabel: viewingToday
-                  ? 'Today'
-                  : _shortMonthDay(selected),
+              dayLabel: viewingToday ? 'Today' : _shortMonthDay(selected),
               total: calloutTotal,
               good: harvest.good,
               dirty: harvest.rejected,
@@ -10049,7 +10641,7 @@ class _ProductionDayQualityStrip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: _DashboardPalette.tabBackground,
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: _DashboardPalette.glassBorder),
       ),
@@ -10074,8 +10666,8 @@ class _ProductionDayQualityStrip extends StatelessWidget {
                   color: delta < 0
                       ? _DashboardPalette.danger
                       : delta > 0
-                          ? _DashboardPalette.success
-                          : _DashboardPalette.mutedForeground,
+                      ? _DashboardPalette.success
+                      : _DashboardPalette.mutedForeground,
                   fontWeight: FontWeight.w700,
                   fontSize: 12,
                 ),
@@ -10153,11 +10745,14 @@ class _FloatingEggCalendarCardState extends State<_FloatingEggCalendarCard> {
   @override
   Widget build(BuildContext context) {
     final DateTime today = _dashboardDay(DateTime.now());
-    final int daysInMonth =
-        DateTime(_visibleMonth.year, _visibleMonth.month + 1, 0).day;
+    final int daysInMonth = DateTime(
+      _visibleMonth.year,
+      _visibleMonth.month + 1,
+      0,
+    ).day;
     final int leading =
         DateTime(_visibleMonth.year, _visibleMonth.month, 1).weekday -
-            DateTime.monday;
+        DateTime.monday;
     final List<DateTime?> cells = <DateTime?>[
       ...List<DateTime?>.filled(leading, null),
       for (int day = 1; day <= daysInMonth; day++)
@@ -10396,13 +10991,13 @@ String _friendlyInspectionStatus(String raw, bool ok) {
   if (lower.contains('connection') ||
       lower.contains('timeout') ||
       lower.contains('failed host')) {
-    return 'Cannot reach the inspection server on this network.';
+    return 'Can’t reach live inspection right now. Check the farm connection.';
   }
   return raw;
 }
 
 /// Live farm camera embedded inside Live Inspection (full width for demo/UI).
-class _LiveCameraStream extends StatelessWidget {
+class _LiveCameraStream extends StatefulWidget {
   const _LiveCameraStream({
     required this.appState,
     this.pollSnapshots = false,
@@ -10418,36 +11013,76 @@ class _LiveCameraStream extends StatelessWidget {
   final bool expandWidth;
 
   @override
+  State<_LiveCameraStream> createState() => _LiveCameraStreamState();
+}
+
+class _LiveCameraStreamState extends State<_LiveCameraStream> {
+  static const String _exposurePref = 'liveCamExposure';
+  static const double _minExposure = 0.55;
+  static const double _maxExposure = 1.60;
+
+  double _exposure = 1.0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(
+      SharedPreferences.getInstance()
+          .then((SharedPreferences p) {
+            final double saved = p.getDouble(_exposurePref) ?? 1.0;
+            if (mounted && (saved - _exposure).abs() > 0.001) {
+              setState(
+                () => _exposure = saved.clamp(_minExposure, _maxExposure),
+              );
+            }
+          })
+          .catchError((_) {}),
+    );
+  }
+
+  void _setExposure(double value) {
+    final double v = value.clamp(_minExposure, _maxExposure);
+    setState(() => _exposure = v);
+    unawaited(
+      SharedPreferences.getInstance()
+          .then((SharedPreferences p) => p.setDouble(_exposurePref, v))
+          .catchError((_) => false),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final bool live = appState.liveInspectionConnected;
-    final String base = appState.liveInspectionBackendUrl;
+    final bool live = widget.appState.liveInspectionConnected;
+    final String base = widget.appState.liveInspectionBackendUrl;
     // Live video uses named tunnel direct — Worker 429 was blacking the feed.
     final String camBase = ApiConfig.isHostedHttpsWeb
         ? ApiConfig.liveCamBaseUrl
         : (base.isNotEmpty ? base : ApiConfig.liveCamBaseUrl);
     final String streamUrl = '$camBase/live.mjpeg';
-    // Prefer continuous MJPEG (faster hand motion). JPG poll only when asked —
-    // LiveCam falls back to /live.jpg automatically if MJPEG stalls.
-    final bool usePoll = pollSnapshots;
+    // Hosted Cloudflare tunnel buffers MJPEG badly (multi-second lag).
+    // Always poll latest /live.jpg there; LAN can keep MJPEG.
+    final bool usePoll = widget.pollSnapshots || ApiConfig.isHostedHttpsWeb;
+    final double exposure = _exposure;
+    final int lightPct = (exposure * 100).round();
 
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
         final double maxW = constraints.maxWidth.isFinite
             ? constraints.maxWidth
             : 640;
-        final double camWidth = expandWidth
+        final double camWidth = widget.expandWidth
             ? maxW.clamp(280.0, 1200.0).toDouble()
             : maxW.clamp(240.0, 640.0).toDouble();
         // Keep a real 4:3 frame — fixed short heights looked "collapsed".
         final double camHeight = (camWidth * 0.75).clamp(220.0, 480.0);
         return SizedBox(
-          width: expandWidth ? double.infinity : camWidth,
+          width: widget.expandWidth ? double.infinity : camWidth,
           child: Container(
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
-              color: const Color(0xFF211A16),
+              color: Colors.transparent,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFF3A302A)),
+              border: Border.all(color: _DashboardPalette.glassBorder),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -10473,11 +11108,11 @@ class _LiveCameraStream extends StatelessWidget {
                     Text(
                       live
                           ? 'LIVE'
-                          : (appState.liveInspectionStatus
-                                  .toLowerCase()
-                                  .contains('devkit')
-                              ? 'CAM OFF'
-                              : 'OPEN'),
+                          : (widget.appState.liveInspectionStatus
+                                    .toLowerCase()
+                                    .contains('devkit')
+                                ? 'CAM OFF'
+                                : 'OPEN'),
                       style: TextStyle(
                         color: live
                             ? _DashboardPalette.success
@@ -10500,15 +11135,91 @@ class _LiveCameraStream extends StatelessWidget {
                     width: double.infinity,
                     child: ColoredBox(
                       color: const Color(0xFF211A16),
+                      // Stable key — do not remount on parent rebuilds (restarts stream = lag).
                       child: LiveCamMjpeg(
                         key: ValueKey<String>(
-                          '$streamUrl|${usePoll ? 'jpg' : 'mjpeg'}',
+                          'live-cam|${usePoll ? 'jpg' : 'mjpeg'}|$camBase',
                         ),
                         streamUrl: streamUrl,
                         pollSnapshots: usePoll,
+                        exposure: exposure,
                       ),
                     ),
                   ),
+                ),
+                const SizedBox(height: 4),
+                // Phone-camera-style light control. Display-only: grading and
+                // saved evidence still use untouched CAM frames.
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.brightness_6_outlined,
+                      size: 15,
+                      color: _DashboardPalette.primary,
+                    ),
+                    const SizedBox(width: 6),
+                    const Text(
+                      'Light',
+                      style: TextStyle(
+                        color: _DashboardPalette.foreground,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SliderTheme(
+                        data: SliderTheme.of(context).copyWith(
+                          activeTrackColor: _DashboardPalette.primary,
+                          thumbColor: _DashboardPalette.primary,
+                          inactiveTrackColor: _DashboardPalette.glassBorder,
+                          overlayColor: _DashboardPalette.primary.withValues(
+                            alpha: 0.16,
+                          ),
+                          trackHeight: 3,
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 7,
+                          ),
+                          overlayShape: const RoundSliderOverlayShape(
+                            overlayRadius: 12,
+                          ),
+                        ),
+                        child: Slider(
+                          value: exposure,
+                          min: _minExposure,
+                          max: _maxExposure,
+                          divisions: 21,
+                          onChanged: _setExposure,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 38,
+                      child: Text(
+                        '$lightPct%',
+                        textAlign: TextAlign.right,
+                        style: const TextStyle(
+                          color: _DashboardPalette.foreground,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: (exposure - 1.0).abs() < 0.005
+                          ? null
+                          : () => _setExposure(1.0),
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      child: const Text(
+                        'Reset',
+                        style: TextStyle(fontSize: 10),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -10537,7 +11248,8 @@ class _LiveInspectionLedger extends StatelessWidget {
       builder: (BuildContext context, Widget? _) {
         final String lab = appState.liveLastLabel.trim();
         final String low = lab.toLowerCase();
-        final bool hasResult = appState.liveAwaitingWeight ||
+        final bool hasResult =
+            appState.liveAwaitingWeight ||
             appState.liveScanning ||
             low.startsWith('scanning') ||
             (lab.isNotEmpty &&
@@ -10555,7 +11267,7 @@ class _LiveInspectionLedger extends StatelessWidget {
           width: double.infinity,
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: const Color(0xFF171210),
+            color: Colors.transparent,
             borderRadius: BorderRadius.circular(18),
             border: Border.all(color: frame),
           ),
@@ -10666,13 +11378,11 @@ class _InspectionSystemStatus extends StatelessWidget {
     final String title = live
         ? 'Inspection System Running'
         : awaitingScale && farmUp
-            ? 'System open — waiting for scale weight'
-            : farmUp
-                ? 'System open — waiting for camera frames'
-                : 'System open — farm PC offline';
-    final String badge = live
-        ? 'LIVE'
-        : 'OPEN';
+        ? 'System open — waiting for scale weight'
+        : farmUp
+        ? 'System open — waiting for camera frames'
+        : 'System open — farm PC offline';
+    final String badge = live ? 'LIVE' : 'OPEN';
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -10683,7 +11393,7 @@ class _InspectionSystemStatus extends StatelessWidget {
       ),
       child: Row(
         children: <Widget>[
-                  _PulsingDot(color: dot, active: live || farmUp),
+          _PulsingDot(color: dot, active: live || farmUp),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
@@ -10797,9 +11507,9 @@ class _EggResultCard extends StatelessWidget {
         width: double.infinity,
         padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 16),
         decoration: BoxDecoration(
-          color: const Color(0xFF211A16),
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: const Color(0xFF3A302A)),
+          border: Border.all(color: _DashboardPalette.glassBorder),
         ),
         child: const Row(
           children: <Widget>[
@@ -10847,15 +11557,16 @@ class _EggResultCard extends StatelessWidget {
     }
     final Color qColor = _qualityColor(displayLabel);
     final String qShort = _qualityShort(displayLabel);
-    final bool scanningNow = appState.liveScanning ||
-        qShort.toLowerCase().startsWith('scanning');
+    final bool scanningNow =
+        appState.liveScanning || qShort.toLowerCase().startsWith('scanning');
     final double conf = appState.liveLastConfidence;
     final double grams = appState.liveLastWeightGrams;
     // Grams win over a sticky awaiting flag so FULL RESULT always shows.
     final bool hasWeight = !scanningNow && grams >= 5.0;
     final bool awaiting =
         !scanningNow && !hasWeight && appState.liveAwaitingWeight;
-    final bool isReject = !scanningNow &&
+    final bool isReject =
+        !scanningNow &&
         !hasWeight &&
         (qShort == 'Cracked' ||
             qShort == 'Dirty' ||
@@ -10872,42 +11583,42 @@ class _EggResultCard extends StatelessWidget {
     final String title = scanningNow
         ? 'Camera quality scan'
         : waitingClean
-            ? 'Clean recorded — weighing'
-            : hasWeight
-                ? 'Full egg result'
-                : isReject
-                    ? 'Reject result'
-                    : 'Last quality result';
+        ? 'Clean recorded — weighing'
+        : hasWeight
+        ? 'Full egg result'
+        : isReject
+        ? 'Reject result'
+        : 'Last quality result';
     final String weightMain = scanningNow
         ? '—'
         : waitingClean
-            ? 'Pending'
-            : hasWeight
-                ? '${grams.toStringAsFixed(1)} g'
-                : isReject
-                    ? 'Reject'
-                    : 'No weight';
+        ? 'Pending'
+        : hasWeight
+        ? '${grams.toStringAsFixed(1)} g'
+        : isReject
+        ? 'Reject'
+        : 'No weight';
     final String weightSub = scanningNow
         ? 'Scan in progress'
         : waitingClean
-            ? 'Waiting for load cell'
-            : hasWeight
-                ? sizeLabel
-                : isReject
-                    ? 'Dirty/Crack — no weighing'
-                    : 'Incomplete — scale never reported';
+        ? 'Waiting for load cell'
+        : hasWeight
+        ? sizeLabel
+        : isReject
+        ? 'Dirty/Crack — no weighing'
+        : 'Incomplete — scale never reported';
     final Color wColor = waitingClean
         ? const Color(0xFFC4A574)
         : hasWeight
-            ? _DashboardPalette.success
-            : isReject
-                ? _DashboardPalette.danger
-                : _DashboardPalette.mutedForeground;
+        ? _DashboardPalette.success
+        : isReject
+        ? _DashboardPalette.danger
+        : _DashboardPalette.mutedForeground;
 
     return Container(
       width: double.infinity,
       decoration: BoxDecoration(
-        color: _DashboardPalette.tabBackground,
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: _DashboardPalette.glassBorder),
       ),
@@ -10976,10 +11687,10 @@ class _EggResultCard extends StatelessWidget {
                     icon: qShort == 'Clean'
                         ? Icons.check_circle_rounded
                         : qShort == 'Cracked'
-                            ? Icons.warning_rounded
-                            : qShort.toLowerCase().startsWith('scanning')
-                                ? Icons.radar_rounded
-                                : Icons.do_not_disturb_on_rounded,
+                        ? Icons.warning_rounded
+                        : qShort.toLowerCase().startsWith('scanning')
+                        ? Icons.radar_rounded
+                        : Icons.do_not_disturb_on_rounded,
                   ),
                 ),
                 const SizedBox(width: 12),
@@ -10992,17 +11703,17 @@ class _EggResultCard extends StatelessWidget {
                     badgeText: waitingClean
                         ? 'PENDING'
                         : hasWeight
-                            ? sizeLabel.toUpperCase()
-                            : isReject
-                                ? 'REJECT'
-                                : '—',
+                        ? sizeLabel.toUpperCase()
+                        : isReject
+                        ? 'REJECT'
+                        : '—',
                     icon: waitingClean
                         ? Icons.hourglass_top_rounded
                         : hasWeight
-                            ? Icons.scale_rounded
-                            : isReject
-                                ? Icons.block_rounded
-                                : Icons.remove_circle_outline_rounded,
+                        ? Icons.scale_rounded
+                        : isReject
+                        ? Icons.block_rounded
+                        : Icons.remove_circle_outline_rounded,
                   ),
                 ),
               ],
@@ -11114,9 +11825,9 @@ class _EggCountRow extends StatelessWidget {
     int good = appState.liveGoodEggs;
     int cracked = appState.liveCrackedEggs;
     int dirty = appState.liveDirtyEggs;
-    final String today = _dashboardDay(DateTime.now())
-        .toIso8601String()
-        .substring(0, 10);
+    final String today = _dashboardDay(
+      DateTime.now(),
+    ).toIso8601String().substring(0, 10);
     int boardGood = 0;
     int boardCrack = 0;
     int boardDirty = 0;
@@ -11125,16 +11836,19 @@ class _EggCountRow extends StatelessWidget {
       if (parsed == null) {
         continue;
       }
-      final String day =
-          _dashboardDay(parsed).toIso8601String().substring(0, 10);
+      final String day = _dashboardDay(
+        parsed,
+      ).toIso8601String().substring(0, 10);
       if (day != today) {
         continue;
       }
       final String cat = row.category.toLowerCase();
       final String lab = row.label.toLowerCase();
-      final bool isCrack = cat == 'crackedeggs' ||
+      final bool isCrack =
+          cat == 'crackedeggs' ||
           (lab.contains('crack') && !lab.contains('no crack'));
-      final bool isDirty = !isCrack &&
+      final bool isDirty =
+          !isCrack &&
           (cat == 'dirtyeggs' ||
               lab.contains('dirty') ||
               lab.contains('soil') ||
@@ -11198,15 +11912,16 @@ class _IotReadingsPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final List<IotEggReading> readings = appState.iotReadings;
     final List<DetectionRecord> farmRecs = appState.detectionRecords;
-    final bool firestoreDenied =
-        appState.liveInspectionStatus.toLowerCase().contains('permission-denied');
+    final bool firestoreDenied = appState.liveInspectionStatus
+        .toLowerCase()
+        .contains('permission-denied');
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF1A1412),
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF332A24)),
+        border: Border.all(color: _DashboardPalette.glassBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -11240,200 +11955,197 @@ class _IotReadingsPanel extends StatelessWidget {
             )
           else ...<Widget>[
             if (farmRecs.isNotEmpty)
-              ...farmRecs.take(8).map(
-                (DetectionRecord rec) {
-                  final String quality = _farmRecordQuality(rec);
-                  final Color accent = _iotQualityColor(quality);
-                  // Clean: pending until grams. Reject: quality-only.
-                  // Finalized Clean without grams: incomplete (never fake full).
-                  final bool pending = rec.isPendingWeight;
-                  final bool rejectDone =
-                      rec.isRejectQuality && !pending && rec.weightGrams < 5.0;
-                  final bool incomplete = rec.isIncompleteClean;
-                  final bool showSize =
-                      !pending && rec.weightGrams >= 5.0 && rec.hasSellableSize;
-                  final String sizeText = showSize
-                      ? AppState.normalizeSellableSize(
-                          rec.sizeClassRaw.isNotEmpty
-                              ? rec.sizeClassRaw
-                              : rec.sizeClass.label,
-                        )
-                      : '';
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Icon(Icons.egg, color: accent, size: 22),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text.rich(
-                                TextSpan(
-                                  children: <InlineSpan>[
-                                    TextSpan(
-                                      text: quality.toUpperCase(),
-                                      style: TextStyle(
-                                        color: accent,
-                                        fontWeight: FontWeight.w800,
-                                      ),
+              ...farmRecs.take(8).map((DetectionRecord rec) {
+                final String quality = _farmRecordQuality(rec);
+                final Color accent = _iotQualityColor(quality);
+                // Clean: pending until grams. Reject: quality-only.
+                // Finalized Clean without grams: incomplete (never fake full).
+                final bool pending = rec.isPendingWeight;
+                final bool rejectDone =
+                    rec.isRejectQuality && !pending && rec.weightGrams < 5.0;
+                final bool incomplete = rec.isIncompleteClean;
+                final bool showSize =
+                    !pending && rec.weightGrams >= 5.0 && rec.hasSellableSize;
+                final String sizeText = showSize
+                    ? AppState.normalizeSellableSize(
+                        rec.sizeClassRaw.isNotEmpty
+                            ? rec.sizeClassRaw
+                            : rec.sizeClass.label,
+                      )
+                    : '';
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Icon(Icons.egg, color: accent, size: 22),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text.rich(
+                              TextSpan(
+                                children: <InlineSpan>[
+                                  TextSpan(
+                                    text: quality.toUpperCase(),
+                                    style: TextStyle(
+                                      color: accent,
+                                      fontWeight: FontWeight.w800,
                                     ),
-                                    TextSpan(
-                                      text: pending
-                                          ? '  •  weight pending'
-                                          : rejectDone
-                                              ? '  •  Reject'
-                                              : incomplete
-                                                  ? '  •  no weight'
-                                                  : '  •  ${rec.weightGrams.toStringAsFixed(1)} g',
-                                      style: TextStyle(
-                                        color: pending
-                                            ? const Color(0xFFC4A574)
-                                            : _DashboardPalette.foreground,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    if (showSize)
-                                      TextSpan(
-                                        text: '  •  $sizeText',
-                                        style: const TextStyle(
-                                          color:
-                                              _DashboardPalette.mutedForeground,
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                              Text(
-                                pending
-                                    ? 'Clean recorded — waiting for weight'
-                                    : rejectDone
-                                        ? 'Reject — Dirty/Crack (no weighing)'
+                                  ),
+                                  TextSpan(
+                                    text: pending
+                                        ? '  •  weight pending'
+                                        : rejectDone
+                                        ? '  •  Reject'
                                         : incomplete
-                                            ? 'Incomplete — scale never reported'
-                                            : 'Full result',
+                                        ? '  •  no weight'
+                                        : '  •  ${rec.weightGrams.toStringAsFixed(1)} g',
+                                    style: TextStyle(
+                                      color: pending
+                                          ? const Color(0xFFC4A574)
+                                          : _DashboardPalette.foreground,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  if (showSize)
+                                    TextSpan(
+                                      text: '  •  $sizeText',
+                                      style: const TextStyle(
+                                        color:
+                                            _DashboardPalette.mutedForeground,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            Text(
+                              pending
+                                  ? 'Clean recorded — waiting for weight'
+                                  : rejectDone
+                                  ? 'Reject — Dirty/Crack (no weighing)'
+                                  : incomplete
+                                  ? 'Incomplete — scale never reported'
+                                  : 'Full result',
+                              style: TextStyle(
+                                color: pending
+                                    ? const Color(0xFF81C784)
+                                    : _DashboardPalette.mutedForeground,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Text(
+                        rec.timestamp.length >= 8
+                            ? rec.timestamp.substring(rec.timestamp.length - 8)
+                            : rec.timestamp,
+                        style: const TextStyle(
+                          color: _DashboardPalette.mutedForeground,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              })
+            else
+              ...readings.take(8).map((IotEggReading reading) {
+                final String quality = reading.displayGrade;
+                final Color accent = _iotQualityColor(quality);
+                final String qLow = quality.toLowerCase();
+                final bool isReject =
+                    qLow.contains('crack') ||
+                    qLow.contains('dirt') ||
+                    qLow.contains('soil') ||
+                    qLow.contains('stain');
+                final bool noGrams = reading.weightGrams < 5.0;
+                final bool pending =
+                    noGrams &&
+                    !isReject &&
+                    reading.sizeClass.toLowerCase() == 'pending';
+                final bool rejectDone = noGrams && isReject;
+                final bool incomplete = noGrams && !pending && !rejectDone;
+                final bool showSize =
+                    !noGrams &&
+                    reading.sizeClass.isNotEmpty &&
+                    reading.sizeClass.toLowerCase() != 'pending' &&
+                    reading.sizeClass.toLowerCase() != 'n/a';
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Icon(Icons.egg, color: accent, size: 22),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text.rich(
+                              TextSpan(
+                                children: <InlineSpan>[
+                                  TextSpan(
+                                    text: quality.toUpperCase(),
+                                    style: TextStyle(
+                                      color: accent,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  TextSpan(
+                                    text: pending
+                                        ? '  •  weight pending'
+                                        : rejectDone
+                                        ? '  •  Reject'
+                                        : incomplete
+                                        ? '  •  no weight'
+                                        : '  •  ${reading.weightGrams.toStringAsFixed(1)} g',
+                                    style: TextStyle(
+                                      color: pending
+                                          ? const Color(0xFFC4A574)
+                                          : _DashboardPalette.foreground,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  if (showSize)
+                                    TextSpan(
+                                      text: '  •  ${reading.sizeClass}',
+                                      style: const TextStyle(
+                                        color:
+                                            _DashboardPalette.mutedForeground,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (reading.isSimulated || reading.isUncalibrated)
+                              Text(
+                                reading.measurementBanner,
                                 style: TextStyle(
-                                  color: pending
-                                      ? const Color(0xFF81C784)
-                                      : _DashboardPalette.mutedForeground,
+                                  color: reading.isSimulated
+                                      ? const Color(0xFFE8A838)
+                                      : const Color(0xFFC4A574),
                                   fontSize: 10,
                                   fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            ],
-                          ),
+                          ],
                         ),
-                        Text(
-                          rec.timestamp.length >= 8
-                              ? rec.timestamp.substring(
-                                  rec.timestamp.length - 8,
-                                )
-                              : rec.timestamp,
-                          style: const TextStyle(
-                            color: _DashboardPalette.mutedForeground,
-                            fontSize: 11,
-                          ),
+                      ),
+                      Text(
+                        _formatIotTime(reading.createdAt),
+                        style: const TextStyle(
+                          color: _DashboardPalette.mutedForeground,
+                          fontSize: 11,
                         ),
-                      ],
-                    ),
-                  );
-                },
-              )
-            else
-              ...readings.take(8).map(
-                (IotEggReading reading) {
-                  final String quality = reading.displayGrade;
-                  final Color accent = _iotQualityColor(quality);
-                  final String qLow = quality.toLowerCase();
-                  final bool isReject = qLow.contains('crack') ||
-                      qLow.contains('dirt') ||
-                      qLow.contains('soil') ||
-                      qLow.contains('stain');
-                  final bool noGrams = reading.weightGrams < 5.0;
-                  final bool pending = noGrams &&
-                      !isReject &&
-                      reading.sizeClass.toLowerCase() == 'pending';
-                  final bool rejectDone = noGrams && isReject;
-                  final bool incomplete = noGrams && !pending && !rejectDone;
-                  final bool showSize = !noGrams &&
-                      reading.sizeClass.isNotEmpty &&
-                      reading.sizeClass.toLowerCase() != 'pending' &&
-                      reading.sizeClass.toLowerCase() != 'n/a';
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: <Widget>[
-                        Icon(Icons.egg, color: accent, size: 22),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: <Widget>[
-                              Text.rich(
-                                TextSpan(
-                                  children: <InlineSpan>[
-                                    TextSpan(
-                                      text: quality.toUpperCase(),
-                                      style: TextStyle(
-                                        color: accent,
-                                        fontWeight: FontWeight.w800,
-                                      ),
-                                    ),
-                                    TextSpan(
-                                      text: pending
-                                          ? '  •  weight pending'
-                                          : rejectDone
-                                              ? '  •  Reject'
-                                              : incomplete
-                                                  ? '  •  no weight'
-                                                  : '  •  ${reading.weightGrams.toStringAsFixed(1)} g',
-                                      style: TextStyle(
-                                        color: pending
-                                            ? const Color(0xFFC4A574)
-                                            : _DashboardPalette.foreground,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    if (showSize)
-                                      TextSpan(
-                                        text: '  •  ${reading.sizeClass}',
-                                        style: const TextStyle(
-                                          color:
-                                              _DashboardPalette.mutedForeground,
-                                        ),
-                                      ),
-                                  ],
-                                ),
-                              ),
-                              if (reading.isSimulated || reading.isUncalibrated)
-                                Text(
-                                  reading.measurementBanner,
-                                  style: TextStyle(
-                                    color: reading.isSimulated
-                                        ? const Color(0xFFE8A838)
-                                        : const Color(0xFFC4A574),
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        Text(
-                          _formatIotTime(reading.createdAt),
-                          style: const TextStyle(
-                            color: _DashboardPalette.mutedForeground,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
           ],
         ],
       ),
@@ -11685,12 +12397,12 @@ class _WorkerNotificationTile extends StatelessWidget {
                   children: <Widget>[
                     Row(
                       children: <Widget>[
-                        const Flexible(
+                        Flexible(
                           child: Text(
-                            'System (Auto)',
+                            notification.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
+                            style: const TextStyle(
                               color: _DashboardPalette.foreground,
                               fontSize: 13,
                               fontWeight: FontWeight.w800,
@@ -11731,12 +12443,23 @@ class _WorkerNotificationTile extends StatelessWidget {
                         fontWeight: FontWeight.w500,
                       ),
                     ),
+                    if (notification.route.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Text(
+                        '${notification.actionLabel} →',
+                        style: TextStyle(
+                          color: accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
               IconButton(
                 onPressed: onDismiss,
-                tooltip: 'Dismiss',
+                tooltip: 'Mark read',
                 visualDensity: VisualDensity.compact,
                 padding: EdgeInsets.zero,
                 constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
@@ -11788,18 +12511,18 @@ class _ModulePageHeader extends StatelessWidget {
               Text(
                 title,
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                      color: _DashboardPalette.foreground,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.2,
-                    ),
+                  color: _DashboardPalette.foreground,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.2,
+                ),
               ),
               if (subtitle.trim().isNotEmpty) ...<Widget>[
                 const SizedBox(height: 4),
                 Text(
                   subtitle,
                   style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: _DashboardPalette.mutedForeground,
-                      ),
+                    color: _DashboardPalette.mutedForeground,
+                  ),
                 ),
               ],
             ],
@@ -11829,9 +12552,9 @@ class _GlassSection extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFF16110F),
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF332A24)),
+        border: Border.all(color: _DashboardPalette.glassBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -12057,12 +12780,13 @@ class _SimpleLineChart extends StatelessWidget {
         ),
       );
     }
-    final bool detailed = showAxis &&
+    final bool detailed =
+        showAxis &&
         (callout != null || (calloutLines != null && calloutLines!.isNotEmpty));
     final double tipWidth = callout != null
         ? (MediaQuery.sizeOf(context).width < EggBreakpoints.compact
-            ? 200.0
-            : 250.0)
+              ? 200.0
+              : 250.0)
         : 148;
     final double tipHeight = callout != null ? 196 : 118;
     return SizedBox(
@@ -12074,15 +12798,27 @@ class _SimpleLineChart extends StatelessWidget {
               builder: (BuildContext context, BoxConstraints constraints) {
                 const double axisWidth = 36;
                 final double plotWidth = showAxis
-                    ? (constraints.maxWidth - axisWidth).clamp(1, constraints.maxWidth)
+                    ? (constraints.maxWidth - axisWidth).clamp(
+                        1,
+                        constraints.maxWidth,
+                      )
                     : constraints.maxWidth;
                 final double axisMax = showAxis ? _chartAxisMax(data) : 0;
-                final int index = (selectedIndex ?? 0).clamp(0, data.length - 1);
-                final double slot = data.length <= 1 ? plotWidth : plotWidth / (data.length - 1);
+                final int index = (selectedIndex ?? 0).clamp(
+                  0,
+                  data.length - 1,
+                );
+                final double slot = data.length <= 1
+                    ? plotWidth
+                    : plotWidth / (data.length - 1);
                 final double x = index * slot;
-                final double ratio = axisMax > 0 ? data[index].value / axisMax : 0;
+                final double ratio = axisMax > 0
+                    ? data[index].value / axisMax
+                    : 0;
                 final double y =
-                    constraints.maxHeight - (ratio * (constraints.maxHeight - 16)) - 8;
+                    constraints.maxHeight -
+                    (ratio * (constraints.maxHeight - 16)) -
+                    8;
                 double tipLeft = (showAxis ? axisWidth : 0) + x + 14;
                 if (tipLeft + tipWidth > constraints.maxWidth - 2) {
                   tipLeft = (showAxis ? axisWidth : 0) + x - tipWidth - 14;
@@ -12126,7 +12862,10 @@ class _SimpleLineChart extends StatelessWidget {
                                 ? null
                                 : (TapUpDetails details) {
                                     onSelect!(
-                                      _indexAt(details.localPosition.dx, plotWidth),
+                                      _indexAt(
+                                        details.localPosition.dx,
+                                        plotWidth,
+                                      ),
                                     );
                                   },
                             child: CustomPaint(
@@ -12153,35 +12892,39 @@ class _SimpleLineChart extends StatelessWidget {
                             decoration: BoxDecoration(
                               color: const Color(0xF21A1410),
                               borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: const Color(0x66EFB73E)),
+                              border: Border.all(
+                                color: const Color(0x66EFB73E),
+                              ),
                             ),
-                            child: callout ??
+                            child:
+                                callout ??
                                 Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  calloutLines!.first,
-                                  style: const TextStyle(
-                                    color: Color(0xFFF6F1E7),
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                                for (final String line in calloutLines!.skip(1))
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 2),
-                                    child: Text(
-                                      line,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    Text(
+                                      calloutLines!.first,
                                       style: const TextStyle(
-                                        color: Color(0xFFEFB73E),
+                                        color: Color(0xFFF6F1E7),
                                         fontWeight: FontWeight.w700,
-                                        fontSize: 12,
+                                        fontSize: 13,
                                       ),
                                     ),
-                                  ),
-                              ],
-                            ),
+                                    for (final String line
+                                        in calloutLines!.skip(1))
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 2),
+                                        child: Text(
+                                          line,
+                                          style: const TextStyle(
+                                            color: Color(0xFFEFB73E),
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
                           ),
                         ),
                       ),
@@ -12243,19 +12986,22 @@ class _LineChartPainter extends CustomPainter {
       return;
     }
 
-    final double maxVal = axisMax ??
+    final double maxVal =
+        axisMax ??
         data
             .map((point) => point.value)
             .fold<double>(0, (double a, double b) => a > b ? a : b);
     final double minVal = 0;
 
-    final double widthBetweenPoints =
-        data.length <= 1 ? 0 : size.width / (data.length - 1);
+    final double widthBetweenPoints = data.length <= 1
+        ? 0
+        : size.width / (data.length - 1);
     final List<Offset> points = <Offset>[];
 
     for (int i = 0; i < data.length; i++) {
-      final double x =
-          data.length <= 1 ? size.width / 2 : i * widthBetweenPoints;
+      final double x = data.length <= 1
+          ? size.width / 2
+          : i * widthBetweenPoints;
       final double ratio = maxVal > 0 ? (data[i].value - minVal) / maxVal : 0;
       final double y = size.height - (ratio * (size.height - 20)) - 10;
       points.add(Offset(x, y));
@@ -12365,8 +13111,9 @@ class _MiniBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final double safeFactor =
-        heightFactor.isFinite ? heightFactor.clamp(0.01, 1.0) : 0.01;
+    final double safeFactor = heightFactor.isFinite
+        ? heightFactor.clamp(0.01, 1.0)
+        : 0.01;
     return FractionallySizedBox(
       heightFactor: safeFactor,
       child: Container(
