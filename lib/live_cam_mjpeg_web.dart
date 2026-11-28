@@ -1,4 +1,5 @@
 import 'dart:async';
+// ignore: deprecated_member_use, avoid_web_libraries_in_flutter
 import 'dart:html' as html;
 import 'dart:ui_web' as ui_web;
 
@@ -34,14 +35,19 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
   Timer? _watchdog;
   Timer? _jpgPoll;
   bool _useJpgPoll = false;
+  bool _mjpegLive = false;
   int _mjpegMisses = 0;
   DateTime _lastPaint = DateTime.now();
   bool _jpgInFlight = false;
   double _lastBoxW = 0;
   double _lastBoxH = 0;
   int _mjpegRemount = 0;
+  String? _localLoopbackBase;
 
   String get _baseCam {
+    if (_localLoopbackBase != null && _localLoopbackBase!.isNotEmpty) {
+      return _localLoopbackBase!;
+    }
     final String u = widget.streamUrl
         .replaceFirst(RegExp(r'/live\.mjpeg.*$'), '')
         .replaceFirst(RegExp(r'/live\.jpg.*$'), '')
@@ -50,11 +56,42 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
     if (u.startsWith('http')) {
       return u;
     }
-    // Live media prefers named tunnel (avoids Worker free-tier 429 blackouts).
+    // Live media prefers named tunnel when remote (avoids Worker free-tier 429).
     if (ApiConfig.isHostedHttpsWeb) {
       return ApiConfig.liveCamBaseUrl;
     }
     return u;
+  }
+
+  /// When viewing the hosted HTTPS dashboard on the farm PC itself, Chrome/Edge
+  /// permits http://127.0.0.1 loopback (W3C Secure Context). Using 127.0.0.1
+  /// avoids uploading & downloading video through Cloudflare over the same 2.4 GHz
+  /// Wi-Fi repeater — eliminating internet round-trip lag and freeing Wi-Fi airtime!
+  Future<void> _probeLocalLoopback() async {
+    if (!ApiConfig.isHostedHttpsWeb) return;
+    try {
+      final html.HttpRequest req = await html.HttpRequest.request(
+        'http://127.0.0.1:8000/health',
+        method: 'GET',
+      ).timeout(const Duration(milliseconds: 1200));
+      if (!_run || !mounted) return;
+      if (req.status == 200 && _localLoopbackBase != 'http://127.0.0.1:8000') {
+        _localLoopbackBase = 'http://127.0.0.1:8000';
+        _mjpegMisses = 0;
+        _jpgInFlight = false;
+        if (_useJpgPoll) {
+          _useJpgPoll = widget.pollSnapshots;
+          _jpgPoll?.cancel();
+        }
+        if (_useJpgPoll) {
+          _startJpgPoll();
+        } else {
+          _attachMjpeg(remount: true);
+        }
+      }
+    } catch (_) {
+      // Remote device (phone / off-site PC) — keep Cloudflare tunnel stream seamlessly.
+    }
   }
 
   /// Persistent MJPEG URL — cache-bust only on stall remount (avoids reconnect storms).
@@ -103,7 +140,8 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
       ..position = 'absolute'
       ..top = '0'
       ..left = '0';
-    // Smooth downscale of higher-res Live frames.
+    // High-quality async decode for crisp, zero-jank OV5640 motion.
+    img.setAttribute('decoding', 'async');
     img.style.setProperty('image-rendering', 'auto');
     img.style.setProperty('filter', 'none');
     img.style.setProperty('-webkit-filter', 'none');
@@ -144,11 +182,23 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
     _lastPaint = DateTime.now();
     _mjpegMisses = 0;
     _jpgInFlight = false;
+    if (!_useJpgPoll) {
+      _mjpegLive = true;
+    } else if (_run && mounted) {
+      // Immediate back-to-back chaining on fallback /live.jpg for fluid motion.
+      Future<void>.delayed(const Duration(milliseconds: 10), () {
+        if (_run && mounted && _useJpgPoll) {
+          _attachJpg();
+        }
+      });
+    }
   }
 
   void _attachMjpeg({bool remount = false}) {
     final html.ImageElement? image = _image;
     if (image == null || _useJpgPoll) return;
+    _mjpegLive = false;
+    _lastPaint = DateTime.now();
     if (remount) {
       _mjpegRemount += 1;
     }
@@ -164,40 +214,55 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
     image.src = _jpgUrl;
   }
 
+  DateTime? _jpgPollSince;
+
   void _startJpgPoll() {
     _useJpgPoll = true;
+    _mjpegLive = false;
+    _jpgPollSince = DateTime.now();
     _jpgPoll?.cancel();
     _attachJpg();
-    // Hosted: ~6–8 FPS polls (match soft-CIF CAM). Faster floods tunnel lag.
-    final int periodMs = ApiConfig.isHostedHttpsWeb ? 140 : 120;
-    _jpgPoll = Timer.periodic(Duration(milliseconds: periodMs), (_) {
+    // Safety backup tick if a frame stalls; normal cadence is driven by _notePaint chaining.
+    _jpgPoll = Timer.periodic(const Duration(milliseconds: 200), (_) {
       if (!_run || !mounted) return;
+      // After 15s on /live.jpg fallback, retry continuous /live.mjpeg so a transient
+      // startup blip never permanently traps the UI in snapshot polling.
+      if (!widget.pollSnapshots &&
+          _jpgPollSince != null &&
+          DateTime.now().difference(_jpgPollSince!).inSeconds >= 15) {
+        _useJpgPoll = false;
+        _mjpegMisses = 0;
+        _jpgInFlight = false;
+        _jpgPoll?.cancel();
+        _attachMjpeg(remount: true);
+        return;
+      }
       _attachJpg();
     });
   }
 
   void _armWatchdog() {
     _watchdog?.cancel();
-    _watchdog = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    _watchdog = Timer.periodic(const Duration(milliseconds: 600), (_) {
       if (!_run || !mounted) return;
       final html.ImageElement? image = _image;
       if (image == null) return;
       final int stallMs = DateTime.now().difference(_lastPaint).inMilliseconds;
       if (_useJpgPoll || widget.pollSnapshots) {
-        if (stallMs > 500) {
+        if (stallMs > 700) {
           _jpgInFlight = false;
           _attachJpg();
         }
         return;
       }
-      // Prefer persistent MJPEG — remount only after a real stall.
-      final bool tunnelLive = ApiConfig.liveCamBaseUrl.contains(
-        'eggsorting.site',
-      );
-      final int stallLimit = tunnelLive ? 2200 : 1200;
-      if (stallMs > stallLimit) {
+      // Chrome/Edge only fires img.onLoad on the FIRST multipart MJPEG frame.
+      // Once _mjpegLive is true, let continuous MJPEG stream smoothly without false remounts.
+      if (_mjpegLive) {
+        return;
+      }
+      if (stallMs > 4000) {
         _mjpegMisses += 1;
-        if (_mjpegMisses >= (tunnelLive ? 3 : 2)) {
+        if (_mjpegMisses >= 2) {
           _startJpgPoll();
           return;
         }
@@ -228,10 +293,24 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
       img.onLoad.listen(_notePaint);
       img.onError.listen((_) {
         _jpgInFlight = false;
+        _mjpegLive = false;
         if (!_useJpgPoll) {
-          _startJpgPoll();
+          _mjpegMisses += 1;
+          if (_mjpegMisses >= 2) {
+            _startJpgPoll();
+          } else {
+            Future<void>.delayed(const Duration(milliseconds: 400), () {
+              if (_run && mounted && !_useJpgPoll) {
+                _attachMjpeg(remount: true);
+              }
+            });
+          }
         } else {
-          _attachJpg();
+          Future<void>.delayed(const Duration(milliseconds: 150), () {
+            if (_run && mounted && _useJpgPoll) {
+              _attachJpg();
+            }
+          });
         }
       });
       _image = img;
@@ -247,6 +326,7 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
         _attachMjpeg();
       }
       _armWatchdog();
+      unawaited(_probeLocalLoopback());
     });
   }
 

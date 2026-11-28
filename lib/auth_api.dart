@@ -65,7 +65,8 @@ class AuthSession {
         : int.tryParse('$idleRaw') ?? 1800;
     return AuthSession(
       token: token,
-      expiresAt: DateTime.tryParse(rawExpiry)?.toUtc() ??
+      expiresAt:
+          DateTime.tryParse(rawExpiry)?.toUtc() ??
           DateTime.now().toUtc().add(const Duration(hours: 12)),
       idleTimeoutSeconds: idle > 0 ? idle : 1800,
     );
@@ -152,10 +153,7 @@ class AuthApi {
 
   Uri _uri(String path) => Uri.parse('$baseUrl$path');
 
-  Map<String, String> _jsonHeaders({
-    String? token,
-    String? deviceTrustToken,
-  }) {
+  Map<String, String> _jsonHeaders({String? token, String? deviceTrustToken}) {
     return <String, String>{
       'Content-Type': 'application/json',
       if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
@@ -178,8 +176,8 @@ class AuthApi {
       body['error'] as String? ?? 'Request failed (${response.statusCode})',
       code: rawCode?.toString(),
       verificationCode: rawVerify?.toString(),
-      mfaRequired: body['mfaRequired'] == true ||
-          rawCode?.toString() == 'mfa_required',
+      mfaRequired:
+          body['mfaRequired'] == true || rawCode?.toString() == 'mfa_required',
       smsSent: body['smsSent'] == true,
       phoneMasked: body['phoneMasked']?.toString(),
       otpChannel: body['otpChannel']?.toString(),
@@ -230,13 +228,14 @@ class AuthApi {
       session: session is Map
           ? AuthSession.fromJson(Map<String, dynamic>.from(session))
           : null,
-      verificationCode: body['verificationCode'] as String? ??
-          body['token'] as String?,
+      verificationCode:
+          body['verificationCode'] as String? ?? body['token'] as String?,
       emailSent: body['emailSent'] == true,
       smsSent: body['smsSent'] == true,
       phoneMasked: body['phoneMasked'] as String?,
       otpChannel: body['otpChannel'] as String?,
-      mfaRequired: body['mfaRequired'] == true || body['code'] == 'mfa_required',
+      mfaRequired:
+          body['mfaRequired'] == true || body['code'] == 'mfa_required',
     );
   }
 
@@ -262,10 +261,7 @@ class AuthApi {
     return _loginResult(_object(response));
   }
 
-  Future<AuthLoginResult> me(
-    String token, {
-    Duration? timeout,
-  }) async {
+  Future<AuthLoginResult> me(String token, {Duration? timeout}) async {
     final Future<http.Response> request = http.get(
       _uri('/auth/me'),
       headers: _jsonHeaders(token: token),
@@ -312,10 +308,7 @@ class AuthApi {
     final http.Response response = await http.post(
       _uri('/auth/confirm-firebase-email'),
       headers: _jsonHeaders(),
-      body: jsonEncode(<String, String>{
-        'email': email,
-        'password': password,
-      }),
+      body: jsonEncode(<String, String>{'email': email, 'password': password}),
     );
     return _loginResult(_object(response));
   }
@@ -326,10 +319,7 @@ class AuthApi {
         .post(
           _uri('/auth/verify-login'),
           headers: _jsonHeaders(),
-          body: jsonEncode(<String, String>{
-            'token': digits,
-            'code': digits,
-          }),
+          body: jsonEncode(<String, String>{'token': digits, 'code': digits}),
         )
         .timeout(const Duration(seconds: 25));
     return _loginResult(_object(response));
@@ -367,7 +357,7 @@ class AuthApi {
           headers: _jsonHeaders(),
           body: jsonEncode(<String, String>{
             'email': email,
-            if (password != null) 'password': password,
+            'password': ?password,
           }),
         )
         .timeout(const Duration(seconds: 12));
@@ -406,19 +396,13 @@ class AuthApi {
 
   Future<List<Map<String, dynamic>>> listUsers(String token) async {
     http.Response response = await http
-        .get(
-          _uri('/auth/users'),
-          headers: _jsonHeaders(token: token),
-        )
+        .get(_uri('/auth/users'), headers: _jsonHeaders(token: token))
         .timeout(const Duration(seconds: 12));
     // One quick retry — farm front door can 502 briefly when CAM/TF is busy.
     if (response.statusCode == 502 || response.statusCode == 503) {
       await Future<void>.delayed(const Duration(milliseconds: 250));
       response = await http
-          .get(
-            _uri('/auth/users'),
-            headers: _jsonHeaders(token: token),
-          )
+          .get(_uri('/auth/users'), headers: _jsonHeaders(token: token))
           .timeout(const Duration(seconds: 12));
     }
     final Map<String, dynamic> body = _object(response);
@@ -478,12 +462,13 @@ class AuthApi {
   }) async {
     final Map<String, Object> body = <String, Object>{
       'email': email,
-      if (role != null) 'role': role,
-      if (disabled != null) 'disabled': disabled,
-      if (phone != null) 'phone': phone,
+      'role': ?role,
+      'disabled': ?disabled,
+      'phone': ?phone,
       if (otpChannel != null)
-        'otpChannel':
-            otpChannel.trim().toLowerCase() == 'sms' ? 'sms' : 'gmail',
+        'otpChannel': otpChannel.trim().toLowerCase() == 'sms'
+            ? 'sms'
+            : 'gmail',
     };
     final http.Response response = await http.post(
       _uri('/auth/admin/update-user'),
@@ -526,10 +511,11 @@ class AuthApi {
           _uri('/auth/update-phone'),
           headers: _jsonHeaders(token: token),
           body: jsonEncode(<String, String>{
-            if (phone != null) 'phone': phone,
+            'phone': ?phone,
             if (otpChannel != null)
-              'otpChannel':
-                  otpChannel.trim().toLowerCase() == 'sms' ? 'sms' : 'gmail',
+              'otpChannel': otpChannel.trim().toLowerCase() == 'sms'
+                  ? 'sms'
+                  : 'gmail',
           }),
         )
         .timeout(const Duration(seconds: 15));
@@ -562,7 +548,10 @@ class AuthApi {
       return;
     }
     try {
-      await http.post(_uri('/auth/logout'), headers: _jsonHeaders(token: token));
+      await http.post(
+        _uri('/auth/logout'),
+        headers: _jsonHeaders(token: token),
+      );
     } catch (_) {}
   }
 
@@ -580,10 +569,7 @@ class AuthApi {
 
   Future<Map<String, dynamic>?> loadFarmSnapshot(String token) async {
     final http.Response response = await http
-        .get(
-          _uri('/farm/snapshot'),
-          headers: _jsonHeaders(token: token),
-        )
+        .get(_uri('/farm/snapshot'), headers: _jsonHeaders(token: token))
         .timeout(const Duration(seconds: 8));
     if (response.statusCode == 404) {
       return null;

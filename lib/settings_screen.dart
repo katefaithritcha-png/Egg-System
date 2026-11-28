@@ -62,18 +62,18 @@ class _SettingsBodyState extends State<SettingsBody> {
         return;
       }
       setState(() => _status = message);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
     } on AuthException catch (error) {
       await _loadOtpStatus();
       if (!mounted) {
         return;
       }
       setState(() => _status = error.message);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
     } catch (error) {
       if (!mounted) {
         return;
@@ -103,12 +103,10 @@ class _SettingsBodyState extends State<SettingsBody> {
       _status = null;
     });
     try {
-      final ({List<int> bytes, String fileName}) zip =
-          await appState.exportFarmBackupZip();
+      final ({List<int> bytes, String fileName}) zip = await appState
+          .exportFarmBackupZip();
       final String saved = await saveBackupBytesFile(
-        fileName: zip.fileName.isEmpty
-            ? 'egg_system_backup.zip'
-            : zip.fileName,
+        fileName: zip.fileName.isEmpty ? 'egg_system_backup.zip' : zip.fileName,
         bytes: zip.bytes,
       );
       final String now = DateTime.now().toUtc().toIso8601String();
@@ -120,25 +118,25 @@ class _SettingsBodyState extends State<SettingsBody> {
         _lastBackupAt = now;
         _status = 'ZIP backup saved: $saved';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('ZIP backup downloaded')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('ZIP backup downloaded')));
     } on AuthException catch (error) {
       if (!mounted) {
         return;
       }
       setState(() => _status = error.message);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
     } catch (error) {
       if (!mounted) {
         return;
       }
       setState(() => _status = 'Backup failed: $error');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Backup failed: $error')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Backup failed: $error')));
     } finally {
       if (mounted) {
         setState(() => _busyBackup = false);
@@ -168,17 +166,14 @@ class _SettingsBodyState extends State<SettingsBody> {
 
     Map<String, dynamic> payload;
     try {
-      payload = decodeFarmBackupBytes(
-        name: picked.name,
-        bytes: picked.bytes,
-      );
+      payload = decodeFarmBackupBytes(name: picked.name, bytes: picked.bytes);
     } catch (error) {
       if (!mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Invalid backup file: $error')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Invalid backup file: $error')));
       return;
     }
 
@@ -189,11 +184,13 @@ class _SettingsBodyState extends State<SettingsBody> {
       }
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
-            'Not a valid Egg System backup (expected format v1).',
-          ),
+          content: Text('Not a valid Egg System backup (expected format v1).'),
         ),
       );
+      return;
+    }
+
+    if (!mounted) {
       return;
     }
 
@@ -263,8 +260,9 @@ class _SettingsBodyState extends State<SettingsBody> {
       _status = null;
     });
     try {
-      final Map<String, dynamic> result =
-          await appState.restoreFarmBackup(payload);
+      final Map<String, dynamic> result = await appState.restoreFarmBackup(
+        payload,
+      );
       if (!mounted) {
         return;
       }
@@ -273,25 +271,25 @@ class _SettingsBodyState extends State<SettingsBody> {
         _status =
             'Restore complete. Farm ledger replaced · $users staff upserted.';
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_status!)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(_status!)));
     } on AuthException catch (error) {
       if (!mounted) {
         return;
       }
       setState(() => _status = error.message);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
     } catch (error) {
       if (!mounted) {
         return;
       }
       setState(() => _status = 'Restore failed: $error');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Restore failed: $error')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Restore failed: $error')));
     } finally {
       if (mounted) {
         setState(() => _busyRestore = false);
@@ -320,15 +318,15 @@ class _SettingsBodyState extends State<SettingsBody> {
     final Object? authorizedRaw = otp['philsmsSenderAuthorized'];
     final String sender =
         '${otp['philsmsSenderId'] ?? 'SMARTSORT'}'.trim().isEmpty
-            ? 'SMARTSORT'
-            : '${otp['philsmsSenderId'] ?? 'SMARTSORT'}';
+        ? 'SMARTSORT'
+        : '${otp['philsmsSenderId'] ?? 'SMARTSORT'}';
     final String balance = '${otp['philsmsBalance'] ?? '—'}';
     final String hint = '${otp['philsmsSetupHint'] ?? ''}'.trim();
     final List<String> steps = (otp['philsmsSetupSteps'] is List)
         ? (otp['philsmsSetupSteps'] as List)
-            .map((Object? e) => '$e'.trim())
-            .where((String s) => s.isNotEmpty)
-            .toList()
+              .map((Object? e) => '$e'.trim())
+              .where((String s) => s.isNotEmpty)
+              .toList()
         : <String>[
             'Open https://dashboard.philsms.com and sign in',
             'Go to Sender ID and register "$sender"',
@@ -338,13 +336,13 @@ class _SettingsBodyState extends State<SettingsBody> {
     final String authLabel = !configured
         ? 'Token missing'
         : authenticated
-            ? 'Connected'
-            : 'Not connected';
+        ? 'Connected'
+        : 'Not connected';
     final String senderLabel = ready
         ? 'Approved & ready'
         : authorizedRaw == false
-            ? 'Not approved yet'
-            : 'Needs a test send';
+        ? 'Not approved yet'
+        : 'Needs a test send';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -362,7 +360,11 @@ class _SettingsBodyState extends State<SettingsBody> {
         const SizedBox(height: 12),
         _SmsStatusRow(label: 'API token', value: authLabel, colors: colors),
         _SmsStatusRow(label: 'Sender ID', value: sender, colors: colors),
-        _SmsStatusRow(label: 'Sender status', value: senderLabel, colors: colors),
+        _SmsStatusRow(
+          label: 'Sender status',
+          value: senderLabel,
+          colors: colors,
+        ),
         _SmsStatusRow(label: 'Balance', value: balance, colors: colors),
         if (hint.isNotEmpty) ...<Widget>[
           const SizedBox(height: 10),
@@ -461,7 +463,8 @@ class _SettingsBodyState extends State<SettingsBody> {
                     children: <Widget>[
                       Text(
                         'Settings',
-                        style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                        style: Theme.of(context).textTheme.headlineSmall
+                            ?.copyWith(
                               color: colors.foreground,
                               fontWeight: FontWeight.w800,
                               letterSpacing: 0.2,
@@ -602,10 +605,7 @@ class _SettingsBodyState extends State<SettingsBody> {
                       const SizedBox(height: 10),
                       Text(
                         'Connect to SmartSort online to back up or restore.',
-                        style: TextStyle(
-                          color: colors.warning,
-                          fontSize: 12.5,
-                        ),
+                        style: TextStyle(color: colors.warning, fontSize: 12.5),
                       ),
                     ],
                   ],
@@ -686,10 +686,7 @@ class _SmsStatusRow extends StatelessWidget {
             width: 110,
             child: Text(
               label,
-              style: TextStyle(
-                color: colors.mutedForeground,
-                fontSize: 12.5,
-              ),
+              style: TextStyle(color: colors.mutedForeground, fontSize: 12.5),
             ),
           ),
           Expanded(

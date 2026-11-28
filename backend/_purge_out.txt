@@ -1,2 +1,0 @@
-﻿live_sha_before c02b6b8d38d8ec8ad144c3ea50e183e92b191c8918c0e3821598d8d5bdfd516b
-removing c:\Egg System\datasets\egg_combined

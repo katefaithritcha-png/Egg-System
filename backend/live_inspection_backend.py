@@ -9,6 +9,7 @@ import multiprocessing as mp
 import os
 import queue as queue_mod
 import random
+import socket
 import sys
 import threading
 import time
@@ -42,10 +43,6 @@ if not _testing_in_dotenv:
 import cv2
 import numpy as np
 import requests
-from a2wsgi import WSGIMiddleware
-from fastapi import FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 import mimetypes
 from flask import Flask
 from requests.adapters import HTTPAdapter
@@ -72,8 +69,8 @@ from security_http import cors_origins, farm_device_token
 
 # ESP32-CAM serves still JPEGs on port 82 (/jpg). Port 81 is mjpeg/HTML only.
 ESP32_STREAM_URL = (os.environ.get('ESP32_STREAM_URL') or '').strip() or 'http://192.168.11.236:82/jpg'
-# Adaptive CAM exposure — night glare → lower aec; morning dark egg → raise.
-CAM_AEC_ENABLE = os.environ.get('CAM_AEC_ENABLE', '1').strip().lower() not in (
+# Legacy GC2145 adaptive exposure loop — disabled by default for OV5640 (hardware AEC/AGC).
+CAM_AEC_ENABLE = os.environ.get('CAM_AEC_ENABLE', '0').strip().lower() not in (
     '0', 'false', 'no',
 )
 # Floor for empty-pad / normal eggs. True shell washout may still go to 0.
@@ -234,9 +231,9 @@ LIVE_FIX_CHROMA = os.environ.get('LIVE_FIX_CHROMA', '0').strip().lower() not in 
 LIVE_RAW_ONLY = os.environ.get('LIVE_RAW_ONLY', '1').strip().lower() not in (
     '0', 'false', 'no',
 )
-# Human-facing shell detail: gentle unsharp + CLAHE + highlight roll-off.
-# Detection still reads the raw JPEG — only Live/MJPEG/HUD are enhanced.
-LIVE_SHELL_DETAIL = os.environ.get('LIVE_SHELL_DETAIL', '1').strip().lower() not in (
+# Human-facing shell detail (legacy GC2145 320x240 enhancement): OFF by default
+# for OV5640 5MP so crisp hardware JPEGs stream untouched with zero OpenCV lag.
+LIVE_SHELL_DETAIL = os.environ.get('LIVE_SHELL_DETAIL', '0').strip().lower() not in (
     '0', 'false', 'no',
 )
 # LED glare: compress specular cores AFTER brightness gain so +40% cannot clip
@@ -259,8 +256,6 @@ LIVE_FOLLOW_LEAD = max(0.0, min(8.0, LIVE_FOLLOW_LEAD))
 # How many recent detection records to keep for the /records endpoint.
 MAX_RECORDS = 200
 
-# Docs disabled — public clients use Cloudflare Worker/tunnel, not FastAPI Swagger.
-app = FastAPI(title='Egg System', docs_url=None, redoc_url=None, openapi_url=None)
 _auth_flask = Flask('egg-auth')
 init_auth(_auth_flask)
 
@@ -282,177 +277,12 @@ class _PrependAuthPath:
 _auth_wsgi = _PrependAuthPath(_auth_flask)
 
 
-_cors = cors_origins()
-_cors_list = [o for o in _cors if not o.startswith('r\'') and '*' not in o] if isinstance(_cors, list) else ['*']
-# Regex origins from security_http are for flask-cors; FastAPI wants plain strings.
-_cors_list = [
-    'https://egg-system.paghasianjustine.workers.dev',
-    'https://smartsort.paghasianjustine.workers.dev',
-    'https://smartsort.site',
-    'https://www.smartsort.site',
-    'https://egg-farm.eggsorting.site',
-]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_list,
-    # LAN farm IP + Cloudflare tunnels + workers.dev hosted Flutter web.
-    allow_origin_regex=(
-        r'https?://(192\.168\.\d+\.\d+)(:\d+)?'
-        r'|https://([a-z0-9-]+\.)*(trycloudflare\.com|cloudflare\.com|workers\.dev|eggsorting\.site|eggsorting\.com)'
-    ),
-    allow_credentials=False,
-    allow_methods=['*'],
-    allow_headers=[
-        'Authorization',
-        'Content-Type',
-        'X-Farm-Device-Token',
-        'X-Device-Token',
-        'Cache-Control',
-        'Pragma',
-    ],
-    expose_headers=[
-        'X-Egg-Frame',
-        'X-Frame-Age-Ms',
-    ],
-)
-
-
-def _client_ip(request: Request) -> str:
-    forwarded = (request.headers.get('x-forwarded-for') or '').split(',')[0].strip()
-    if forwarded:
-        return forwarded
-    if request.client:
-        return request.client.host or 'unknown'
-    return 'unknown'
-
-
 def _is_private_ip(ip: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip.split('%')[0])
         return bool(addr.is_private or addr.is_loopback)
     except ValueError:
         return False
-
-
-def _from_cloudflare(request: Request) -> bool:
-    """True when the request was proxied by Cloudflare (Worker / Tunnel)."""
-    return bool(
-        request.headers.get('cf-connecting-ip')
-        or request.headers.get('cf-ray')
-        or request.headers.get('cf-visitor')
-    )
-
-
-def _direct_lan_control(request: Request) -> bool:
-    """True only for a machine on this PC's LAN, not a tunnel visitor.
-
-    X-Forwarded-For is not trusted: a public client can spoof a private address.
-    Cloudflare requests are never treated as local, even if cloudflared dials
-    127.0.0.1.
-    """
-    if _from_cloudflare(request):
-        return False
-    peer = request.client.host if request.client and request.client.host else ''
-    return _is_private_ip(peer)
-
-
-def _device_token_ok(request: Request) -> bool:
-    expected = farm_device_token()
-    got = (
-        request.headers.get('x-farm-device-token')
-        or request.headers.get('x-device-token')
-        or ''
-    ).strip()
-    if expected:
-        return bool(got) and hmac.compare_digest(got, expected)
-    # No token configured: allow LAN, or Cloudflare Tunnel (extender isolation path).
-    return _is_private_ip(_client_ip(request)) or _from_cloudflare(request)
-
-
-@app.middleware('http')
-async def farm_gate(request: Request, call_next):
-    path = request.url.path or '/'
-    if request.method == 'OPTIONS' or path.startswith('/auth') or path.startswith('/downloads') or path in {
-        '/', '/health', '/live.jpg', '/live.jpgg', '/live.mjpeg', '/live', '/camera', '/stream',
-        '/watch', '/live-status', '/api/ping', '/ping',
-        '/api/detection-snapshots',
-        '/evidence', '/latest-evidence.jpg', '/snapshots', '/egg-evidence',
-        '/train-snap', '/capture', '/api/stream-snap', '/api/stream-snaps',
-        '/train-live.jpg',
-    } or path.startswith('/evidence/') or path.startswith('/stream-snap/'):
-        return await call_next(request)
-
-    device_paths = {
-        '/weight', '/frame', '/api/frame', '/api/status', '/status',
-        '/api/inspect',
-    }
-    session_paths = {
-        '/metrics', '/records', '/records/restore', '/debug', '/reset',
-        '/api/egg-records',
-    }
-    user = get_user_from_authorization(request.headers.get('authorization'))
-
-    if path in device_paths:
-        if request.method == 'GET' and path in ('/status', '/api/status'):
-            if user is not None or _device_token_ok(request):
-                return await call_next(request)
-            return JSONResponse({'error': 'Authentication required', 'code': 'unauthorized'}, status_code=401)
-        if path == '/api/inspect':
-            if user is not None or _device_token_ok(request):
-                return await call_next(request)
-            return JSONResponse(
-                {'error': 'Device or session auth required for inspect', 'code': 'unauthorized'},
-                status_code=401,
-            )
-        if not _device_token_ok(request):
-            return JSONResponse(
-                {'error': 'Device token required (X-Farm-Device-Token)', 'code': 'device_unauthorized'},
-                status_code=401,
-            )
-        return await call_next(request)
-
-    if path in session_paths or path.startswith('/farm/'):
-        # Live board must stay readable through Worker → Tunnel even when
-        # X-Forwarded-For is a public IP and CF headers were rewritten.
-        if user is None:
-            if path in ('/metrics', '/records') and request.method == 'GET':
-                return await call_next(request)
-            # Browser hard-refresh rehydrate: push cached Live Egg Records back to farm.
-            if path == '/records/restore' and request.method == 'POST':
-                return await call_next(request)
-            return JSONResponse({'error': 'Authentication required', 'code': 'unauthorized'}, status_code=401)
-        if path in ('/reset', '/debug'):
-            role = None
-            try:
-                role = user['role']
-            except Exception:
-                role = getattr(user, 'role', None)
-            if role != 'admin':
-                return JSONResponse({'error': 'Admin role required', 'code': 'forbidden'}, status_code=403)
-        return await call_next(request)
-
-    # Gate reads move the station. DevKit sends X-Farm-Device-Token.
-    if path in ('/api/gate-cue', '/api/gate-flags', '/gate-cue', '/gate-flags'):
-        if _device_token_ok(request) or user is not None:
-            return await call_next(request)
-        return JSONResponse(
-            {'error': 'Device or session auth required', 'code': 'unauthorized'},
-            status_code=401,
-        )
-    # Forcing a servo from the internet is not allowed. This PC still can.
-    if path in ('/api/gate-force', '/gate-force'):
-        if (
-            _device_token_ok(request)
-            or user is not None
-            or _direct_lan_control(request)
-        ):
-            return await call_next(request)
-        return JSONResponse(
-            {'error': 'Device, session, or local PC required', 'code': 'unauthorized'},
-            status_code=401,
-        )
-
-    return await call_next(request)
 
 metrics = {
     'goodEggs': 0,
@@ -470,7 +300,7 @@ metrics = {
 # Chronological log of every confirmed detection (egg present, above threshold).
 # Each entry: { timestamp, label, confidence, category, weightGrams, sizeClass }
 detection_records: deque = deque(maxlen=MAX_RECORDS)
-_RECORDS_LOCK = threading.Lock()
+_RECORDS_LOCK = threading.RLock()
 _RECORDS_PATH = _BACKEND_DIR / 'data' / 'live_detections.json'
 # Per-egg detection EVIDENCE stills (tracker + final class). One JPEG per graded egg.
 SNAPSHOT_DIR = Path(
@@ -689,7 +519,7 @@ _last_live_weight_at = 0.0  # monotonic time of last non-empty scale reading
 _LIVE_WEIGHT_HOLD_SEC = 0.4  # drop stale grams fast so empty belt is not an egg
 
 # One camera egg → one system record. Clean waits for the scale; Crack/Dirty do not.
-_egg_pipe_lock = threading.Lock()
+_egg_pipe_lock = threading.RLock()
 _egg_pipe = {
     'id': '',
     'camera': '',          # Clean | Crack | Dirty
@@ -700,7 +530,7 @@ _egg_pipe = {
     'left_fov_at': 0.0,
 }
 
-_heartbeat_lock = threading.Lock()
+_heartbeat_lock = threading.RLock()
 _esp32_last_seen = 0.0
 _clean_hold_until = 0.0
 _reject_hold_until = 0.0
@@ -775,8 +605,8 @@ _relay_fail_n = 0
 _relay_last_error = ''
 # Relay publishes its grading floors on every response; keep them in sync.
 _relay_conf_floor = 22.0
-_relay_crack_floor = 55.0
-_relay_crack_margin = 12.0
+_relay_crack_floor = 32.0
+_relay_crack_margin = 0.0
 
 
 def _relay_http():
@@ -819,9 +649,12 @@ def _sync_relay_thresholds(data: dict) -> None:
     if not isinstance(data, dict):
         return
     try:
-        _relay_conf_floor = float(data.get('confMinPct') or _relay_conf_floor)
-        _relay_crack_floor = float(data.get('crackConfMinPct') or _relay_crack_floor)
-        _relay_crack_margin = float(data.get('crackMarginPct') or _relay_crack_margin)
+        if data.get('confMinPct') is not None:
+            _relay_conf_floor = float(data['confMinPct'])
+        if data.get('crackConfMinPct') is not None:
+            _relay_crack_floor = float(data['crackConfMinPct'])
+        if data.get('crackMarginPct') is not None:
+            _relay_crack_margin = float(data['crackMarginPct'])
     except (TypeError, ValueError):
         pass
 
@@ -849,7 +682,7 @@ _track_fail_streak = 0  # consecutive non-egg gate fails before drop
 _ann_at = 0.0
 _ann_jpeg = b''
 _classify_n = 0
-_live_lock = threading.Lock()
+_live_lock = threading.RLock()
 _live = {'label': '', 'good': 0.0, 'crack': 0.0, 'dirty': 0.0}
 _rf_pool = ThreadPoolExecutor(max_workers=1)
 _rf_tick = 0
@@ -2527,14 +2360,15 @@ def _local_classify(frame, focus=None):
             clean_yolo = float(clean_yolo or 0.0)
             crack = float(crack or 0.0)
             dirty = float(dirty or 0.0)
-            if dirty >= clean_yolo and dirty >= crack and dirty >= 1.0:
-                shell_cv = 'dirty'
-            elif (
+            if (
                 crack >= _relay_crack_floor
-                and crack >= clean_yolo + _relay_crack_margin
-                and crack >= dirty + _relay_crack_margin
+                and not (dirty >= crack + 20.0)
+                and not (clean_yolo >= 75.0 and crack < 40.0)
+                and (_relay_crack_margin <= 0.0 or crack >= clean_yolo + _relay_crack_margin)
             ):
                 shell_cv = 'crack'
+            elif dirty >= 28.0 and (dirty >= clean_yolo or (dirty >= 35.0 and dirty + 10.0 >= clean_yolo)):
+                shell_cv = 'dirty'
             elif clean_yolo >= 1.0:
                 shell_cv = 'clean'
             else:
@@ -4858,7 +4692,7 @@ def _note_egg_seen_for_gate(seen: bool, hold_sec: float | None = None) -> None:
 
 def _egg_seen_for_gate() -> bool:
     return bool(_egg_in_view) or (time.monotonic() < _egg_seen_sticky_until)
-_scan_lock = threading.Lock()
+_scan_lock = threading.RLock()
 _scan = {
     'start': 0.0,
     'crack': 0.0,
@@ -5964,11 +5798,29 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
         )
         return _lock(label, conf)
 
-    # Trained-model ballot only: blend peak + average. No hardcoded Clean/Crack/Dirty
-    # shell-CV rewrites (that forced Dirty eggs to Crack 100%).
+    # Trained-model ballot only: blend peak + average.
     c_score = 0.45 * crack_sc + 0.55 * crack_avg
     d_score = 0.45 * dirty_sc + 0.55 * dirty_avg
     g_score = 0.45 * good_sc + 0.55 * good_avg
+
+    # If the TFLite relay consistently confirmed a localized Crack or Dirty egg
+    # across multiple frames, do not let whole-egg Clean score drown out the defect.
+    use_relay_ballot = QUALITY_RELAY and QUALITY_ENGINE in (
+        'tflite_relay', 'relay', 'tflite',
+    )
+    if use_relay_ballot:
+        if shell_c >= 2 and crack_sc >= _relay_crack_floor and not (dirty_sc >= crack_sc + 20.0):
+            return _done(
+                'Crack Egg',
+                min(100.0, max(crack_sc, c_score)),
+                f'RELAY Crack confirmed ({shell_c} frames, peak={crack_sc:.0f}%)',
+            )
+        if shell_d >= 2 and dirty_sc >= 28.0 and dirty_sc >= crack_sc:
+            return _done(
+                'Dirty Egg',
+                min(100.0, max(dirty_sc, d_score)),
+                f'RELAY Dirty confirmed ({shell_d} frames, peak={dirty_sc:.0f}%)',
+            )
 
     ranked = [
         ('Crack Egg', c_score, crack_sc, crack_n),
@@ -6100,27 +5952,58 @@ def _scan_egg(
             ):
                 pass  # model pending / stale prior egg — no vote
             else:
-                # Vote from trained model scores only (no hardcoded Crack lift).
-                # Crack needs a wider margin over Clean so clean shells do not
-                # fast-lock as Crack Egg.
+                # Vote from trained model scores only.
+                # In TFLite relay mode, trust the relay's synced floor/verdict so
+                # localized cracks (32%..67%) are NOT zeroed out by legacy 68% .pt bars.
+                use_relay_vote = QUALITY_RELAY and QUALITY_ENGINE in (
+                    'tflite_relay', 'relay', 'tflite',
+                )
                 crack_vote = float(crack_raw)
                 dirty_vote = float(dirty_raw)
                 clean_vote = float(clean_sc)
-                if crack_vote < max(float(CRACK_SCORE_MIN), 55.0) or (
-                    crack_vote < clean_vote + float(DEFECT_MARGIN)
-                    and crack_vote < dirty_vote + float(DEFECT_MARGIN)
-                ):
-                    crack_vote = 0.0
-                picks = [
-                    ('Dirty', dirty_vote),
-                    ('Clean', clean_vote),
-                    ('Crack', crack_vote),
-                ]
-                picks.sort(key=lambda t: t[1], reverse=True)
-                vote, vsc = picks[0]
-                min_gap = 8.0 if vote != 'Crack' else max(8.0, float(DEFECT_MARGIN))
-                if vsc < 22.0 or (vsc - picks[1][1]) < (2.0 if vote != 'Crack' else min_gap):
-                    vote = ''  # unclear frame — abstain
+                if use_relay_vote:
+                    if shell == 'crack' and crack_vote >= _relay_crack_floor:
+                        vote, vsc = 'Crack', crack_vote
+                        runner_up = dirty_vote
+                    elif shell == 'dirty' and dirty_vote >= 28.0:
+                        vote, vsc = 'Dirty', dirty_vote
+                        runner_up = crack_vote
+                    elif shell == 'clean' and clean_vote >= _relay_conf_floor:
+                        vote, vsc = 'Clean', clean_vote
+                        runner_up = max(dirty_vote, crack_vote)
+                    else:
+                        if crack_vote < _relay_crack_floor:
+                            crack_vote = 0.0
+                        picks = [
+                            ('Dirty', dirty_vote),
+                            ('Clean', clean_vote),
+                            ('Crack', crack_vote),
+                        ]
+                        picks.sort(key=lambda t: t[1], reverse=True)
+                        vote, vsc = picks[0]
+                        runner_up = picks[1][1]
+                        if vsc < _relay_conf_floor or (vsc - runner_up) < 2.0:
+                            vote = ''
+                    fast_floor = max(38.0, _relay_crack_floor) if vote == 'Crack' else 38.0
+                    min_gap = 6.0
+                else:
+                    if crack_vote < max(float(CRACK_SCORE_MIN), 55.0) or (
+                        crack_vote < clean_vote + float(DEFECT_MARGIN)
+                        and crack_vote < dirty_vote + float(DEFECT_MARGIN)
+                    ):
+                        crack_vote = 0.0
+                    picks = [
+                        ('Dirty', dirty_vote),
+                        ('Clean', clean_vote),
+                        ('Crack', crack_vote),
+                    ]
+                    picks.sort(key=lambda t: t[1], reverse=True)
+                    vote, vsc = picks[0]
+                    runner_up = picks[1][1]
+                    min_gap = 8.0 if vote != 'Crack' else max(8.0, float(DEFECT_MARGIN))
+                    if vsc < 22.0 or (vsc - runner_up) < (2.0 if vote != 'Crack' else min_gap):
+                        vote = ''  # unclear frame — abstain
+                    fast_floor = 40.0 if vote != 'Crack' else max(55.0, float(CRACK_SCORE_MIN))
                 if vote == 'Dirty':
                     _scan['dirty_n'] = int(_scan['dirty_n']) + 1
                 elif vote == 'Crack':
@@ -6128,11 +6011,11 @@ def _scan_egg(
                 elif vote == 'Clean':
                     _scan['good_n'] = int(_scan['good_n']) + 1
                     _scan['good'] = max(float(_scan['good']), clean_sc)
-                # Fast lock: clear TFLite winner — don't wait full 3s then Empty.
+                # Fast lock: clear TFLite winner — don't wait full 5s then Empty.
                 if (
                     vote
-                    and vsc >= (40.0 if vote != 'Crack' else max(55.0, float(CRACK_SCORE_MIN)))
-                    and (vsc - picks[1][1]) >= min_gap
+                    and vsc >= fast_floor
+                    and (vsc - runner_up) >= min_gap
                     and not _scan.get('decided')
                 ):
                     label_map = {
@@ -6142,7 +6025,7 @@ def _scan_egg(
                     }
                     lock_lab = label_map[vote]
                     print(
-                        f'[scan] FAST {vote} {vsc:.0f}% (relay argmax)',
+                        f'[scan] FAST {vote} {vsc:.0f}% (relay verdict)',
                         flush=True,
                     )
                     _scan['decided'] = lock_lab
@@ -6331,14 +6214,14 @@ def _cam_aec_urls() -> list[str]:
         if base.endswith(suffix):
             base = base[: -len(suffix)]
             break
-    # Prefer :81 (stream server) then :82 (snapshot server).
+    # Prefer :82 (control/snapshot server — fast, never blocked by :81 MJPEG stream).
     urls: list[str] = []
     if ':82' in base:
+        urls.append(base + '/aec')
         urls.append(base.replace(':82', ':81') + '/aec')
-        urls.append(base + '/aec')
     elif ':81' in base:
-        urls.append(base + '/aec')
         urls.append(base.replace(':81', ':82') + '/aec')
+        urls.append(base + '/aec')
     else:
         urls.append(base.rstrip('/') + '/aec')
     # Dedup preserve order.
@@ -6393,18 +6276,14 @@ def _maybe_adapt_cam_aec(frame, box, egg_present: bool) -> None:
                 aec_http = True
     except Exception:
         pass
-    # OV5640/OV2640/OV3660 use sensor AEC/AGC. GET /aec forces that firmware
-    # into manual exposure and made the live feed black again. Only the known
-    # soft-JPEG GC2145 (or an unknown sensor without HW JPEG) may use HTTP AEC.
+    # OV5640/OV2640/OV3660 use sensor AEC/AGC. GET /aec?v=2..14 forces OV5640
+    # into manual dark exposure (making the live feed dark/purple). ONLY allow
+    # the legacy HTTP /aec loop if the detected sensor is explicitly GC2145.
     info = dict(_cam_sensor_info)
     sensor_name = str(info.get('name') or '').upper()
     sensor_pid = str(info.get('pid') or '').lower().replace('0x', '')
-    hw_jpeg = info.get('hwJpeg')
-    hw_jpeg_on = hw_jpeg is True or str(hw_jpeg).lower() in ('1', 'true', 'yes')
-    ov_sensor = sensor_name.startswith('OV') or sensor_pid.startswith(
-        ('26', '36', '56', '5640', '2642', '3660')
-    )
-    if ov_sensor or hw_jpeg_on:
+    is_gc2145 = ('GC2145' in sensor_name) or (sensor_pid == '2145')
+    if not is_gc2145:
         aec_http = False
     with _cam_aec_lock:
         cur = int(_cam_aec_value)
@@ -6585,11 +6464,18 @@ _discover_at = 0.0
 
 
 def _discover_cam_async() -> None:
-    """Find the ESP32-CAM /jpg on this Wi-Fi when the saved address is quiet."""
+    """Find the ESP32-CAM /jpg on this Wi-Fi ONLY when the camera is genuinely offline."""
     global _discovering
     now = time.monotonic()
+    # CRITICAL: Never blast a 254-IP ARP/TCP subnet scan across the 2.4 GHz Wi-Fi extender
+    # while frames are arriving! That spiked Wi-Fi extender RTT from 3ms to 900ms+.
+    with _raw_lock:
+        raw_age = (now - _last_raw_at) if _last_raw_at else 999.0
+    lan_age = (now - _cam_lan_ok_at) if _cam_lan_ok_at else 999.0
+    if raw_age < 45.0 or lan_age < 45.0:
+        return
     with _discover_lock:
-        if _discovering or now - _discover_at < 8.0:
+        if _discovering or now - _discover_at < 45.0:
             return
         _discovering = True
 
@@ -6649,7 +6535,8 @@ def _discover_cam_async() -> None:
                 return ''
 
             hosts = [f'{prefix}.{n}' for n in range(2, 255) if f'{prefix}.{n}' != me]
-            with ThreadPoolExecutor(max_workers=40) as pool:
+            # Gentle concurrency (10 workers, not 40) so 2.4 GHz Wi-Fi extenders never choke.
+            with ThreadPoolExecutor(max_workers=10) as pool:
                 for url in pool.map(_port_open, hosts):
                     if url:
                         found = url
@@ -6723,7 +6610,7 @@ def _overlay_live(
     vis = frame
     h, w = vis.shape[:2]
     scale = 1.0
-    paint_edge = max(320, min(640, int(_MOTION_MAX_EDGE)))
+    paint_edge = max(320, min(1600, int(_MOTION_MAX_EDGE)))
     if max(h, w) > paint_edge:
         scale = paint_edge / float(max(h, w))
         vis = cv2.resize(frame, (int(w * scale), int(h * scale)))
@@ -6790,14 +6677,14 @@ def _overlay_live(
         # Mid-scan: yellow tracker + visible "Scanning" tag (never a blank oval).
         _draw_tracker(vis, (x1, y1, x2, y2), COLOR_SCAN)
         _tag_at('Scanning', COLOR_SCAN, (20, 20, 20))
-        ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         return buf.tobytes() if ok else b''
 
     if title == 'NO_RESULT':
         COLOR_MISS = (60, 60, 220)  # red-ish BGR
         _draw_tracker(vis, (x1, y1, x2, y2), COLOR_MISS)
         _tag_at('No Result', COLOR_MISS, (255, 255, 255))
-        ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         return buf.tobytes() if ok else b''
 
     color = {
@@ -6810,7 +6697,7 @@ def _overlay_live(
     cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
     tag = f'{title} {pct:.0f}%' if pct > 0.5 else title
     _tag_at(tag, color, (255, 255, 255))
-    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     return buf.tobytes() if ok else b''
 
 
@@ -7691,16 +7578,16 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                     # grade can no longer disagree about the same egg.
                     shell = relay_label
                 else:
-                    # Fallback only when the relay has not answered this frame:
-                    # surface first, Crack must clearly beat Clean/Dirty.
-                    if raw_dirty >= raw_good and raw_dirty >= raw_crack and raw_dirty >= 1.0:
-                        shell = 'dirty'
-                    elif (
+                    # Fallback only when the relay has not answered this frame.
+                    if (
                         raw_crack >= _relay_crack_floor
-                        and raw_crack >= raw_good + _relay_crack_margin
-                        and raw_crack >= raw_dirty + _relay_crack_margin
+                        and not (raw_dirty >= raw_crack + 20.0)
+                        and not (raw_good >= 75.0 and raw_crack < 40.0)
+                        and (_relay_crack_margin <= 0.0 or raw_crack >= raw_good + _relay_crack_margin)
                     ):
                         shell = 'crack'
+                    elif raw_dirty >= 28.0 and (raw_dirty >= raw_good or (raw_dirty >= 35.0 and raw_dirty + 10.0 >= raw_good)):
+                        shell = 'dirty'
                     elif raw_good >= 1.0:
                         shell = 'clean'
                     else:
@@ -8079,6 +7966,106 @@ def _stream_url(jpg_url: str) -> str:
     return u + '/jpg'
 
 
+def _consume_cam_mjpeg_once(jpg_url: str) -> int:
+    """Stream continuous :81/mjpeg directly from ESP32-CAM using HTTP chunked decoding.
+
+    IMPORTANT: ESP32 esp_http_server sends :81/mjpeg via httpd_resp_send_chunk()
+    (HTTP/1.1 Transfer-Encoding: chunked). Using requests/urllib3 stream=True
+    cleanly strips HTTP chunk headers so every multipart JPEG frame starts at
+    0xFF 0xD8 and ingests at full native camera FPS with zero frame drops.
+    """
+    global _cam_lan_ok_at
+    if not jpg_url or not jpg_url.startswith('http://'):
+        return 0
+    rest = jpg_url[len('http://'):]
+    host_port = rest.split('/', 1)[0]
+    host = host_port.split(':', 1)[0].strip()
+    if not host:
+        return 0
+    mjpeg_url = f'http://{host}:81/mjpeg'
+    frames = 0
+    sess = requests.Session()
+    sess.mount('http://', HTTPAdapter(pool_connections=1, pool_maxsize=1, max_retries=0))
+    try:
+        with sess.get(mjpeg_url, stream=True, timeout=(2.5, 4.0)) as resp:
+            if resp.status_code != 200:
+                return 0
+            buf = bytearray()
+            last_frame_at = time.monotonic()
+            for chunk in resp.iter_content(chunk_size=16384):
+                if not chunk:
+                    if time.monotonic() - last_frame_at > 4.0:
+                        break
+                    continue
+                buf.extend(chunk)
+                while True:
+                    # Prefer Content-Length from ESP32 STREAM_P header when present:
+                    cl_idx = buf.find(b'Content-Length:')
+                    if cl_idx < 0:
+                        cl_idx = buf.find(b'content-length:')
+                    if cl_idx >= 0:
+                        hdr_end = buf.find(b'\r\n\r\n', cl_idx)
+                        if hdr_end < 0:
+                            break
+                        cl_line_end = buf.find(b'\r\n', cl_idx)
+                        try:
+                            jlen = int(bytes(buf[cl_idx + 15:cl_line_end]).strip())
+                        except ValueError:
+                            del buf[: hdr_end + 4]
+                            continue
+                        body_start = hdr_end + 4
+                        if len(buf) < body_start + jlen:
+                            break
+                        jpg = bytes(buf[body_start: body_start + jlen])
+                        del buf[: body_start + jlen]
+                        # Trim any leading whitespace if present and verify JPEG SOI:
+                        if jpg[:2] != b'\xff\xd8':
+                            soi = jpg.find(b'\xff\xd8')
+                            if soi >= 0:
+                                jpg = jpg[soi:]
+                        if len(jpg) >= 200 and jpg[:2] == b'\xff\xd8':
+                            _store_live_jpeg(jpg)
+                            now = time.monotonic()
+                            _cam_lan_ok_at = now
+                            last_frame_at = now
+                            frames += 1
+                            if frames == 1 or frames % 100 == 0:
+                                print(
+                                    f'[mjpeg-lan] streaming {mjpeg_url} frame={frames} bytes={len(jpg)}',
+                                    flush=True,
+                                )
+                        continue
+                    # Fallback SOI..EOI framing if boundary lacks Content-Length:
+                    soi = buf.find(b'\xff\xd8')
+                    if soi < 0:
+                        if len(buf) > 4096:
+                            del buf[:-64]
+                        break
+                    if soi > 0:
+                        del buf[:soi]
+                    eoi = buf.find(b'\xff\xd9', 2)
+                    if eoi < 0:
+                        if len(buf) > 600_000:
+                            buf.clear()
+                        break
+                    jpg = bytes(buf[: eoi + 2])
+                    del buf[: eoi + 2]
+                    if len(jpg) >= 200:
+                        _store_live_jpeg(jpg)
+                        now = time.monotonic()
+                        _cam_lan_ok_at = now
+                        last_frame_at = now
+                        frames += 1
+    except Exception:
+        pass
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    return frames
+
+
 def grab_worker():
     """Keep live frames fresh: prefer CAM POST, LAN-pull :82 when age grows.
 
@@ -8090,10 +8077,10 @@ def grab_worker():
     push_only = os.environ.get('CAM_PUSH_ONLY', '0').strip().lower() in (
         '1', 'true', 'yes',
     )
-    # Pull when the newest frame is older than this (seconds).
-    stale_sec = float(os.environ.get('CAM_LAN_PULL_AGE_SEC', '0.28'))
-    # Push-first: pull as soon as age grows — do not clamp so high that motion dies.
-    push_stale_sec = max(0.12, min(0.28, stale_sec))
+    # Pull when the newest frame is older than this (seconds) — 0.035s keeps ~25-30 FPS fluid motion.
+    stale_sec = float(os.environ.get('CAM_LAN_PULL_AGE_SEC', '0.035'))
+    # Push-first: pull as soon as age grows — low floor keeps live conveyor motion fluid.
+    push_stale_sec = max(0.03, min(0.28, stale_sec))
     if push_only:
         # Push-first + LAN catch-up when tunnel stalls (smooth motion).
         print(
@@ -8114,12 +8101,12 @@ def grab_worker():
                     raw_age = (time.monotonic() - _last_raw_at) if _last_raw_at else 999.0
                 now = time.monotonic()
                 # Fresh push — stay out of the way.
-                if raw_age < 0.28:
+                if raw_age < 0.08:
                     miss_streak = 0
                     time.sleep(0.008)
                     continue
                 # Tunnel stall — short :82 grab. Soft cooldown (not 20s) so motion recovers.
-                if raw_age >= 0.40 and now >= lan_cooldown_until:
+                if raw_age >= 0.12 and now >= lan_cooldown_until:
                     pulled = False
                     for jpg_url in _grab_urls()[:1]:
                         if not jpg_url.startswith('http'):
@@ -8128,7 +8115,6 @@ def grab_worker():
                             r = pull_sess.get(
                                 jpg_url,
                                 timeout=(0.35, 1.80),
-                                headers={'Connection': 'close'},
                             )
                             body = r.content or b''
                             if (
@@ -8177,9 +8163,10 @@ def grab_worker():
     pull_sess = requests.Session()
     pull_sess.mount('http://', HTTPAdapter(pool_connections=2, pool_maxsize=2, max_retries=0))
     print(
-        f'[worker] live = CAM PUSH + LAN :82 pull if age>{push_stale_sec:.2f}s',
+        f'[worker] live = CAM PUSH + persistent LAN :81/mjpeg + :82/jpg fallback (age>{push_stale_sec:.2f}s)',
         flush=True,
     )
+    mjpeg_backoff_until = 0.0
     while True:
         try:
             with _raw_lock:
@@ -8199,8 +8186,18 @@ def grab_worker():
                     )
                 time.sleep(0.05 if raw_age < 2.0 else 0.12)
                 continue
-            pulled = False
+            # Prefer continuous persistent :81/mjpeg stream when LAN push is absent/blocked:
+            # delivers full smooth FPS over 1 TCP socket instead of 1 HTTP handshake per frame.
             urls = _grab_urls()
+            if now >= mjpeg_backoff_until and urls:
+                got_mjpeg = _consume_cam_mjpeg_once(urls[0])
+                if got_mjpeg > 0:
+                    miss_streak = 0
+                    url_i = 0
+                    lan_cooldown_until = 0.0
+                    continue
+                mjpeg_backoff_until = time.monotonic() + 3.0
+            pulled = False
             ordered = urls[url_i % len(urls):] + urls[: url_i % len(urls)]
             # GC2145 soft-JPEG CAM is often busy encode/push — short timeouts
             # (0.12/0.35) false-missed a live :82 that answers in ~1–2s.
@@ -8217,7 +8214,6 @@ def grab_worker():
                     r = pull_sess.get(
                         jpg_url,
                         timeout=(to_conn, to_read),
-                        headers={'Connection': 'close'},
                     )
                     body = r.content or b''
                     if (
@@ -8276,8 +8272,8 @@ _motion_jpeg = b''
 _motion_seq = 0
 _motion_at = 0.0
 _motion_lock = threading.Lock()
-_MOTION_MAX_EDGE = int(os.environ.get('LIVE_MOTION_MAX_EDGE', '520'))
-_MOTION_Q = int(os.environ.get('LIVE_MOTION_Q', '72'))
+_MOTION_MAX_EDGE = int(os.environ.get('LIVE_MOTION_MAX_EDGE', '1600'))
+_MOTION_Q = int(os.environ.get('LIVE_MOTION_Q', '88'))
 _motion_slim_lock = threading.Lock()
 _motion_slim_busy = False
 _motion_slim_pending: bytes | None = None
@@ -8508,7 +8504,7 @@ def _apply_live_zoom_bgr(frame):
         return frame
     if abs(pct - 100.0) < 0.5:
         return frame
-    pct = max(50.0, min(160.0, pct))
+    pct = max(50.0, min(250.0, pct))
     h, w = frame.shape[:2]
     if h < 40 or w < 40:
         return frame
@@ -8720,8 +8716,8 @@ def _queue_follow_motion(jpg: bytes, seq: int) -> None:
 
 # Live UI preview — keep natural look; avoid heavy upscale (motion lag).
 # Full raw still feeds YOLO; this path is for /live.jpg humans.
-_LIVE_PREVIEW_MAX_EDGE = int(os.environ.get('LIVE_PREVIEW_MAX_EDGE', '640'))
-_LIVE_PREVIEW_Q = int(os.environ.get('LIVE_PREVIEW_Q', '78'))
+_LIVE_PREVIEW_MAX_EDGE = int(os.environ.get('LIVE_PREVIEW_MAX_EDGE', '1600'))
+_LIVE_PREVIEW_Q = int(os.environ.get('LIVE_PREVIEW_Q', '88'))
 _preview_lock = threading.Lock()
 _preview_busy = False
 _preview_pending: bytes | None = None
@@ -8903,7 +8899,7 @@ def _build_live_preview(jpg: bytes, seq: int) -> None:
             view = _clarity_for_view(arr)
             h, w = view.shape[:2]
             # Mild upscale of soft CIF — LINEAR keeps a natural CAM look.
-            target = max(480, min(640, int(_LIVE_PREVIEW_MAX_EDGE)))
+            target = max(480, min(1600, int(_LIVE_PREVIEW_MAX_EDGE)))
             edge = max(h, w)
             if edge < target:
                 scale = target / float(edge)
@@ -9278,6 +9274,57 @@ def _queue_front_jpeg(jpg: bytes) -> None:
     threading.Thread(target=_run, name='front-frame', daemon=True).start()
 
 
+LIVE_PURPLE_SUPPRESS = os.environ.get('LIVE_PURPLE_SUPPRESS', '1').strip().lower() not in (
+    '0', 'false', 'no', 'off',
+)
+
+
+def _clean_shadow_purple_jpeg(jpg: bytes) -> bytes:
+    """Suppress OV5640 dark-shadow magenta noise & left-edge purple lens flare.
+
+    Surgical: only neutralizes dark shadow pixels (<130) where BOTH R > G and B > G
+    (purple/magenta). White eggshells and brown/yellow dirt (B < G) are untouched.
+    Runs once synchronously in _store_live_jpeg so Live and AI stay 100% in sync (no blink).
+    """
+    if not LIVE_PURPLE_SUPPRESS or not jpg:
+        return jpg
+    try:
+        arr = np.frombuffer(jpg, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or getattr(bgr, 'size', 0) == 0:
+            return jpg
+        b = bgr[:, :, 0].astype(np.int16)
+        g = bgr[:, :, 1].astype(np.int16)
+        r = bgr[:, :, 2].astype(np.int16)
+        max_c = np.maximum(np.maximum(r, g), b)
+        r_ex = np.maximum(0, r - g)
+        b_ex = np.maximum(0, b - g)
+        purple_ex = np.minimum(r_ex, b_ex)
+        # Fast exit if no dark purple pixels exist.
+        mask = (max_c < 130) & (purple_ex > 2)
+        if not np.any(mask):
+            return jpg
+        # Integer-scaled weight [0..256]: full below 85, ramps smoothly to 0 at 130.
+        w_dark = np.clip((130 - max_c) * 256 // 45, 0, 256)
+        m_str = np.clip((purple_ex - 2) * 256 // 10, 0, 256)
+        w = (w_dark * m_str) >> 8
+        r_new = r - ((r_ex * w) >> 8)
+        b_new = b - ((b_ex * w) >> 8)
+        # Also pull down strong optical left-edge purple flare lift (>6) back to black.
+        flare = (np.clip((purple_ex - 6) * 7 // 5, 0, 48) * w_dark) >> 8
+        g_new = np.maximum(0, g - flare)
+        r_new = np.maximum(0, r_new - flare)
+        b_new = np.maximum(0, b_new - flare)
+        out = np.empty_like(bgr)
+        out[:, :, 0] = b_new.astype(np.uint8)
+        out[:, :, 1] = g_new.astype(np.uint8)
+        out[:, :, 2] = r_new.astype(np.uint8)
+        ok, buf = cv2.imencode('.jpg', out, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        return buf.tobytes() if ok else jpg
+    except Exception:
+        return jpg
+
+
 def _store_live_jpeg(jpg: bytes) -> None:
     global _last_raw, _last_raw_at, _preview, _preview_at, _raw_seq, _sane_tick
     global _last_raw_glare, _stream_tick
@@ -9290,6 +9337,7 @@ def _store_live_jpeg(jpg: bytes) -> None:
         return
     # Mild digital zoom-out/in so Live + detect share the same FOV.
     jpg = _maybe_zoom_jpeg(jpg)
+    jpg = _clean_shadow_purple_jpeg(jpg)
     _last_raw_glare = 0.0
     now = time.monotonic()
     with _frame_cond:
@@ -9495,7 +9543,6 @@ def stream_worker():
     grab.join()
 
 
-@app.get('/')
 def root():
     payload = _public_metrics()
     return {
@@ -9524,7 +9571,6 @@ _NO_STORE = {
 }
 
 
-@app.get('/metrics')
 def get_metrics():
     return JSONResponse(_public_metrics(), headers=_NO_STORE)
 
@@ -9882,10 +9928,8 @@ def _gate_cue_dict() -> dict:
     }
 
 
-@app.get('/api/gate-cue')
 def api_gate_cue():
     """JSON Clean/Crack flags for DevKit — fixed Content-Length (no chunked empty body)."""
-    from fastapi.responses import Response
     import json as _json
     body = _json.dumps(_gate_cue_dict(), separators=(',', ':'))
     raw = body.encode('utf-8')
@@ -9900,13 +9944,11 @@ def api_gate_cue():
     )
 
 
-@app.get('/api/gate-flags')
 def api_gate_flags():
     """Plain-text GATE flags for no-PSRAM DevKit (fixed tiny body, easy parse).
 
     Format: C<0|1>R<0|1>E<0|1>W<0|1>\\n  e.g. C1R0E1W1
     """
-    from fastapi.responses import Response
     d = _gate_cue_dict()
     # C=clean R=reject E=eggSeen W=weighArm D=dirty (reject subtype)
     body = 'C%dR%dE%dW%dD%dN%d\n' % (
@@ -10002,16 +10044,14 @@ def _force_gate_cue(side: str = 'clean', sec: float = 20.0) -> dict:
     }
 
 
-@app.api_route('/api/gate-force', methods=['GET', 'POST'])
-def api_gate_force(request: Request, side: str = 'clean', sec: float = 20.0):
+def api_gate_force(request=None, side: str = 'clean', sec: float = 20.0):
     """This PC only: force Clean/Crack GATE cues so DevKit can be tested without an egg."""
     if not _direct_lan_control(request) and not _device_token_ok(request):
         return JSONResponse({'error': 'private LAN only'}, status_code=403)
     return _force_gate_cue(side, sec)
 
 
-@app.api_route('/api/status', methods=['GET', 'POST'])
-async def api_status(request: Request):
+async def api_status(request=None):
     # GET must stay lightweight (live-status + gate cues). POST is the
     # DevKit/CAM heartbeat and may do more work off the event loop.
     if request.method == 'POST':
@@ -10059,8 +10099,7 @@ async def api_status(request: Request):
     return await asyncio.to_thread(_fast_get_status)
 
 
-@app.api_route('/api/inspect', methods=['GET', 'POST'])
-async def api_inspect(request: Request):
+async def api_inspect(request=None):
     """ESP32 calls POST when the IR has stopped an egg, then GET until ready."""
     try:
         return _api_inspect(request.method)
@@ -10134,8 +10173,7 @@ def _api_inspect(method: str = 'GET'):
         }
 
 
-@app.api_route('/status', methods=['GET', 'POST'])
-async def get_status(request: Request):
+async def get_status(request=None):
     if request.method == 'POST':
         try:
             body = await request.json()
@@ -10157,12 +10195,10 @@ async def get_status(request: Request):
     }
 
 
-@app.get('/debug')
 def get_debug_info():
     return {'metrics': metrics, 'debug': debug_info}
 
 
-@app.get('/records')
 def get_records():
     """Return the last MAX_RECORDS confirmed detections in reverse-chronological
     order (newest first), skipping 'Empty Model' and low-confidence frames."""
@@ -10269,8 +10305,7 @@ def _merge_detection_rows(incoming: list) -> int:
     return added
 
 
-@app.post('/records/restore')
-async def restore_records(request: Request):
+async def restore_records(request=None):
     """Rehydrate Live Egg Records after hard refresh / backend restart."""
     try:
         body = await request.json()
@@ -10290,8 +10325,7 @@ async def restore_records(request: Request):
     }
 
 
-@app.post('/api/egg-records')
-async def api_egg_records(request: Request):
+async def api_egg_records(request=None):
     """Save one egg to Firestore egg_readings (no SQLite)."""
     try:
         body = await request.json()
@@ -10301,7 +10335,6 @@ async def api_egg_records(request: Request):
     return JSONResponse(payload, status_code=code)
 
 
-@app.get('/health')
 async def get_health():
     # Stay on the event loop — never touch _public_metrics / threadpool.
     # A hung sync /health + /stream workers wedged the whole farm under tunnel load.
@@ -10326,7 +10359,7 @@ async def get_health():
         'hardwareOnline': hw,
         'frameLive': frame_live,
         'frameAgeMs': int(round(min(frame_age, 999.0) * 1000)),
-        'sensor': dict(_cam_sensor_info),
+        'sensor': _health_dict_sensor(),
         'modelsReady': _quality_models_ready(),
         'status': (
             'Running'
@@ -10334,6 +10367,55 @@ async def get_health():
             else 'Running — waiting for ESP32-CAM'
         ),
     }
+
+
+_cam_sensor_poll_at = 0.0
+_cam_sensor_polling = False
+
+
+def _refresh_lan_sensor_async() -> None:
+    """Populate _cam_sensor_info from the LAN CAM :82/sensor when heartbeat is paused."""
+    global _cam_sensor_poll_at, _cam_sensor_polling
+    now = time.monotonic()
+    if _cam_sensor_polling or (now - _cam_sensor_poll_at) < 15.0:
+        return
+    _cam_sensor_poll_at = now
+    _cam_sensor_polling = True
+
+    def _run():
+        global _cam_sensor_info, _cam_sensor_polling
+        try:
+            for u in _cam_aec_urls():
+                base = u.rsplit('/', 1)[0]
+                try:
+                    r = requests.get(f'{base}/sensor', timeout=2.0)
+                    if r.status_code == 200:
+                        data = r.json()
+                        if isinstance(data, dict) and data.get('pid'):
+                            _cam_sensor_info = {
+                                'pid': str(data.get('pid')),
+                                'name': str(data.get('pidName') or data.get('name') or 'unknown'),
+                                'mode': str(data.get('mode') or ''),
+                                'profile': str(data.get('profile') or ''),
+                                'frame': str(data.get('actualFrame') or data.get('frame') or ''),
+                                'hwQ': data.get('hwQ'),
+                                'hwJpeg': data.get('hwJpeg'),
+                                'encFps': data.get('encFps'),
+                                'gainCeilingX': data.get('gainCeilingX'),
+                            }
+                            break
+                except Exception:
+                    pass
+        finally:
+            _cam_sensor_polling = False
+
+    threading.Thread(target=_run, name='cam-sensor-sync', daemon=True).start()
+
+
+def _health_dict_sensor() -> dict:
+    if not _cam_sensor_info or (time.monotonic() - _cam_sensor_poll_at) >= 15.0:
+        _refresh_lan_sensor_async()
+    return dict(_cam_sensor_info)
 
 
 def _jpeg_response(data: bytes):
@@ -10563,8 +10645,6 @@ def _latest_view_jpeg(
     return _placeholder_jpeg(), 'wait', age_ms
 
 
-@app.get('/live.jpg')
-@app.get('/live.jpgg')
 async def live_jpg():
     # Async + zero OpenCV on this path so tunnel polls cannot wedge uvicorn.
     data, kind, age_ms = _latest_view_jpeg()
@@ -10577,15 +10657,12 @@ async def live_jpg():
             'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
             'Pragma': 'no-cache',
             'Expires': '0',
-            # Drop idle tunnel sockets quickly so CF cannot pin the origin.
-            'Connection': 'close',
             'X-Egg-Frame': kind,
             'X-Frame-Age-Ms': str(age_ms),
         },
     )
 
 
-@app.get('/train-live.jpg')
 async def train_live_jpg():
     """Train-snap preview: raw stream only (no detection overlay)."""
     data, kind, age_ms = _train_view_jpeg()
@@ -10605,7 +10682,6 @@ async def train_live_jpg():
     )
 
 
-@app.get('/api/detection-snapshots')
 def detection_snapshots_list():
     """List per-egg detection evidence JPEGs (tracker + class)."""
     SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -10659,7 +10735,6 @@ def _safe_evidence_path(name: str) -> Path | None:
     return path if path.is_file() else None
 
 
-@app.get('/latest-evidence.jpg')
 def latest_evidence_jpg():
     """Latest detection evidence / preview still for the local snapshots page."""
     path = SNAPSHOT_DIR / 'latest.jpg'
@@ -10678,7 +10753,6 @@ def latest_evidence_jpg():
     )
 
 
-@app.get('/evidence/{name}')
 def detection_evidence_file(name: str):
     """Serve one per-egg evidence JPEG for the localhost snapshots page."""
     path = _safe_evidence_path(name)
@@ -10920,8 +10994,6 @@ setInterval(refresh, 2000);
 """
 
 
-@app.get('/snapshots')
-@app.get('/egg-evidence')
 def egg_evidence_page():
     """Separate localhost gallery for per-egg detection evidence (not the app UI)."""
     return HTMLResponse(
@@ -11150,8 +11222,7 @@ def _safe_stream_snap_path(label: str, name: str) -> Path | None:
     return path if path.is_file() else None
 
 
-@app.api_route('/api/stream-snap', methods=['GET', 'POST'])
-def stream_snap_capture(request: Request):
+def stream_snap_capture(request=None):
     """Snap stream frame; save under data/stream_snaps/<label>/.
 
     Query:
@@ -11172,8 +11243,7 @@ def stream_snap_capture(request: Request):
     return JSONResponse(meta)
 
 
-@app.get('/api/stream-snaps')
-def stream_snaps_list(request: Request):
+def stream_snaps_list(request=None):
     """List recent exact-stream training snaps."""
     try:
         limit = int(request.query_params.get('limit') or 60)
@@ -11182,7 +11252,6 @@ def stream_snaps_list(request: Request):
     return _list_stream_snaps(limit)
 
 
-@app.get('/stream-snap/{label}/{name}')
 def stream_snap_file(label: str, name: str):
     """Serve one saved stream training snap."""
     path = _safe_stream_snap_path(label, name)
@@ -11495,8 +11564,6 @@ setInterval(refreshList, 4000);
 """
 
 
-@app.get('/train-snap')
-@app.get('/capture')
 def train_snap_page():
     """Localhost UI: snap exact live stream frames for crack/clean/dirty training."""
     return HTMLResponse(
@@ -11536,6 +11603,11 @@ def _pick_live_stream_jpeg(raw: bytes, raw_seq: int, raw_at: float):
         and painted_age <= (raw_age + 0.12)
     ):
         return painted, int(painted_seq or raw_seq)
+    # In raw pass-through mode, send the untouched high-quality OV5640 JPEG directly
+    # with zero extra thread hop or re-encoding lag.
+    if LIVE_RAW_ONLY and not LIVE_SHELL_DETAIL and not LIVE_FOLLOW_EGG:
+        if raw and raw[:2] == b'\xff\xd8' and raw_age <= 2.0:
+            return raw, int(raw_seq)
     if motion and motion[:2] == b'\xff\xd8' and motion_age <= 1.5:
         return motion, int(motion_seq or raw_seq)
     if raw and raw[:2] == b'\xff\xd8' and raw_age <= 2.0:
@@ -11544,13 +11616,13 @@ def _pick_live_stream_jpeg(raw: bytes, raw_seq: int, raw_at: float):
 
 
 def _mjpeg_parts():
-    """Yield multipart MJPEG parts — latest frame only (~10 FPS), no backlog."""
+    """Yield multipart MJPEG parts — latest frame only (up to ~33 FPS), no backlog."""
     seen_seq = -1
     seen_tick = -1
     last_yield = 0.0
-    # Cap browser push so clients never buffer a queue of old JPEGs (tunnel lag).
-    min_gap = float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.12'))
-    min_gap = max(0.08, min(0.30, min_gap))
+    # Smooth ~30 FPS push while dropping intermediates so clients never queue stale frames.
+    min_gap = float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.03'))
+    min_gap = max(0.025, min(0.25, min_gap))
     while True:
         with _frame_cond:
             if _raw_seq == seen_seq and _stream_tick == seen_tick:
@@ -11584,7 +11656,6 @@ def _mjpeg_parts():
         yield header + data + b'\r\n'
 
 
-@app.get('/live.mjpeg')
 async def live_mjpeg():
     """Continuous MJPEG — browser <img> paints every CAM push (follows hand motion)."""
     return StreamingResponse(
@@ -11600,8 +11671,7 @@ async def live_mjpeg():
     )
 
 
-@app.get('/stream')
-async def proxy_stream(request: Request):
+async def proxy_stream(request=None):
     """MJPEG stream — same push path as /live.mjpeg."""
     return StreamingResponse(
         _mjpeg_parts(),
@@ -11727,7 +11797,6 @@ def _live_status_dict() -> dict:
     }
 
 
-@app.get('/live-status')
 async def live_status():
     """Fast HUD for Flutter /watch — stay on the event loop (never block threadpool)."""
     return JSONResponse(_live_status_dict(), headers=_NO_STORE)
@@ -11829,9 +11898,6 @@ hudTick();
 </html>"""
 
 
-@app.get('/watch')
-@app.get('/live')
-@app.get('/camera')
 def live_watch():
     return HTMLResponse(
         content=_WATCH_PAGE_HTML,
@@ -11846,22 +11912,68 @@ def live_watch():
     )
 
 
-@app.post('/reset')
+def api_antibanding(v: str = '60'):
+    """Proxy antibanding (flicker line filter) requests to the ESP32-CAM."""
+    target_urls = _cam_aec_urls()
+    for u in target_urls:
+        base = u.rsplit('/', 1)[0]
+        try:
+            r = requests.get(f'{base}/antibanding?v={v}', timeout=2.5)
+            if r.status_code == 200:
+                try:
+                    return JSONResponse(content=r.json(), headers={'Access-Control-Allow-Origin': '*'})
+                except Exception:
+                    return Response(content=r.content, media_type=r.headers.get('content-type', 'application/json'), headers={'Access-Control-Allow-Origin': '*'})
+        except Exception:
+            pass
+    return JSONResponse(content={'antibanding': v, 'status': 'queued'}, headers={'Access-Control-Allow-Origin': '*'})
+
+
+def api_sensor_telemetry():
+    """Proxy sensor telemetry requests to the ESP32-CAM."""
+    target_urls = _cam_aec_urls()
+    for u in target_urls:
+        base = u.rsplit('/', 1)[0]
+        try:
+            r = requests.get(f'{base}/sensor', timeout=2.5)
+            if r.status_code == 200:
+                try:
+                    return JSONResponse(content=r.json(), headers={'Access-Control-Allow-Origin': '*'})
+                except Exception:
+                    return Response(content=r.content, media_type='application/json', headers={'Access-Control-Allow-Origin': '*'})
+        except Exception:
+            pass
+    return JSONResponse(content=_cam_sensor_info or {'status': 'standby', 'antibanding': '60Hz'}, headers={'Access-Control-Allow-Origin': '*'})
+
+
+def api_aec_proxy(v: str = 'auto', anti: str = None):
+    """Proxy AEC exposure or auto commands to ESP32-CAM."""
+    target_urls = _cam_aec_urls()
+    query = f'v={v}'
+    if anti:
+        query += f'&anti={anti}'
+    for u in target_urls:
+        base = u.rsplit('/', 1)[0]
+        try:
+            r = requests.get(f'{base}/aec?{query}', timeout=2.5)
+            if r.status_code == 200:
+                return Response(content=r.content, media_type='text/plain', headers={'Access-Control-Allow-Origin': '*'})
+        except Exception:
+            pass
+    return Response(content=f'aec={v}', media_type='text/plain', headers={'Access-Control-Allow-Origin': '*'})
+
+
 def reset_metrics():
     """Zero today's live counters and delete today's Firestore egg_readings."""
     return _reset_metrics_dict()
 
 
-@app.get('/api/ping')
-@app.get('/ping')
 def api_ping():
     """Tiny reachability check for ESP32 (fixes false http=-1 when backend was down)."""
     return {'ok': True, 't': time.time()}
 
 
-@app.post('/frame')
-@app.post('/api/frame')
-async def receive_frame(request: Request):
+async def receive_frame(request=None):
     """ESP32-CAM pushes JPEG here. Store immediately — no per-frame thread lag."""
     data = await request.body()
     if len(data) < 200 or data[:2] != b'\xff\xd8':
@@ -12110,8 +12222,7 @@ def _reset_metrics_dict() -> dict:
     return {'reset': True, 'firestoreDeleted': deleted}
 
 
-@app.post('/weight')
-async def receive_weight(request: Request):
+async def receive_weight(request=None):
     """
     Accept a weight reading from an external scale (e.g. Arduino + load cell).
     Live UI updates always. Simulated/uncalibrated values are labeled.
@@ -12151,7 +12262,6 @@ def ensure_background_thread():
     threading.Thread(target=_egg_sync_loop, daemon=True).start()
 
 
-@app.on_event('startup')
 def _on_startup():
     global labels
     classify_on = os.environ.get('CLASSIFY_ENABLED', '1').strip().lower() not in (
@@ -12221,8 +12331,7 @@ def _on_startup():
     ensure_background_thread()
 
 
-@app.put('/farm/snapshot')
-async def farm_snapshot_put(request: Request):
+async def farm_snapshot_put(request=None):
     """Shared farm ledger so seller sales update admin inventory/sales."""
     user = get_user_from_authorization(request.headers.get('authorization'))
     if user is None:
@@ -12243,8 +12352,7 @@ async def farm_snapshot_put(request: Request):
     return {'ok': True, 'snapshot': merged}
 
 
-@app.get('/farm/snapshot')
-async def farm_snapshot_get(request: Request):
+async def farm_snapshot_get(request=None):
     user = get_user_from_authorization(request.headers.get('authorization'))
     if user is None:
         return JSONResponse(
@@ -12260,7 +12368,6 @@ async def farm_snapshot_get(request: Request):
 _RELEASES_DIR = Path(__file__).resolve().parent.parent / 'releases'
 
 
-@app.get('/downloads/version.json')
 async def downloads_version_json():
     path = _RELEASES_DIR / 'version.json'
     if not path.is_file():
@@ -12272,7 +12379,6 @@ async def downloads_version_json():
     )
 
 
-@app.get('/downloads/smartsort.apk')
 async def downloads_smartsort_apk():
     path = _RELEASES_DIR / 'smartsort.apk'
     if not path.is_file():
@@ -12288,8 +12394,6 @@ async def downloads_smartsort_apk():
     )
 
 
-@app.get('/downloads')
-@app.get('/downloads/')
 async def downloads_index():
     version_path = _RELEASES_DIR / 'version.json'
     meta = {}
@@ -12316,8 +12420,6 @@ async def downloads_index():
     return HTMLResponse(html, headers={'Cache-Control': 'no-store'})
 
 
-# Auth stays on Flask; mount last so FastAPI live routes win.
-app.mount('/auth', WSGIMiddleware(_PrependAuthPath(_auth_flask)))
 
 
 def _front_health_bytes() -> bytes:
@@ -12335,7 +12437,7 @@ def _front_health_bytes() -> bytes:
         'hardwareOnline': _hardware_online(),
         'frameLive': cam,
         'frameAgeMs': int(round(min(frame_age, 99.0) * 1000)),
-        'sensor': dict(_cam_sensor_info),
+        'sensor': _health_dict_sensor(),
         'modelsReady': _quality_models_ready(),
         'status': (
             'Running'
@@ -12346,18 +12448,10 @@ def _front_health_bytes() -> bytes:
     return json.dumps(payload).encode('utf-8')
 
 
-def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int) -> None:
-    """Threaded :public_port so cloudflared backpressure cannot freeze uvicorn.
-
-    Proven: with cloudflared stopped, asyncio /live.jpg was 2–7ms; with it up,
-    the same loop stalled for seconds because slow CF socket writes blocked
-    the single event loop. Live + CAM push run in their own threads here.
-    """
+def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
+    """Pure Python ThreadingHTTPServer on :public_port (no FastAPI / no uvicorn)."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    from urllib import error as urlerror
-    from urllib import request as urlrequest
-
-    inner = f'http://127.0.0.1:{inner_port}'
+    from urllib.parse import parse_qs, urlparse
 
     class FrontHandler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -12432,9 +12526,37 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                         break
                     self.wfile.write(chunk)
 
+        def _send_json(self, code: int, obj, extra_headers: dict[str, str] | None = None) -> None:
+            hdrs = {
+                'Content-Type': 'application/json',
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Private-Network': 'true',
+                'Cache-Control': 'no-store',
+                'Connection': 'close',
+            }
+            if extra_headers:
+                hdrs.update(extra_headers)
+            body = json.dumps(obj, separators=(',', ':')).encode('utf-8')
+            self._send(code, body, hdrs)
+
+        def _read_json_body(self, max_bytes: int = 2_000_000):
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                length = 0
+            length = max(0, min(length, max_bytes))
+            raw_b = self.rfile.read(length) if length else b''
+            if not raw_b:
+                return {}
+            try:
+                return json.loads(raw_b.decode('utf-8', errors='ignore'))
+            except Exception:
+                return None
+
         def do_OPTIONS(self):  # noqa: N802
             self._send(204, b'', {
                 'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Private-Network': 'true',
                 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS,PUT,PATCH,DELETE',
                 'Access-Control-Allow-Headers': '*',
             })
@@ -12521,12 +12643,17 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 self._serve_auth()
                 return
             if path in ('/live.jpg', '/live.jpgg'):
+                try:
+                    self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
                 data, kind, age_ms = _latest_view_jpeg()
                 self._send(200, data, {
                     'Content-Type': 'image/jpeg',
                     'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Private-Network': 'true',
                     'Access-Control-Expose-Headers': 'X-Egg-Frame, X-Frame-Age-Ms',
-                    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+                    'Cache-Control': 'no-store, no-cache, no-transform, must-revalidate, max-age=0',
                     'X-Egg-Frame': kind,
                     'X-Frame-Age-Ms': str(age_ms),
                 })
@@ -12536,22 +12663,28 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 self._send(200, data, {
                     'Content-Type': 'image/jpeg',
                     'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Private-Network': 'true',
                     'Access-Control-Expose-Headers': 'X-Egg-Frame, X-Frame-Age-Ms',
-                    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+                    'Cache-Control': 'no-store, no-cache, no-transform, must-revalidate, max-age=0',
                     'X-Egg-Frame': kind,
                     'X-Frame-Age-Ms': str(age_ms),
                 })
                 return
             if path in ('/live.mjpeg', '/stream'):
-                # Push MJPEG on the front door — no uvicorn hop, follows hand motion.
+                # Push MJPEG on the front door — TCP_NODELAY eliminates Windows Nagle lag.
                 try:
+                    try:
+                        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
                     self.send_response(200)
                     self.send_header(
                         'Content-Type',
                         'multipart/x-mixed-replace; boundary=egglive',
                     )
-                    self.send_header('Cache-Control', 'no-store, no-cache, max-age=0')
+                    self.send_header('Cache-Control', 'no-store, no-cache, no-transform, max-age=0')
                     self.send_header('Access-Control-Allow-Origin', '*')
+                    self.send_header('Access-Control-Allow-Private-Network', 'true')
                     self.send_header('Connection', 'keep-alive')
                     self.send_header('X-Accel-Buffering', 'no')
                     self.end_headers()
@@ -12559,26 +12692,57 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                     # that wedged the front door and collapsed Live Camera).
                     seen_seq = -1
                     seen_tick = -1
+                    last_send = 0.0
+                    is_lan = self._direct_lan()
+                    min_gap = max(
+                        0.020 if is_lan else 0.045,
+                        min(0.20, float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.025' if is_lan else '0.05'))),
+                    )
                     while True:
                         with _frame_cond:
                             if (
                                 int(_raw_seq) == seen_seq
                                 and int(_stream_tick) == seen_tick
                             ):
-                                _frame_cond.wait(timeout=0.05)
+                                _frame_cond.wait(timeout=0.020)
                             seq = int(_raw_seq)
                             tick = int(_stream_tick)
                             raw = _last_raw
                             raw_at = _last_raw_at
                         if seq == seen_seq and tick == seen_tick:
                             continue
+                        now = time.monotonic()
+                        if last_send and (now - last_send) < min_gap:
+                            continue
                         data, out_seq = _pick_live_stream_jpeg(raw, seq, raw_at)
                         if not data or data[:2] != b'\xff\xd8':
                             seen_seq = seq
                             seen_tick = tick
                             continue
+                        # For remote Cloudflare tunnel viewers, compact >12KB JPEGs to crisp
+                        # 640x480 Q80 (~8KB) so 15+ FPS fits inside ~100KB/s ISP upload speed
+                        # with zero queue lag (localhost/LAN & AI keep full untouched SVGA!).
+                        if not is_lan and len(data) > 12500:
+                            try:
+                                fr_t = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                                if fr_t is not None and fr_t.size > 0:
+                                    th, tw = fr_t.shape[:2]
+                                    if tw > 640:
+                                        fr_t = cv2.resize(
+                                            fr_t,
+                                            (640, max(1, int(round(th * 640.0 / tw)))),
+                                            interpolation=cv2.INTER_AREA,
+                                        )
+                                    ok_t, buf_t = cv2.imencode(
+                                        '.jpg', fr_t, [int(cv2.IMWRITE_JPEG_QUALITY), 80],
+                                    )
+                                    if ok_t:
+                                        data = buf_t.tobytes()
+                            except Exception:
+                                pass
                         seen_seq = max(seq, int(out_seq))
                         seen_tick = tick
+                        last_send = now
                         part = (
                             b'--egglive\r\n'
                             b'Content-Type: image/jpeg\r\n'
@@ -12595,6 +12759,7 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 self._send(200, body, {
                     'Content-Type': 'application/json',
                     'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Private-Network': 'true',
                     'Cache-Control': 'no-store',
                 })
                 return
@@ -12923,10 +13088,209 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                     'Cache-Control': 'no-store',
                 })
                 return
+            if path in ('/api/status', '/status'):
+                if not self._device_or_session():
+                    self._send_json(401, {'error': 'Authentication required', 'code': 'unauthorized'})
+                    return
+                try:
+                    cue = _gate_cue_dict()
+                    live = _live_status_dict()
+                    payload = {
+                        'ok': True,
+                        'connected': live.get('connected'),
+                        'hardwareOnline': live.get('hardwareOnline'),
+                        'status': live.get('label') or metrics.get('status'),
+                        'lastLabel': live.get('label'),
+                        'lastConfidence': live.get('confidence', 0),
+                        'goodEggs': int(metrics.get('goodEggs') or 0),
+                        'crackedEggs': int(metrics.get('crackedEggs') or 0),
+                        'dirtyEggs': int(metrics.get('dirtyEggs') or 0),
+                        'lastWeightGrams': metrics.get('lastWeightGrams', 0),
+                        'lastSizeClass': metrics.get('lastSizeClass', 'N/A'),
+                        'scanning': bool(live.get('scanning') or cue.get('scanning')),
+                        'eggSeen': bool(live.get('eggSeen') or cue.get('eggSeen') or _egg_in_view),
+                        'cameraConnected': live.get('cameraConnected'),
+                        'frameAgeMs': live.get('frameAgeMs', 9999),
+                        'cleanEgg': bool(cue.get('cleanEgg')),
+                        'rejectEgg': bool(cue.get('rejectEgg')),
+                        'dirtyEgg': bool(cue.get('dirtyEgg')),
+                        'weighArm': bool(cue.get('weighArm')),
+                        'gateSeq': int(cue.get('gateSeq') or 0),
+                    }
+                except Exception as exc:
+                    payload = {'ok': False, 'error': str(exc)[:120]}
+                self._send_json(200, payload)
+                return
+            if path == '/api/inspect':
+                if not self._device_or_session():
+                    self._send_json(401, {'error': 'Device or session auth required for inspect', 'code': 'unauthorized'})
+                    return
+                try:
+                    payload = _api_inspect('GET')
+                except Exception:
+                    payload = {'ok': True, 'ready': False, 'reject': False, 'label': '', 'eggSeen': False}
+                self._send_json(200, payload)
+                return
+            if path == '/api/detection-snapshots':
+                try:
+                    self._send_json(200, detection_snapshots_list())
+                except Exception as exc:
+                    self._send_json(500, {'ok': False, 'error': str(exc)[:120]})
+                return
+            if path == '/latest-evidence.jpg':
+                ev_path = SNAPSHOT_DIR / 'latest.jpg'
+                if not ev_path.is_file():
+                    self._send_json(404, {'ok': False, 'error': 'No evidence snapshot yet'})
+                    return
+                self._send(200, ev_path.read_bytes(), {
+                    'Content-Type': 'image/jpeg',
+                    'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': 'no-store',
+                    'Connection': 'close',
+                })
+                return
+            if path.startswith('/evidence/'):
+                ev_name = path[len('/evidence/'):]
+                ev_path = _safe_evidence_path(ev_name)
+                if ev_path is None:
+                    self._send_json(404, {'ok': False, 'error': 'Evidence not found'})
+                    return
+                media = 'application/json' if ev_path.suffix.lower() == '.json' else 'image/jpeg'
+                self._send(200, ev_path.read_bytes(), {
+                    'Content-Type': media,
+                    'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': 'public, max-age=120',
+                    'Content-Disposition': f'inline; filename="{ev_path.name}"',
+                    'Connection': 'close',
+                })
+                return
+            if path in ('/antibanding', '/api/cam/antibanding'):
+                qs = parse_qs(urlparse(self.path or '').query)
+                v = (qs.get('v') or ['60'])[0]
+                for u in _cam_aec_urls():
+                    base = u.rsplit('/', 1)[0]
+                    try:
+                        r = requests.get(f'{base}/antibanding?v={v}', timeout=2.5)
+                        if r.status_code == 200:
+                            self._send(200, r.content, {
+                                'Content-Type': r.headers.get('content-type', 'application/json'),
+                                'Access-Control-Allow-Origin': '*',
+                                'Cache-Control': 'no-store',
+                            })
+                            return
+                    except Exception:
+                        pass
+                self._send_json(200, {'antibanding': v, 'status': 'queued'})
+                return
+            if path in ('/sensor', '/api/cam/sensor'):
+                for u in _cam_aec_urls():
+                    base = u.rsplit('/', 1)[0]
+                    try:
+                        r = requests.get(f'{base}/sensor', timeout=2.5)
+                        if r.status_code == 200:
+                            try:
+                                d = r.json()
+                                if isinstance(d, dict) and d.get('pid'):
+                                    _cam_sensor_info.update({
+                                        'pid': str(d.get('pid')),
+                                        'name': str(d.get('pidName') or d.get('name') or 'unknown'),
+                                        'mode': str(d.get('mode') or ''),
+                                        'profile': str(d.get('profile') or ''),
+                                        'frame': str(d.get('actualFrame') or d.get('frame') or ''),
+                                        'hwQ': d.get('hwQ'),
+                                        'hwJpeg': d.get('hwJpeg'),
+                                        'encFps': d.get('encFps'),
+                                        'gainCeilingX': d.get('gainCeilingX'),
+                                    })
+                            except Exception:
+                                pass
+                            self._send(200, r.content, {
+                                'Content-Type': 'application/json',
+                                'Access-Control-Allow-Origin': '*',
+                                'Cache-Control': 'no-store',
+                            })
+                            return
+                    except Exception:
+                        pass
+                self._send_json(200, _cam_sensor_info or {'status': 'standby', 'antibanding': 'off'})
+                return
+            if path in ('/res', '/api/cam/res'):
+                qs = parse_qs(urlparse(self.path or '').query)
+                v = (qs.get('v') or [''])[0]
+                qstr = f'?v={v}' if v else ''
+                for u in _cam_aec_urls():
+                    base = u.rsplit('/', 1)[0]
+                    try:
+                        r = requests.get(f'{base}/res{qstr}', timeout=10.0)
+                        if r.status_code == 200:
+                            self._send(200, r.content, {
+                                'Content-Type': 'application/json',
+                                'Access-Control-Allow-Origin': '*',
+                                'Cache-Control': 'no-store',
+                            })
+                            return
+                    except Exception:
+                        pass
+                self._send_json(503, {'ok': False, 'error': 'camera unreachable'})
+                return
+            if path in ('/tune', '/api/cam/tune'):
+                raw_q = urlparse(self.path or '').query
+                qstr = f'?{raw_q}' if raw_q else ''
+                for u in _cam_aec_urls():
+                    base = u.rsplit('/', 1)[0]
+                    try:
+                        r = requests.get(f'{base}/tune{qstr}', timeout=4.0)
+                        if r.status_code == 200:
+                            self._send(200, r.content, {
+                                'Content-Type': 'application/json',
+                                'Access-Control-Allow-Origin': '*',
+                                'Cache-Control': 'no-store',
+                            })
+                            return
+                    except Exception:
+                        pass
+                self._send_json(503, {'ok': False, 'error': 'camera unreachable'})
+                return
+            if path in ('/aec', '/api/cam/aec'):
+                qs = parse_qs(urlparse(self.path or '').query)
+                v = (qs.get('v') or ['auto'])[0]
+                anti = (qs.get('anti') or [None])[0]
+                query = f'v={v}' + (f'&anti={anti}' if anti else '')
+                for u in _cam_aec_urls():
+                    base = u.rsplit('/', 1)[0]
+                    try:
+                        r = requests.get(f'{base}/aec?{query}', timeout=2.5)
+                        if r.status_code == 200:
+                            self._send(200, r.content, {
+                                'Content-Type': 'text/plain',
+                                'Access-Control-Allow-Origin': '*',
+                            })
+                            return
+                    except Exception:
+                        pass
+                self._send(200, f'aec={v}'.encode('utf-8'), {
+                    'Content-Type': 'text/plain',
+                    'Access-Control-Allow-Origin': '*',
+                })
+                return
+            if path == '/farm/snapshot':
+                user = get_user_from_authorization(self.headers.get('Authorization'))
+                if user is None:
+                    self._send_json(401, {'error': 'Sign in again.', 'code': 'unauthorized'})
+                    return
+                shared = get_shared_farm_snapshot(int(user['id']))
+                if shared is None:
+                    self._send_json(404, {'snapshot': None})
+                    return
+                self._send_json(200, {'snapshot': shared})
+                return
             # Host Flutter web on the tunnel so Live works when workers.dev is 1027.
             if self._try_serve_web_ui(path):
                 return
-            self._proxy()
+            if path in ('/', ''):
+                self._send_json(200, {'ok': True, 'service': 'egg-farm-origin'})
+                return
+            self._send_json(404, {'ok': False, 'error': 'not_found', 'path': path})
 
         def _try_serve_web_ui(self, path: str) -> bool:
             root = _WEB_ROOT
@@ -13032,6 +13396,10 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                 })
                 return
             if path in ('/api/frame', '/frame'):
+                try:
+                    self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
                 try:
                     length = int(self.headers.get('Content-Length') or 0)
                 except ValueError:
@@ -13202,107 +13570,103 @@ def _start_tunnel_front_door(public_host: str, public_port: int, inner_port: int
                     'Connection': 'close',
                 })
                 return
-            self._proxy()
+            if path == '/api/inspect':
+                if not self._device_or_session():
+                    self._send_json(401, {'error': 'Device or session auth required for inspect', 'code': 'unauthorized'})
+                    return
+                self._read_json_body(64_000)
+                try:
+                    payload = _api_inspect('POST')
+                except Exception:
+                    payload = {'ok': True, 'ready': False, 'reject': False, 'label': '', 'eggSeen': False}
+                self._send_json(200, payload)
+                return
+            if path in ('/api/gate-force', '/gate-force'):
+                if not self._device_or_session() and not self._direct_lan():
+                    self._send_json(401, {'error': 'unauthorized'})
+                    return
+                self._read_json_body(4096)
+                qs = parse_qs(urlparse(self.path or '').query)
+                side = (qs.get('side') or ['clean'])[0]
+                try:
+                    sec = float((qs.get('sec') or ['20'])[0])
+                except ValueError:
+                    sec = 20.0
+                self._send_json(200, _force_gate_cue(side, sec))
+                return
+            if path == '/api/egg-records':
+                if get_user_from_authorization(self.headers.get('Authorization')) is None:
+                    self._send_json(401, {'error': 'Authentication required', 'code': 'unauthorized'})
+                    return
+                parsed = self._read_json_body(256_000)
+                payload, code = ingest_body(parsed if isinstance(parsed, dict) else {})
+                self._send_json(code, payload)
+                return
+            if path == '/reset':
+                user = get_user_from_authorization(self.headers.get('Authorization'))
+                if user is None:
+                    self._send_json(401, {'error': 'Authentication required', 'code': 'unauthorized'})
+                    return
+                role = user.get('role') if isinstance(user, dict) else getattr(user, 'role', None)
+                if role != 'admin':
+                    self._send_json(403, {'error': 'Admin role required', 'code': 'forbidden'})
+                    return
+                self._read_json_body(4096)
+                self._send_json(200, _reset_metrics_dict())
+                return
+            self._send_json(404, {'ok': False, 'error': 'not_found', 'path': path})
 
         def do_PUT(self):  # noqa: N802
-            if (self.path or '/').split('?', 1)[0].startswith('/auth'):
+            path = (self.path or '/').split('?', 1)[0]
+            if path.startswith('/auth'):
                 self._serve_auth()
                 return
-            self._proxy()
+            if path == '/farm/snapshot':
+                user = get_user_from_authorization(self.headers.get('Authorization'))
+                if user is None:
+                    self._send_json(401, {'error': 'Sign in again.', 'code': 'unauthorized'})
+                    return
+                payload = self._read_json_body(2_000_000)
+                if not isinstance(payload, dict):
+                    self._send_json(400, {'error': 'Invalid farm snapshot.', 'code': 'invalid_request'})
+                    return
+                merged = put_shared_farm_snapshot(int(user['id']), payload)
+                self._send_json(200, {'ok': True, 'snapshot': merged})
+                return
+            self._send_json(404, {'ok': False, 'error': 'not_found', 'path': path})
 
         def do_PATCH(self):  # noqa: N802
             if (self.path or '/').split('?', 1)[0].startswith('/auth'):
                 self._serve_auth()
                 return
-            self._proxy()
+            self._send_json(404, {'ok': False, 'error': 'not_found'})
 
         def do_DELETE(self):  # noqa: N802
             if (self.path or '/').split('?', 1)[0].startswith('/auth'):
                 self._serve_auth()
                 return
-            self._proxy()
-
-        def _proxy(self) -> None:
-            path_only = (self.path or '/').split('?', 1)[0]
-            url = inner + (self.path or '/')
-            data = None
-            if self.command in ('POST', 'PUT', 'PATCH'):
-                try:
-                    length = int(self.headers.get('Content-Length') or 0)
-                except ValueError:
-                    length = 0
-                data = self.rfile.read(length) if length > 0 else None
-            headers = {
-                k: v for k, v in self.headers.items()
-                if k.lower() not in ('host', 'content-length', 'connection')
-            }
-            # Fresh TCP each time — keep-alive reuse hung under CAM flood.
-            headers['Connection'] = 'close'
-            req = urlrequest.Request(
-                url, data=data, headers=headers, method=self.command,
-            )
-            try:
-                # Auth/Firestore needs more headroom; live routes stay short.
-                timeout = 25 if path_only.startswith('/auth') else 8
-                with urlrequest.urlopen(req, timeout=timeout) as resp:
-                    payload = resp.read()
-                    self.send_response(resp.status)
-                    for key, val in resp.headers.items():
-                        if key.lower() in (
-                            'transfer-encoding', 'connection', 'content-length',
-                        ):
-                            continue
-                        self.send_header(key, val)
-                    self.send_header('Content-Length', str(len(payload)))
-                    self.end_headers()
-                    if self.command != 'HEAD':
-                        self.wfile.write(payload)
-            except urlerror.HTTPError as exc:
-                payload = exc.read() or b''
-                self.send_response(exc.code)
-                self.send_header('Content-Type', exc.headers.get(
-                    'Content-Type', 'text/plain',
-                ))
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                if payload and self.command != 'HEAD':
-                    self.wfile.write(payload)
-            except Exception:
-                self._send(502, b'origin', {'Content-Type': 'text/plain'})
+            self._send_json(404, {'ok': False, 'error': 'not_found'})
 
     httpd = ThreadingHTTPServer((public_host, public_port), FrontHandler)
     httpd.daemon_threads = True
     print(
-        f'[front] Cloudflare tunnel origin on {public_host}:{public_port} '
-        f'(private helper 127.0.0.1:{inner_port}; no public FastAPI docs)',
+        f'[front] Pure Python HTTP server on {public_host}:{public_port} (FastAPI/uvicorn removed)',
         flush=True,
     )
     httpd.serve_forever()
 
 
 if __name__ == '__main__':
-    import os
-    import socket
-    import uvicorn
-
     # Required on Windows so spawn children do not re-enter farm boot.
     mp.freeze_support()
 
-    # cloudflared → threaded :8000 front (live.jpg / api/frame) → uvicorn :8001
     port = int(os.environ.get('FARM_APP_PORT', '8000'))
     host = os.environ.get('FARM_APP_HOST', '0.0.0.0')
-    inner_port = int(os.environ.get('FARM_INNER_PORT', '8001'))
-    # ASCII-only boot lines: watchdog RedirectStandardOutput is cp1252 on Windows.
     print('Public UI+API    https://egg-farm.eggsorting.site', flush=True)
     print('Worker (backup)  https://egg-system.paghasianjustine.workers.dev', flush=True)
     print('Storage          Firebase Firestore only', flush=True)
-    print(
-        f'Tunnel origin   {host}:{port} threaded front -> 127.0.0.1:{inner_port}',
-        flush=True,
-    )
+    print(f'Server           {host}:{port} (ThreadingHTTPServer — no FastAPI/uvicorn)', flush=True)
 
-    # Launch TF sidecar WITHOUT waiting — bind :8000 immediately so bat/tunnel
-    # can proceed while YOLO + SavedModel load in the child process.
     _classify_boot = os.environ.get('CLASSIFY_ENABLED', '1').strip().lower() not in (
         '0', 'false', 'no',
     )
@@ -13313,48 +13677,20 @@ if __name__ == '__main__':
         )
         start_tf_sidecar(wait=False)
 
-    # Two backends split frame store vs classify (live.jpg ok, detect=0 forever).
-    for _probe_port in (port, inner_port):
-        _probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            _probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            _probe.bind(('127.0.0.1', _probe_port))
-        except OSError:
-            print(
-                f'[boot] port {_probe_port} already in use - another egg backend '
-                f'is running. Stop it first (one process only).',
-                flush=True,
-            )
-            raise SystemExit(2)
-        finally:
-            _probe.close()
+    _probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        _probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _probe.bind(('127.0.0.1', port))
+    except OSError:
+        print(
+            f'[boot] port {port} already in use - another egg backend '
+            f'is running. Stop it first (one process only).',
+            flush=True,
+        )
+        raise SystemExit(2)
+    finally:
+        _probe.close()
 
     _placeholder_jpeg()
-
-    def _run_inner() -> None:
-        # Pass the app object (not 'module:app' string) so CAM frames stored by
-        # the threaded front share the same _last_raw as classify_worker.
-        # String import loaded a second module copy → live.jpg worked, detect did not.
-        uvicorn.run(
-            app,
-            host='127.0.0.1',
-            port=inner_port,
-            reload=False,
-            log_level='warning',
-            access_log=False,
-            timeout_keep_alive=5,
-            limit_concurrency=64,
-        )
-
-    threading.Thread(target=_run_inner, name='uvicorn-inner', daemon=True).start()
-    for _ in range(200):
-        time.sleep(0.25)
-        try:
-            with socket.create_connection(('127.0.0.1', inner_port), timeout=0.3):
-                break
-        except OSError:
-            continue
-    else:
-        print('[front] ERROR: inner uvicorn not ready - refusing zombie front door', flush=True)
-        raise SystemExit(3)
-    _start_tunnel_front_door(host, port, inner_port)
+    _on_startup()
+    _start_tunnel_front_door(host, port)

@@ -2591,7 +2591,7 @@ class AppState extends ChangeNotifier {
   }
 
   int get totalInventoryUnits =>
-      inventoryItems.fold<int>(0, (sum, item) => sum + item.quantity);
+      inventoryItems.fold<int>(0, (int total, item) => total + item.quantity);
 
   int get lowStockCount => inventoryItems
       .where((item) => item.minThreshold > 0 && item.quantity <= item.minThreshold)
@@ -3300,10 +3300,6 @@ class AppState extends ChangeNotifier {
     }
     backendReachable = true;
     return true;
-  }
-
-  Future<void> _clearIotReadingsOnce() async {
-    // Retained as no-op: wiping Firestore from the client is an IDOR risk.
   }
 
   /// Farm login is separate from Firebase Auth. Ensure a Firebase session so

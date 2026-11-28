@@ -55,13 +55,15 @@ LABELS_PATH = Path(
 HOST = os.environ.get('EGG_QUALITY_RELAY_HOST', '127.0.0.1')
 PORT = int(os.environ.get('EGG_QUALITY_RELAY_PORT', '8090') or 8090)
 CONF_MIN = float(os.environ.get('EGG_QUALITY_CONF_MIN', '0.22') or 0.22)
-# Crack false-fires on clean shells are the #1 live bug — require a hotter
-# crack score than Clean/Dirty, and reject whole-egg-sized "crack" boxes.
-CRACK_CONF_MIN = float(os.environ.get('EGG_QUALITY_CRACK_CONF_MIN', '0.55') or 0.55)
-# Train boxes: clean/dirty ~0.85 image area, crack ~0.07. Anything this large
-# is a whole-egg detect mislabeled as crack → treat as clean.
-CRACK_MAX_AREA_FRAC = float(os.environ.get('EGG_QUALITY_CRACK_MAX_AREA', '0.22') or 0.22)
-CRACK_OVER_SURFACE = float(os.environ.get('EGG_QUALITY_CRACK_MARGIN', '12.0') or 12.0)
+# Crack threshold tuned for SVGA OV5640 live feed: catch localized cracks
+# (>=32%) without requiring Crack to outscore whole-egg Clean by +12%.
+CRACK_CONF_MIN = float(os.environ.get('EGG_QUALITY_CRACK_CONF_MIN', '0.32') or 0.32)
+# Only reject genuinely whole-frame/whole-egg mislabeled crack boxes (>=50% frame).
+CRACK_MAX_AREA_FRAC = float(os.environ.get('EGG_QUALITY_CRACK_MAX_AREA', '0.50') or 0.50)
+CRACK_OVER_SURFACE = float(os.environ.get('EGG_QUALITY_CRACK_MARGIN', '0.0'))
+DIRTY_CONF_MIN = float(os.environ.get('EGG_QUALITY_DIRTY_CONF_MIN', '0.28') or 0.28)
+# Dirty beats Clean if Dirty is solid (>=35%) and within this margin of Clean.
+DIRTY_VS_CLEAN_TOL = float(os.environ.get('EGG_QUALITY_DIRTY_CLEAN_TOL', '10.0'))
 IOU_NMS = float(os.environ.get('EGG_QUALITY_IOU', '0.45') or 0.45)
 MAX_DET = int(os.environ.get('EGG_QUALITY_MAX_DET', '5') or 5)
 IMGSZ = 640
@@ -167,9 +169,10 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thr: float) -> list[int]:
 
 
 def _crack_line_evidence(bgr: np.ndarray, box) -> bool:
-    """True when the crack box actually contains a dark linear fissure.
+    """True when a borderline crack box shows a dark linear fissure or contrast edge.
 
-    Stops clean shells (glare / pore / dirt speck) from locking Crack.
+    Used only for low-confidence cracks (<40%) so bright/slightly-soft SVGA
+    shells do not drop real cracks.
     """
     if bgr is None or getattr(bgr, 'size', 0) == 0 or box is None or len(box) < 4:
         return False
@@ -182,30 +185,29 @@ def _crack_line_evidence(bgr: np.ndarray, box) -> bool:
     roi = bgr[y1:y2, x1:x2]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (3, 3), 0)
-    # Dark lines on white shell.
-    edges = cv2.Canny(blur, 40, 120)
-    dark = (blur < max(40, int(np.percentile(blur, 25)))).astype(np.uint8) * 255
+    # Gentle edge + local dark-line check (works on brighter SVGA shells too).
+    edges = cv2.Canny(blur, 20, 75)
+    dark = (blur < max(45, int(np.percentile(blur, 35)))).astype(np.uint8) * 255
     mask = cv2.bitwise_and(edges, dark)
-    # Prefer elongated components (crack) over speckles.
     n_edge = float(np.count_nonzero(mask))
     area = float(mask.shape[0] * mask.shape[1]) + 1e-6
-    if n_edge / area < 0.01:
+    if n_edge / area < 0.004:
         return False
     ys, xs = np.where(mask > 0)
-    if len(xs) < 12:
+    if len(xs) < 6:
         return False
-    # Line-ish: variance dominated by one axis or PCA stretch.
     vx = float(np.var(xs.astype(np.float64)))
     vy = float(np.var(ys.astype(np.float64)))
     stretch = max(vx, vy) / (min(vx, vy) + 1e-6)
-    return stretch >= 2.2 or n_edge >= 40
+    return stretch >= 1.6 or n_edge >= 18
 
 
 def _sanitize_crack_det(bgr: np.ndarray, det: dict, src_w: int, src_h: int) -> dict | None:
-    """Drop / remake false Crack on clean eggs.
+    """Filter bogus whole-frame Crack detections without hiding real cracks.
 
-    Train prior: crack boxes are small (~7% area); clean/dirty are whole-egg
-    (~85% area). A whole-egg 'crack' is almost always a clean mislabel.
+    Localized cracks >= 40% trust the trained TFLite model directly.
+    Borderline cracks (CRACK_CONF_MIN..40%) require light edge evidence and are
+    dropped (not fabricated into fake 'clean' boxes) if they fail.
     """
     lab = str(det.get('label') or '').lower()
     if lab != 'crack':
@@ -217,23 +219,17 @@ def _sanitize_crack_det(bgr: np.ndarray, det: dict, src_w: int, src_h: int) -> d
     bw = max(0.0, float(box[2]) - float(box[0]))
     bh = max(0.0, float(box[3]) - float(box[1]))
     area_frac = (bw * bh) / max(1.0, float(src_w) * float(src_h))
-    # Whole-egg-sized crack → Clean (never reject a clean shell as Crack).
+    # Whole-frame-sized crack (>=50% of image) → drop as whole-egg mislabel.
     if area_frac >= CRACK_MAX_AREA_FRAC:
-        out = dict(det)
-        out['label'] = 'clean'
-        out['classId'] = _labels.index('clean') if 'clean' in _labels else 0
-        out['relabel'] = 'crack_large_box_to_clean'
-        return out
-    # Localized crack still needs a hot score + dark-line proof.
+        return None
     if conf01 < CRACK_CONF_MIN:
         return None
+    # Confident localized crack (>=40%): trust the trained model directly.
+    if conf01 >= 0.40:
+        return det
+    # Borderline crack (32%..40%): require light edge evidence; drop if absent.
     if not _crack_line_evidence(bgr, box):
-        out = dict(det)
-        out['label'] = 'clean'
-        out['classId'] = _labels.index('clean') if 'clean' in _labels else 0
-        out['confidence'] = max(float(det.get('confidence') or 0.0), 40.0)
-        out['relabel'] = 'crack_no_line_to_clean'
-        return out
+        return None
     return det
 
 
@@ -254,12 +250,14 @@ def _decode_yolo(out: np.ndarray, scale: float, pad_x: int, pad_y: int, src_w: i
     cls_scores = pred[:, 4:4 + nc]
     cls_ids = np.argmax(cls_scores, axis=1)
     confs = cls_scores[np.arange(len(cls_ids)), cls_ids]
-    # Per-class floor: crack starts higher so clean shells do not pass as Crack.
+    # Per-class floor: use CRACK_CONF_MIN directly (no hardcoded 0.45 choke).
     floors = np.full(len(confs), CONF_MIN, dtype=np.float64)
     for i, cid in enumerate(cls_ids):
         name = _labels[int(cid)] if 0 <= int(cid) < len(_labels) else ''
         if name == 'crack':
-            floors[i] = max(CONF_MIN, min(CRACK_CONF_MIN, 0.45))
+            floors[i] = max(CONF_MIN, CRACK_CONF_MIN)
+        elif name == 'dirty':
+            floors[i] = max(CONF_MIN, DIRTY_CONF_MIN)
     mask = confs >= floors
     if not np.any(mask):
         return []
@@ -491,29 +489,40 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
             'colorBgr': [int(c) for c in color],
         })
 
-    # Surface first (Clean/Dirty). Crack only wins when it clearly beats the
-    # surface score — stops clean shells with a weak crack fire from rejecting.
+    # Decision: localized crack wins when validated by _sanitize_crack_det;
+    # dirty beats clean when strong enough even if most of the shell looks white.
     clean_s = float(scores.get('clean') or 0.0)
     dirty_s = float(scores.get('dirty') or 0.0)
     crack_s = float(scores.get('crack') or 0.0)
-    surface = 'dirty' if dirty_s >= clean_s else 'clean'
-    surface_score = max(clean_s, dirty_s)
     conf_floor = CONF_MIN * 100.0 if CONF_MIN <= 1.0 else CONF_MIN
+    dirty_floor = max(conf_floor, DIRTY_CONF_MIN * 100.0)
     crack_floor = max(conf_floor, CRACK_CONF_MIN * 100.0)
+    dirty_wins_surface = (
+        dirty_s >= dirty_floor
+        and (dirty_s >= clean_s or (dirty_s >= 35.0 and dirty_s + DIRTY_VS_CLEAN_TOL >= clean_s))
+    )
+    surface = 'dirty' if dirty_wins_surface else 'clean'
+    surface_score = dirty_s if surface == 'dirty' else clean_s
+    # Localized crack on an otherwise white egg IS a cracked egg — do not force
+    # crack_s to outscore whole-egg clean_s by +12%. Only defer if dirty is much
+    # stronger (+20%), or clean is very high (>=75%) against a borderline crack (<40%).
     has_crack = (
         crack_s >= crack_floor
-        and crack_s + 0.01 >= surface_score + CRACK_OVER_SURFACE
+        and not (dirty_s >= crack_s + 20.0)
+        and not (clean_s >= 75.0 and crack_s < 40.0)
+        and (CRACK_OVER_SURFACE <= 0.0 or crack_s + 0.01 >= surface_score + CRACK_OVER_SURFACE)
     )
     if has_crack:
         label, conf = 'crack', crack_s
     elif surface_score >= conf_floor:
         label, conf = surface, surface_score
     else:
-        # Fallback argmax only when surface is empty — still block soft Crack.
         ranked = [('dirty', dirty_s), ('clean', clean_s), ('crack', crack_s)]
         ranked.sort(key=lambda x: x[1], reverse=True)
         label, conf = ranked[0]
         if label == 'crack' and conf < crack_floor:
+            label, conf = '', 0.0
+        elif label == 'dirty' and conf < dirty_floor:
             label, conf = '', 0.0
         elif conf < conf_floor:
             label, conf = '', 0.0

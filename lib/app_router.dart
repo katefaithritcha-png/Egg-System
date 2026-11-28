@@ -333,21 +333,6 @@ class NotFoundScreen extends StatelessWidget {
   }
 }
 
-String _extractAuthToken(String raw) {
-  final String trimmed = raw.trim();
-  if (trimmed.contains('token=')) {
-    try {
-      final String? fromQuery = Uri.parse(trimmed).queryParameters['token'];
-      if (fromQuery != null && fromQuery.isNotEmpty) {
-        return fromQuery;
-      }
-    } catch (_) {
-      // Fall through and use the raw text.
-    }
-  }
-  return trimmed;
-}
-
 String _digitsOnly(String raw) => raw.replaceAll(RegExp(r'\D'), '');
 
 class _OtpCodeField extends StatelessWidget {
@@ -737,19 +722,6 @@ class _AuthScreenState extends State<AuthScreen> {
         setState(() => _submitting = false);
       }
     }
-  }
-
-  String? _validateNewPassword(String password) {
-    if (password.length < 8) {
-      return 'Minimum 8 characters';
-    }
-    if (!RegExp(r'[A-Za-z]').hasMatch(password)) {
-      return 'Include a letter';
-    }
-    if (!RegExp(r'\d').hasMatch(password)) {
-      return 'Include a number';
-    }
-    return null;
   }
 
   String? _validateEmail(String? value) {
@@ -1981,8 +1953,7 @@ class _AuthTextField extends StatelessWidget {
     this.obscureText = false,
     this.suffixIcon,
     this.onFieldSubmitted,
-    this.inputFormatters,
-  });
+  }) : inputFormatters = null;
 
   final TextEditingController controller;
   final String hintText;
@@ -2049,8 +2020,6 @@ class _AuthPalette {
   static const Color tabBackground = Color(0x663D342D);
   static const Color glassBackground = Color(0xF22F2721);
   static const Color glassBorder = Color(0x26F6F1E7);
-  static const Color overlayTop = Color(0xB81D140F);
-  static const Color overlayBottom = Color(0xD1261B14);
 }
 
 // ── Shared palette, data classes, and helper function ─────────────────────
@@ -2127,8 +2096,6 @@ class _DashboardPalette {
   // Content cards + chrome stay see-through over the dim factory backdrop.
   static const Color glassBackground = Color(0x00000000);
   static const Color glassBorder = Color(0x55F6F1E7);
-  static const Color overlayTop = Color(0xCC18110D);
-  static const Color overlayBottom = Color(0xE5221813);
   static const Color success = Color(0xFF3DBA6A);
   static const Color warning = Color(0xFFE8AA34);
   static const Color danger = Color(0xFFE1645A);
@@ -2153,9 +2120,8 @@ class _DashboardStat {
     required this.icon,
     required this.accent,
     required this.route,
-    this.onTap,
-    this.selected = false,
-  });
+  }) : onTap = null,
+       selected = false;
   final String label;
   final String value;
   final String unit;
@@ -2164,17 +2130,6 @@ class _DashboardStat {
   final String route;
   final VoidCallback? onTap;
   final bool selected;
-}
-
-class _QuickLinkItem {
-  const _QuickLinkItem({
-    required this.label,
-    required this.route,
-    required this.icon,
-  });
-  final String label;
-  final String route;
-  final IconData icon;
 }
 
 class _SeriesPoint {
@@ -2724,81 +2679,6 @@ class _ProductionField extends StatelessWidget {
   }
 }
 
-class _PickerButton extends StatelessWidget {
-  const _PickerButton({
-    required this.text,
-    required this.icon,
-    required this.onPressed,
-  });
-
-  final String text;
-  final IconData icon;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    return OutlinedButton.icon(
-      onPressed: onPressed,
-      style: OutlinedButton.styleFrom(
-        foregroundColor: _DashboardPalette.foreground,
-        side: const BorderSide(color: _DashboardPalette.border),
-        backgroundColor: _DashboardPalette.tabBackground,
-        minimumSize: const Size.fromHeight(52),
-        alignment: Alignment.centerLeft,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      ),
-      icon: Icon(icon, color: _DashboardPalette.mutedForeground),
-      label: Align(alignment: Alignment.centerLeft, child: Text(text)),
-    );
-  }
-}
-
-class _DropdownShell extends StatelessWidget {
-  const _DropdownShell({
-    required this.value,
-    required this.items,
-    required this.onChanged,
-    this.labels = const <String, String>{},
-  });
-
-  final String value;
-  final List<String> items;
-  final ValueChanged<String?> onChanged;
-  final Map<String, String> labels;
-
-  @override
-  Widget build(BuildContext context) {
-    return DropdownButtonFormField<String>(
-      key: ValueKey<String>(value),
-      initialValue: value,
-      onChanged: onChanged,
-      dropdownColor: const Color(0xFF2D241E),
-      iconEnabledColor: _DashboardPalette.mutedForeground,
-      decoration: InputDecoration(
-        filled: true,
-        fillColor: _DashboardPalette.tabBackground,
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: const BorderSide(color: _DashboardPalette.border),
-        ),
-        focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: const BorderSide(color: _DashboardPalette.primary),
-        ),
-      ),
-      style: const TextStyle(color: _DashboardPalette.foreground),
-      items: items
-          .map(
-            (String item) => DropdownMenuItem<String>(
-              value: item,
-              child: Text(labels[item] ?? item),
-            ),
-          )
-          .toList(),
-    );
-  }
-}
-
 class _ProductionTextField extends StatelessWidget {
   const _ProductionTextField({
     required this.controller,
@@ -2838,28 +2718,6 @@ class _ProductionTextField extends StatelessWidget {
       ),
     );
   }
-}
-
-String _formatLongDate(DateTime date) {
-  const List<String> months = <String>[
-    'January',
-    'February',
-    'March',
-    'April',
-    'May',
-    'June',
-    'July',
-    'August',
-    'September',
-    'October',
-    'November',
-    'December',
-  ];
-  return '${months[date.month - 1]} ${date.day}, ${date.year}';
-}
-
-DateTime _parseIsoDate(String value) {
-  return DateTime.parse(value);
 }
 
 String _toIsoDate(DateTime date) {
@@ -3112,7 +2970,6 @@ class _QualityControlSectionState extends State<_QualityControlSection> {
 
   @override
   Widget build(BuildContext context) {
-    final bool isWorker = widget.appState.isWorker;
     final DateTime day = _viewDay;
     final Map<String, int> qualityBreakdown = _breakdownByQuality(day);
     final Map<String, int> sizeBreakdown = _breakdownBySize(day);
@@ -5420,7 +5277,7 @@ class _ReportsBreakdownChartState extends State<_ReportsBreakdownChart> {
                       ),
                     ],
                   ),
-                  if (floatingTip != null) floatingTip,
+                  ?floatingTip,
                 ],
               );
             },
@@ -5925,7 +5782,7 @@ class _EggSalesScreenState extends State<EggSalesScreen> {
                       ? 'No $_size eggs in stock yet — wait for SmartSort to weigh good eggs, or ask admin to grade.'
                       : _perTray
                       ? 'Selling $_size by tray · $_sizeTraysLeft tray(s) ready '
-                            '(${_sizeEggsLeft} eggs total).'
+                            '($_sizeEggsLeft eggs total).'
                       : 'Selling $_size by piece · $_sizeEggsLeft egg(s) left'
                             '${_sizeTraysLeft > 0 ? ' · $_sizeTraysLeft tray(s) also ready' : ' · tray unlocks at 30 eggs'}.',
                   style: TextStyle(
@@ -9839,92 +9696,6 @@ class _DashboardStatCard extends StatelessWidget {
   }
 }
 
-class _QuickLinkGrid extends StatelessWidget {
-  const _QuickLinkGrid({required this.items});
-
-  final List<_QuickLinkItem> items;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final bool large = constraints.maxWidth >= 960;
-        final bool medium = constraints.maxWidth >= 620;
-        final double width = large
-            ? (constraints.maxWidth - (10 * (items.length - 1))) / items.length
-            : medium
-            ? (constraints.maxWidth - 10) / 2
-            : constraints.maxWidth;
-
-        return Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          children: items
-              .map(
-                (_QuickLinkItem item) => SizedBox(
-                  width: width,
-                  child: Material(
-                    color: Colors.transparent,
-                    borderRadius: BorderRadius.circular(14),
-                    child: InkWell(
-                      onTap: () => Navigator.of(
-                        context,
-                      ).pushReplacementNamed(item.route),
-                      borderRadius: BorderRadius.circular(14),
-                      child: Ink(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 14,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: _DashboardPalette.glassBorder,
-                          ),
-                        ),
-                        child: Column(
-                          children: <Widget>[
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: _DashboardPalette.primary.withValues(
-                                  alpha: 0.12,
-                                ),
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Icon(
-                                item.icon,
-                                color: _DashboardPalette.primary,
-                                size: 20,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              item.label,
-                              textAlign: TextAlign.center,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: _DashboardPalette.foreground,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 12,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              )
-              .toList(),
-        );
-      },
-    );
-  }
-}
-
 class _DashboardHeading extends StatelessWidget {
   const _DashboardHeading(this.label);
 
@@ -9942,154 +9713,6 @@ class _DashboardHeading extends StatelessWidget {
           fontWeight: FontWeight.w800,
           letterSpacing: 1.0,
         ),
-      ),
-    );
-  }
-}
-
-class _EggAnalyticsBoard extends StatelessWidget {
-  const _EggAnalyticsBoard({required this.appState});
-
-  final AppState appState;
-
-  @override
-  Widget build(BuildContext context) {
-    final int good = appState.liveGoodEggs;
-    final int cracked = appState.liveCrackedEggs;
-    final int dirty = appState.liveDirtyEggs;
-    final int inspected = good + cracked + dirty;
-    final int producedToday = appState.todayProductionTotal;
-    final bool hasRecords =
-        inspected > 0 ||
-        producedToday > 0 ||
-        appState.productionRecords.isNotEmpty ||
-        appState.iotReadings.isNotEmpty ||
-        appState.detectionRecords.isNotEmpty;
-    if (!hasRecords) {
-      return const _GlassSection(
-        title: 'Egg analytics',
-        child: Text(
-          'No egg records yet. Counts, grade mix, and production will appear here after the first egg is inspected or logged.',
-          style: TextStyle(
-            color: _DashboardPalette.mutedForeground,
-            height: 1.4,
-          ),
-        ),
-      );
-    }
-
-    final int base = inspected == 0 ? 1 : inspected;
-    final int goodPercent = ((good / base) * 100).round();
-    final List<IotEggReading> latest = appState.iotReadings.take(4).toList();
-    final Map<String, int> byDate = <String, int>{};
-    for (final ProductionRecord record in appState.productionRecords) {
-      byDate[record.date] = (byDate[record.date] ?? 0) + record.count;
-    }
-    final List<String> dates = byDate.keys.toList()..sort();
-    final List<String> recentDates = dates.length <= 6
-        ? dates
-        : dates.sublist(dates.length - 6);
-
-    return _GlassSection(
-      title: 'Egg analytics',
-      titleIcon: Icons.insights_outlined,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: <Widget>[
-              _AnalyticsPill(label: 'Inspected', value: '$inspected'),
-              _AnalyticsPill(label: 'Good', value: '$goodPercent%'),
-              _AnalyticsPill(
-                label: 'Today production',
-                value: '$producedToday',
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          _GradeBar(
-            label: 'Good',
-            count: good,
-            total: base,
-            color: _DashboardPalette.success,
-          ),
-          const SizedBox(height: 8),
-          _GradeBar(
-            label: 'Dirty',
-            count: dirty,
-            total: base,
-            color: _DashboardPalette.danger,
-          ),
-          const SizedBox(height: 8),
-          _GradeBar(
-            label: 'Cracked',
-            count: cracked,
-            total: base,
-            color: _DashboardPalette.primary,
-          ),
-          if (recentDates.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 16),
-            const Text(
-              'Production by day',
-              style: TextStyle(
-                color: _DashboardPalette.foreground,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 8),
-            _SimpleLineChart(
-              data: recentDates
-                  .map(
-                    (String date) => _SeriesPoint(
-                      date.length > 5 ? date.substring(5) : date,
-                      (byDate[date] ?? 0).toDouble(),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ],
-          if (latest.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 8),
-            const Text(
-              'Latest egg records',
-              style: TextStyle(
-                color: _DashboardPalette.foreground,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 8),
-            ...latest.map(
-              (IotEggReading reading) => Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: Text(
-                  () {
-                    final String q = reading.displayGrade;
-                    final bool rej = q == 'Cracked' || q == 'Dirty';
-                    final String w = rej
-                        ? 'Reject'
-                        : (reading.weightGrams >= 5.0
-                              ? '${reading.weightGrams.toStringAsFixed(1)} g'
-                              : (reading.sizeClass.toLowerCase() == 'pending'
-                                    ? 'weight pending'
-                                    : 'no weight'));
-                    final String sz =
-                        (!rej &&
-                            reading.weightGrams >= 5.0 &&
-                            reading.sizeClass.isNotEmpty)
-                        ? reading.sizeClass
-                        : 'size n/a';
-                    return '$q · $sz · $w';
-                  }(),
-                  style: const TextStyle(
-                    color: _DashboardPalette.mutedForeground,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ],
       ),
     );
   }
@@ -10121,56 +9744,6 @@ class _AnalyticsPill extends StatelessWidget {
   }
 }
 
-class _GradeBar extends StatelessWidget {
-  const _GradeBar({
-    required this.label,
-    required this.count,
-    required this.total,
-    required this.color,
-  });
-
-  final String label;
-  final int count;
-  final int total;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    final double share = total == 0 ? 0 : count / total;
-    final bool compact =
-        MediaQuery.sizeOf(context).width < EggBreakpoints.compact;
-    return Row(
-      children: <Widget>[
-        SizedBox(
-          width: compact ? 64 : 88,
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: _DashboardPalette.mutedForeground),
-          ),
-        ),
-        Expanded(child: _GradientProgressBar(value: share)),
-        const SizedBox(width: 8),
-        SizedBox(
-          width: compact ? 56 : 72,
-          child: Text(
-            '$count  ${(share * 100).round()}%',
-            textAlign: TextAlign.right,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: _DashboardPalette.foreground,
-              fontWeight: FontWeight.w700,
-              fontSize: 12,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 DateTime _dashboardDay(DateTime value) {
   final DateTime local = value.toLocal();
   return DateTime(local.year, local.month, local.day);
@@ -10191,92 +9764,6 @@ int _productionBetween(AppState appState, DateTime start, DateTime end) {
             record.date.compareTo(from) >= 0 && record.date.compareTo(to) <= 0,
       )
       .fold<int>(0, (int sum, ProductionRecord record) => sum + record.count);
-}
-
-class _PeriodGradeCounts {
-  const _PeriodGradeCounts({
-    required this.good,
-    required this.cracked,
-    required this.produced,
-  });
-
-  final int good;
-  final int cracked;
-  final int produced;
-
-  int get inspected => good + cracked;
-}
-
-_PeriodGradeCounts _gradesBetween(
-  AppState appState,
-  DateTime start,
-  DateTime end, {
-  required bool useLiveFallback,
-}) {
-  int good = 0;
-  int cracked = 0;
-  int dirty = 0;
-  // 1) Live Egg Records board (camera Clean/Crack/Dirty).
-  for (final DetectionRecord record in appState.detectionRecords) {
-    final DateTime? parsed = DateTime.tryParse(record.timestamp);
-    if (parsed == null) {
-      continue;
-    }
-    final DateTime day = _dashboardDay(parsed);
-    if (day.isBefore(start) || day.isAfter(end)) {
-      continue;
-    }
-    final String cat = record.category.toLowerCase();
-    final String lab = record.label.toLowerCase();
-    if (cat == 'crackedeggs' ||
-        (lab.contains('crack') && !lab.contains('no crack'))) {
-      cracked += 1;
-    } else if (cat == 'dirtyeggs' ||
-        lab.contains('dirty') ||
-        lab.contains('soil') ||
-        lab.contains('stain')) {
-      dirty += 1;
-    } else {
-      good += 1;
-    }
-  }
-  // 2) Firestore IoT readings (if any).
-  for (final IotEggReading reading in appState.iotReadings) {
-    final DateTime day = _dashboardDay(reading.createdAt);
-    if (day.isBefore(start) || day.isAfter(end)) {
-      continue;
-    }
-    final String grade = reading.displayGrade.toLowerCase();
-    if (grade.contains('crack')) {
-      cracked += 1;
-    } else if (grade.contains('dirt') ||
-        grade.contains('soil') ||
-        grade.contains('stain')) {
-      dirty += 1;
-    } else if (grade.contains('good') || grade.contains('clean')) {
-      good += 1;
-    }
-  }
-  // 3) Live counters as floor for "today" when board/IoT briefly lag.
-  if (useLiveFallback) {
-    if (appState.liveGoodEggs > good) {
-      good = appState.liveGoodEggs;
-    }
-    if (appState.liveCrackedEggs > cracked) {
-      cracked = appState.liveCrackedEggs;
-    }
-    if (appState.liveDirtyEggs > dirty) {
-      dirty = appState.liveDirtyEggs;
-    }
-  }
-  final int produced = _productionBetween(appState, start, end);
-  // Dirty is reject quality — count in produced, never fold into Good.
-  final int inspected = good + cracked + dirty;
-  return _PeriodGradeCounts(
-    good: good,
-    cracked: cracked,
-    produced: inspected > produced ? inspected : produced,
-  );
 }
 
 const List<String> _weekDayLabels = <String>[
@@ -10443,9 +9930,8 @@ class _WeeklyProductionOverview extends StatefulWidget {
     required this.appState,
     this.selectedDay,
     this.onDaySelected,
-    this.showDayQualityStrip = false,
     this.showCalendar = true,
-  });
+  }) : showDayQualityStrip = false;
 
   final AppState appState;
 
@@ -11017,39 +10503,6 @@ class _LiveCameraStream extends StatefulWidget {
 }
 
 class _LiveCameraStreamState extends State<_LiveCameraStream> {
-  static const String _exposurePref = 'liveCamExposure';
-  static const double _minExposure = 0.55;
-  static const double _maxExposure = 1.60;
-
-  double _exposure = 1.0;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(
-      SharedPreferences.getInstance()
-          .then((SharedPreferences p) {
-            final double saved = p.getDouble(_exposurePref) ?? 1.0;
-            if (mounted && (saved - _exposure).abs() > 0.001) {
-              setState(
-                () => _exposure = saved.clamp(_minExposure, _maxExposure),
-              );
-            }
-          })
-          .catchError((_) {}),
-    );
-  }
-
-  void _setExposure(double value) {
-    final double v = value.clamp(_minExposure, _maxExposure);
-    setState(() => _exposure = v);
-    unawaited(
-      SharedPreferences.getInstance()
-          .then((SharedPreferences p) => p.setDouble(_exposurePref, v))
-          .catchError((_) => false),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final bool live = widget.appState.liveInspectionConnected;
@@ -11059,11 +10512,9 @@ class _LiveCameraStreamState extends State<_LiveCameraStream> {
         ? ApiConfig.liveCamBaseUrl
         : (base.isNotEmpty ? base : ApiConfig.liveCamBaseUrl);
     final String streamUrl = '$camBase/live.mjpeg';
-    // Hosted Cloudflare tunnel buffers MJPEG badly (multi-second lag).
-    // Always poll latest /live.jpg there; LAN can keep MJPEG.
-    final bool usePoll = widget.pollSnapshots || ApiConfig.isHostedHttpsWeb;
-    final double exposure = _exposure;
-    final int lightPct = (exposure * 100).round();
+    // Prefer continuous low-latency MJPEG even on hosted HTTPS (20 FPS fluid motion);
+    // LiveCamMjpeg automatically falls back to chained /live.jpg if MJPEG errors.
+    final bool usePoll = widget.pollSnapshots;
 
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {
@@ -11142,84 +10593,9 @@ class _LiveCameraStreamState extends State<_LiveCameraStream> {
                         ),
                         streamUrl: streamUrl,
                         pollSnapshots: usePoll,
-                        exposure: exposure,
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 4),
-                // Phone-camera-style light control. Display-only: grading and
-                // saved evidence still use untouched CAM frames.
-                Row(
-                  children: <Widget>[
-                    Icon(
-                      Icons.brightness_6_outlined,
-                      size: 15,
-                      color: _DashboardPalette.primary,
-                    ),
-                    const SizedBox(width: 6),
-                    const Text(
-                      'Light',
-                      style: TextStyle(
-                        color: _DashboardPalette.foreground,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          activeTrackColor: _DashboardPalette.primary,
-                          thumbColor: _DashboardPalette.primary,
-                          inactiveTrackColor: _DashboardPalette.glassBorder,
-                          overlayColor: _DashboardPalette.primary.withValues(
-                            alpha: 0.16,
-                          ),
-                          trackHeight: 3,
-                          thumbShape: const RoundSliderThumbShape(
-                            enabledThumbRadius: 7,
-                          ),
-                          overlayShape: const RoundSliderOverlayShape(
-                            overlayRadius: 12,
-                          ),
-                        ),
-                        child: Slider(
-                          value: exposure,
-                          min: _minExposure,
-                          max: _maxExposure,
-                          divisions: 21,
-                          onChanged: _setExposure,
-                        ),
-                      ),
-                    ),
-                    SizedBox(
-                      width: 38,
-                      child: Text(
-                        '$lightPct%',
-                        textAlign: TextAlign.right,
-                        style: const TextStyle(
-                          color: _DashboardPalette.foreground,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: (exposure - 1.0).abs() < 0.005
-                          ? null
-                          : () => _setExposure(1.0),
-                      style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      child: const Text(
-                        'Reset',
-                        style: TextStyle(fontSize: 10),
-                      ),
-                    ),
-                  ],
                 ),
               ],
             ),
@@ -12528,7 +11904,7 @@ class _ModulePageHeader extends StatelessWidget {
             ],
           ),
         ),
-        if (actions != null) ...actions!,
+        ...?actions,
       ],
     );
   }
@@ -12581,40 +11957,6 @@ class _GlassSection extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           child,
-        ],
-      ),
-    );
-  }
-}
-
-class _GradientProgressBar extends StatelessWidget {
-  const _GradientProgressBar({required this.value});
-
-  final double value;
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      height: 8,
-      child: Stack(
-        children: <Widget>[
-          Container(
-            decoration: BoxDecoration(
-              color: const Color(0xFF2C2420),
-              borderRadius: BorderRadius.circular(4),
-            ),
-          ),
-          FractionallySizedBox(
-            widthFactor: value.clamp(0.0, 1.0),
-            child: Container(
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: <Color>[Color(0xFFEFB73E), Color(0xFF3DBA6A)],
-                ),
-                borderRadius: BorderRadius.circular(4),
-              ),
-            ),
-          ),
         ],
       ),
     );
@@ -12747,9 +12089,8 @@ class _SimpleLineChart extends StatelessWidget {
     this.onSelect,
     this.showAxis = false,
     this.showPointValues = true,
-    this.calloutLines,
     this.callout,
-  });
+  }) : calloutLines = null;
 
   final List<_SeriesPoint> data;
   final int? selectedIndex;
@@ -13103,30 +12444,6 @@ class _LineChartPainter extends CustomPainter {
   bool shouldRepaint(covariant _LineChartPainter oldDelegate) => true;
 }
 
-class _MiniBar extends StatelessWidget {
-  const _MiniBar({required this.heightFactor, required this.color});
-
-  final double heightFactor;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    final double safeFactor = heightFactor.isFinite
-        ? heightFactor.clamp(0.01, 1.0)
-        : 0.01;
-    return FractionallySizedBox(
-      heightFactor: safeFactor,
-      child: Container(
-        width: 8,
-        decoration: BoxDecoration(
-          color: color,
-          borderRadius: BorderRadius.circular(4),
-        ),
-      ),
-    );
-  }
-}
-
 class _BreakdownDonut extends StatelessWidget {
   const _BreakdownDonut({
     required this.breakdown,
@@ -13284,62 +12601,6 @@ class _LegendRow extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-class _DrawerNavTile extends StatelessWidget {
-  const _DrawerNavTile({
-    required this.item,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final _NavItem item;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(16),
-      child: Ink(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-        decoration: BoxDecoration(
-          color: selected
-              ? _DashboardPalette.primary.withValues(alpha: 0.12)
-              : _DashboardPalette.tabBackground,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: selected
-                ? _DashboardPalette.primary.withValues(alpha: 0.28)
-                : _DashboardPalette.glassBorder,
-          ),
-        ),
-        child: Row(
-          children: <Widget>[
-            Icon(
-              item.icon,
-              color: selected
-                  ? _DashboardPalette.primary
-                  : _DashboardPalette.mutedForeground,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                item.label,
-                style: TextStyle(
-                  color: selected
-                      ? _DashboardPalette.foreground
-                      : _DashboardPalette.mutedForeground,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

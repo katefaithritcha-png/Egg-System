@@ -118,7 +118,7 @@ class _EggSystemBootstrapState extends State<EggSystemBootstrap> {
         return;
       }
       final BuildContext? ctx = AppRouter.navigatorKey.currentContext;
-      if (ctx == null) {
+      if (ctx == null || !ctx.mounted) {
         return;
       }
       final bool? update = await showDialog<bool>(

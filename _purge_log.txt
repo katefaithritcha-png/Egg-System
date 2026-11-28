@@ -1,3 +1,0 @@
-=== purge start ===
-LIVE model SHA256 prefix before: C02B6B8D
-WIPING: c:\Egg System\datasets\egg_combined

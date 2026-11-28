@@ -26,7 +26,8 @@ $RestartLock = Join-Path $env:TEMP 'egg-farm-restart.lock'
 $RestartStarted = Join-Path $env:TEMP 'egg-farm-restart.started'
 try {
   $lockHandle = [System.IO.File]::Open($RestartLock, 'OpenOrCreate', 'ReadWrite', 'None')
-} catch {
+}
+catch {
   Write-Step 'another farm restart is already running - skipping'
   exit 0
 }
@@ -46,7 +47,8 @@ function Test-HttpOk([string]$Url, [int]$TimeoutSec = 3) {
   try {
     $code = & curl.exe -4 -s -o NUL -w '%{http_code}' --connect-timeout 2 --max-time $TimeoutSec $Url 2>$null
     return ($code -eq '200')
-  } catch { return $false }
+  }
+  catch { return $false }
 }
 
 # A launcher may wrap this script in an extra powershell.exe whose command line
@@ -60,7 +62,8 @@ function Get-ProtectedPids {
     try {
       $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$current" -ErrorAction Stop
       $current = [int]$proc.ParentProcessId
-    } catch { break }
+    }
+    catch { break }
   }
   return $protected
 }
@@ -93,23 +96,24 @@ function Stop-ConsoleCloudflaredOnly {
   $svcPid = 0
   try {
     $svcPid = [int]((Get-CimInstance Win32_Service -Filter "Name='cloudflared'" -ErrorAction SilentlyContinue).ProcessId)
-  } catch { $svcPid = 0 }
+  }
+  catch { $svcPid = 0 }
   Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" -ErrorAction SilentlyContinue |
-    ForEach-Object {
-      if ($svcPid -gt 0 -and $_.ProcessId -eq $svcPid) { return }
-      Write-Step ("Stopping console cloudflared pid={0}" -f $_.ProcessId)
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-    }
+  ForEach-Object {
+    if ($svcPid -gt 0 -and $_.ProcessId -eq $svcPid) { return }
+    Write-Step ("Stopping console cloudflared pid={0}" -f $_.ProcessId)
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Stop-ListenPorts {
   foreach ($port in 8000, 8001) {
-    Get-NetTCPConnection -LocalPort $port -State Listen,Established -ErrorAction SilentlyContinue |
-      ForEach-Object {
-        if ($_.OwningProcess -and $_.OwningProcess -ne 0) {
-          Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
-        }
+    Get-NetTCPConnection -LocalPort $port -State Listen, Established -ErrorAction SilentlyContinue |
+    ForEach-Object {
+      if ($_.OwningProcess -and $_.OwningProcess -ne 0) {
+        Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue
       }
+    }
   }
 }
 
@@ -122,16 +126,16 @@ function Stop-OldFarmBatWindows {
     'watch-egg-farm|safe-restart-farm'
   )
   Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-    Where-Object {
-      $_.Name -match '^(cmd\.exe|powershell\.exe|pwsh\.exe)$' -and
-      $_.CommandLine -and
-      $_.CommandLine -match $batPat
-    } |
-    ForEach-Object {
-      if ($keep.ContainsKey([int]$_.ProcessId)) { return }
-      Write-Step ("Removing old run: pid={0} {1}" -f $_.ProcessId, $_.Name)
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-    }
+  Where-Object {
+    $_.Name -match '^(cmd\.exe|powershell\.exe|pwsh\.exe)$' -and
+    $_.CommandLine -and
+    $_.CommandLine -match $batPat
+  } |
+  ForEach-Object {
+    if ($keep.ContainsKey([int]$_.ProcessId)) { return }
+    Write-Step ("Removing old run: pid={0} {1}" -f $_.ProcessId, $_.Name)
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+  }
 
   foreach ($title in @(
       'Egg Farm Backend*',
@@ -146,15 +150,15 @@ function Stop-OldFarmBatWindows {
 
 function Stop-FarmPythonTree {
   Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object {
-      $_.CommandLine -and (
-        $_.CommandLine -match 'live_inspection|farm_gateway|egg_quality_relay' -or
-        $_.CommandLine -match 'multiprocessing\.spawn|spawn_main'
-      )
-    } |
-    ForEach-Object {
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-    }
+  Where-Object {
+    $_.CommandLine -and (
+      $_.CommandLine -match 'live_inspection|farm_gateway|egg_quality_relay' -or
+      $_.CommandLine -match 'multiprocessing\.spawn|spawn_main'
+    )
+  } |
+  ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Start-QuickTunnel {
@@ -178,7 +182,7 @@ function Wait-QuickTunnelUrl([int]$MaxSec = 60) {
   while ((Get-Date) -lt $deadline) {
     if (Test-Path $TunnelLog) {
       $m = Select-String -Path $TunnelLog -Pattern 'https://[a-z0-9-]+\.trycloudflare\.com' -AllMatches -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.Matches } | Select-Object -Last 1
+      ForEach-Object { $_.Matches } | Select-Object -Last 1
       if ($m) { return $m.Value }
     }
     Start-Sleep -Seconds 1
@@ -223,13 +227,16 @@ function Update-WorkerOrigin([string]$Url) {
     Push-Location $DeployDir
     try {
       & $Node $Wrangler deploy 2>&1 | Out-Host
-    } finally {
+    }
+    finally {
       Pop-Location
     }
-  } elseif (Test-Path $UpdateOriginPs) {
+  }
+  elseif (Test-Path $UpdateOriginPs) {
     Write-Step 'Falling back to update-farm-origin.ps1 (secret put)...'
     powershell -NoProfile -ExecutionPolicy Bypass -File $UpdateOriginPs
-  } else {
+  }
+  else {
     Write-Step 'WARN: cannot update Worker FARM_ORIGIN (node/wrangler missing)'
     return $false
   }
@@ -251,13 +258,13 @@ Write-Step 'Stopping old farm processes (bat / backend / console tunnel / watchd
 $protected = Get-ProtectedPids
 Stop-OldFarmBatWindows
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -match 'watch-egg-farm|safe-restart-farm|update-farm-origin' } |
-  ForEach-Object {
-    if (-not $protected.ContainsKey([int]$_.ProcessId)) {
-      Write-Step ("Removing old watchdog/restart pid={0}" -f $_.ProcessId)
-      Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-    }
+Where-Object { $_.CommandLine -match 'watch-egg-farm|safe-restart-farm|update-farm-origin' } |
+ForEach-Object {
+  if (-not $protected.ContainsKey([int]$_.ProcessId)) {
+    Write-Step ("Removing old watchdog/restart pid={0}" -f $_.ProcessId)
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
   }
+}
 Stop-FarmPythonTree
 Stop-ConsoleCloudflaredOnly
 Stop-ListenPorts
@@ -325,27 +332,28 @@ $env:CAM_AEC_HTTP = '0'
 # Do not pulse COM8: opening the CAM FTDI hard-resets the ESP32 and reboot-loops it.
 $env:CAM_SERIAL_WAKE = '0'
 $env:CAM_PUSH_ONLY = '0'
-# Pull LAN :82 sooner so Live stays smooth when a push blips.
-$env:CAM_LAN_PULL_AGE_SEC = '0.06'
+# Pull LAN :82 immediately when push pauses so Live stays fluid (~25-30 FPS).
+$env:CAM_LAN_PULL_AGE_SEC = '0.035'
+$env:LIVE_MJPEG_MIN_GAP_SEC = '0.03'
 $env:ESP32_STREAM_URL = 'http://192.168.11.236:82/jpg'
 $env:LIVE_VIEW_MAX_AGE_SEC = '45'
 $env:LIVE_VIEW_HOLD_SEC = '900'
-$env:LIVE_PREVIEW_MAX_EDGE = '400'
-$env:LIVE_PREVIEW_Q = '70'
-$env:LIVE_MOTION_MAX_EDGE = '400'
-$env:LIVE_MOTION_Q = '68'
+$env:LIVE_PREVIEW_MAX_EDGE = '800'
+$env:LIVE_PREVIEW_Q = '92'
+$env:LIVE_MOTION_MAX_EDGE = '800'
+$env:LIVE_MOTION_Q = '92'
 $env:CLASSIFY_SLEEP_SEC = '0.001'
 $env:CLASSIFY_HEAVY_SLEEP_SEC = '0.002'
+# Normal 100% scope (no digital zoom / no re-encode blur).
 $env:LIVE_ZOOM_PCT = '100'
 $env:LIVE_DARKEN_ALPHA = '1.00'
 $env:LIVE_DARKEN_BETA = '0'
 $env:LIVE_SHELL_RECOVER = '0'
 $env:LIVE_SPECULAR_ROLL = '0'
 $env:LIVE_FIX_CHROMA = '0'
-# 1 = one stable CAM JPEG path (0 mixed raw+upscale and blinked Live).
+# 1 = untouched crisp OV5640 hardware JPEG pass-through (zero 400px downscale / zero OpenCV lag).
 $env:LIVE_RAW_ONLY = '1'
-# Human Live/JPEG shell detail; detection still uses untouched CAM frames.
-$env:LIVE_SHELL_DETAIL = '1'
+$env:LIVE_SHELL_DETAIL = '0'
 # LED glare compression after gain (lower knee = stronger suppression).
 $env:LIVE_GLARE_KNEE = '188'
 $env:LIVE_GLARE_STRENGTH = '0.18'
@@ -367,7 +375,8 @@ if (Test-Path $RelayPs) {
   if ($LASTEXITCODE -ne 0) {
     Write-Step 'WARN: quality relay failed to start — backend may fall back'
   }
-} else {
+}
+else {
   Write-Step 'WARN: start-egg-quality-relay.ps1 missing'
 }
 
@@ -415,7 +424,8 @@ if (-not $stableOrigin) {
 }
 if ($stableOrigin) {
   Write-Step 'Origin stable across consecutive /health probes'
-} else {
+}
+else {
   Write-Step 'WARN: origin still flapping - cloudflared may log temporary origin refusals'
 }
 
@@ -439,10 +449,12 @@ if ($tunnelViaService) {
   }
   if ($useNamed) {
     $workerOrigin = 'https://egg-farm.eggsorting.site'
-  } else {
+  }
+  else {
     Write-Step 'Service running but public not 200 yet — keeping service; may add quick relay'
   }
-} elseif ((Test-Path $Cf) -and (Test-Path $TokenFile)) {
+}
+elseif ((Test-Path $Cf) -and (Test-Path $TokenFile)) {
   Write-Step 'No cloudflared service — starting named tunnel console (http2/IPv4) -> local :8000'
   Write-Step 'Tip: install boot-time service with deploy\cloudflare\install-tunnel-service.ps1'
   $token = ((Get-Content -LiteralPath $TokenFile -Raw -ErrorAction Stop) -as [string])
@@ -473,7 +485,8 @@ if ($tunnelViaService) {
   }
   if ($useNamed) {
     $workerOrigin = 'https://egg-farm.eggsorting.site'
-  } else {
+  }
+  else {
     Write-Step 'Named still settling - keeping named process; adding quick tunnel for Worker'
   }
 }
@@ -533,9 +546,11 @@ Write-Step ("TUNNEL   https://egg-farm.eggsorting.site/health   -> HTTP {0}" -f 
 Write-Step ("PROCESS  python={0}  cloudflared={1}  named={2}  service={3}" -f $pyN, $cfN, $(if ($useNamed) { 'YES' } else { 'NO' }), $(if ($tunnelViaService) { 'YES' } else { 'NO' }))
 if ($localCode -eq '200' -and ($namedCode -eq '200' -or $useNamed -eq $false)) {
   Write-Step 'RESULT   FARM LIVE - backend + tunnel OK'
-} elseif ($localCode -eq '200') {
+}
+elseif ($localCode -eq '200') {
   Write-Step 'RESULT   BACKEND OK - tunnel still settling / check named token'
-} else {
+}
+else {
   Write-Step 'RESULT   NOT READY - see farm_boot.out.log'
 }
 Write-Step 'UI:      https://egg-system.paghasianjustine.workers.dev'
