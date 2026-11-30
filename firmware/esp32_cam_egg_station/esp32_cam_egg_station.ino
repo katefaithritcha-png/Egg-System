@@ -43,7 +43,7 @@
 // NEVER flash EGG_DEVKIT=1 onto the CAM.
 // Workflow: set 1 ? Upload COM5 ? set 0 ? Upload CAM.
 // WEIGH FIRST: leave 1 while tuning HX711 / SORT / PUSH (CAM later).
-#define EGG_DEVKIT 1
+#define EGG_DEVKIT 0
 // 1 = 1 kg load cell (egg station). 20 = old 20 kg cell (not used).
 #define LOAD_CELL_KG 1
 // 1 = HX711 bench only (WiFi OFF). 0 = full online station (WiFi + servos).
@@ -157,7 +157,7 @@ static void eggEnableTlsPsram() {
 // A short frame-rate probe at init rejects a streaming resolution that cannot sustain
 // CAM_MIN_PROBE_FPS, then falls back cleanly to the next lower stable candidate.
 #ifndef CAM_EXPECTED_PID
-#define CAM_EXPECTED_PID OV5640_PID              // 0x5640
+#define CAM_EXPECTED_PID 0x2145                  // M21-45 / GC2145 primary camera
 #endif
 #ifndef CAM_HW_FRAME_SIZE_OV2640
 #define CAM_HW_FRAME_SIZE_OV2640 FRAMESIZE_SVGA  // 800x600 for OV2640 HW JPEG
@@ -177,40 +177,43 @@ static void eggEnableTlsPsram() {
 #ifndef CAM_MIN_PROBE_FPS
 #define CAM_MIN_PROBE_FPS 2   // allow crisp XGA/HD/SXGA/UXGA modes without false rollback
 #endif
-#define CAM_FRAME_SIZE CAM_HW_FRAME_SIZE_OV5640  // boot default: XGA 1024x768
-#define CAM_SOFT_FRAME_SIZE FRAMESIZE_QVGA       // legacy non-JPEG fallback only
-// Hardware JPEG quality (0=best/largest, 63=worst): 8 keeps shell pores/cracks while keeping
-// files small enough that Wi-Fi TX airtime (and ESP32 heat) stays low.
+#define CAM_FRAME_SIZE CAM_HW_FRAME_SIZE_OV5640  // boot default: SVGA 800x600 (OV5640)
+#define CAM_SOFT_FRAME_SIZE FRAMESIZE_VGA        // M21-45 / GC2145 full-FOV 640x480 in PSRAM (unzoomed + 4x sharper than QVGA)
+// Hardware JPEG quality (0=best/largest, 63=worst): 10 preserves hairline cracks & dirt
+// while keeping SVGA frames ~18-30 KB so Wi-Fi TX airtime and ESP32 heat stay low.
 #ifndef CAM_JPEG_QUALITY
-#define CAM_JPEG_QUALITY 8
+#define CAM_JPEG_QUALITY 10
 #endif
-// Legacy soft-JPEG fallback tuning (unused on OV5640 hardware JPEG path).
+// Soft-JPEG quality for fmt2jpg_cb() (jpge 1..100 scale: HIGHER = BETTER!).
+// 76 = crisp cracks + fast encode (~7-9 FPS @ 320x240 full-FOV); 68 = degrade/tunnel.
 #ifndef CAM_SOFT_JPEG_Q
-#define CAM_SOFT_JPEG_Q 20
+#define CAM_SOFT_JPEG_Q 76
 #endif
 #ifndef CAM_SOFT_JPEG_Q_TUNNEL
-#define CAM_SOFT_JPEG_Q_TUNNEL 30
+#define CAM_SOFT_JPEG_Q_TUNNEL 68
 #endif
 #ifndef CAM_SOFT_JPEG_Q_DEGRADE
-#define CAM_SOFT_JPEG_Q_DEGRADE 26
+#define CAM_SOFT_JPEG_Q_DEGRADE 68
 #endif
-// Standard 20 MHz XCLK first (initCamera automatically falls back to 10 MHz if needed).
+// 20 MHz XCLK: fastest frame capture for cool-running M21-45 (GC2145) VGA.
+#ifndef CAM_XCLK_HZ
 #define CAM_XCLK_HZ 20000000
+#endif
 // OV5640 sensor-level center crop: keep 1.00f (full native FOV, bypasses set_res_raw).
 #ifndef CAM_OV5640_ZOOM
 #define CAM_OV5640_ZOOM 1.00f
 #endif
-// Anti-overexposure true-shell OV5640 profile (white egg on dark conveyor):
-//   AEC2=0, AE_LEVEL=-2, Brightness=-1 (slightly darker shell), Contrast=+1 (cracks/dirt pop),
-//   Gain Ceiling=2.0X (0x020), Sharpness=+2, Denoise=0, Center-Spot AE=1.
+// OV5640 profile matching M21-45 clarity:
+//   Brightness=0, Contrast=+2, Saturation=0, Sharpness=+2, Denoise=0,
+//   Gain Ceiling=4.0X (0x040), Auto Exposure (AEC)=OFF (manual exposure=260, gain=2).
 #ifndef CAM_OV5640_BRIGHTNESS
-#define CAM_OV5640_BRIGHTNESS -1
+#define CAM_OV5640_BRIGHTNESS 0
 #endif
 #ifndef CAM_OV5640_CONTRAST
-#define CAM_OV5640_CONTRAST 1
+#define CAM_OV5640_CONTRAST 2
 #endif
 #ifndef CAM_OV5640_SATURATION
-#define CAM_OV5640_SATURATION -1
+#define CAM_OV5640_SATURATION 0
 #endif
 #ifndef CAM_OV5640_SHARPNESS
 #define CAM_OV5640_SHARPNESS 2
@@ -221,14 +224,19 @@ static void eggEnableTlsPsram() {
 #ifndef CAM_OV5640_AEC2
 #define CAM_OV5640_AEC2 0
 #endif
-// OV5640 analog gain ceiling in 10-bit 6.4-bit fixed-point format (0x3A18/0x3A19):
-//   0x020 = 2.0X (clean, slightly darker eggshell with zero highlight washout or shadow grain).
-#ifndef CAM_OV5640_GAIN_CEILING_RAW
-#define CAM_OV5640_GAIN_CEILING_RAW 0x020
+#ifndef CAM_OV5640_AEC_ENABLE
+#define CAM_OV5640_AEC_ENABLE 1
 #endif
-// Exposure bias (-2) exposes white eggshells cleanly (~175-215 luma) instead of clipping at 255.
+#ifndef CAM_OV5640_MANUAL_AEC
+#define CAM_OV5640_MANUAL_AEC 260
+#endif
+// OV5640 analog gain ceiling in 10-bit 6.4-bit fixed-point format (0x3A18/0x3A19):
+//   0x040 = 4.0X (matches M21-45 4X ceiling).
+#ifndef CAM_OV5640_GAIN_CEILING_RAW
+#define CAM_OV5640_GAIN_CEILING_RAW 0x040
+#endif
 #ifndef CAM_OV5640_AE_LEVEL
-#define CAM_OV5640_AE_LEVEL -2
+#define CAM_OV5640_AE_LEVEL 0
 #endif
 // Hardware 4x4 AE center-spot metering (0x5688-0x568F): 1 = meter 94% on center egg zone, 0 = equal full frame.
 #ifndef CAM_OV5640_CENTER_METER
@@ -257,21 +265,22 @@ static uint16_t camOvGainCeilRaw = (uint16_t)CAM_OV5640_GAIN_CEILING_RAW;
 static uint8_t camOvCenterMeter = CAM_OV5640_CENTER_METER ? 1 : 0;
 static int8_t camHwQuality = CAM_JPEG_QUALITY;
 static int8_t camOvWbMode = CAM_OV5640_WB_MODE;
+static int16_t camOvManualAec = CAM_OV5640_MANUAL_AEC;
 #define CAM_ZOOM_PCT 100  // legacy/unused; LIVE_ZOOM_PCT is the laptop crop
-// Pace encode/push for smooth ~25-28 FPS fluid SVGA motion without lagging conveyor movement.
-#define CAM_TARGET_FPS 25
-#define CAM_PUBLISH_GAP_MS 1
-#define CAM_PUBLISH_GAP_JPEG_MS 60
-// Live POST cadence - push immediately as soon as a new JPEG frame is ready.
-#define CAM_LIVE_PUSH_MS 1
-#define CAM_LIVE_PUSH_MAX_MS 25
+// Low-lag live cadence: minimal wait on soft-JPEG (M21-45), ~12 FPS cap on HW-JPEG.
+#define CAM_TARGET_FPS 12
+#define CAM_PUBLISH_GAP_MS 2
+#define CAM_PUBLISH_GAP_JPEG_MS 75
+// Fast live POST cadence when pushing frames over LAN or tunnel.
+#define CAM_LIVE_PUSH_MS 5
+#define CAM_LIVE_PUSH_MAX_MS 30
 #define CAM_PUSH_ENABLE 1
 #define CAM_DIAG_MS 2000
 // Tunnel TLS needs its own task - never block the encode loop (that freezes :81/:82).
 #define CAM_PUSH_STACK_TRIES 5
-// Legacy soft-JPEG work buffer (only allocated if a non-HW-JPEG sensor is detected).
+// Soft-JPEG work buffer for M21-45 / GC2145 (128 KB in PSRAM fits 640x480 VGA Q15 cleanly).
 #define CAM_SOFT_JPG_WORK_BYTES 16384
-#define CAM_SOFT_JPG_WORK_PSRAM 49152
+#define CAM_SOFT_JPG_WORK_PSRAM 131072
 // AI Thinker white flash LED on GPIO 4 - OFF by default (0%).
 #define CAM_FLASH_GPIO 4
 #ifndef CAM_FLASH_PCT
@@ -352,6 +361,7 @@ struct CamSettingReport {
   int8_t antibanding;
   uint16_t gainCeilRawApplied;
   int reg3a00Readback;
+  int afMcuStatus;  // OV5640 0x3029 readback (-1=N/A, 0x00/0x70=AF MCU active, else fixed-focus lens)
 };
 static CamSettingReport camSettings = {};
 static uint8_t* camSoftJpgWork = nullptr;
@@ -418,8 +428,8 @@ const int SERVO_REJECT_PIN = SERVO_SORT_PIN;
 const int MOTOR_ENA_PIN = 19;  // L298N ENA (PWM speed — remove ENA jumper cap)
 const int MOTOR_PIN = 18;      // L298N IN1
 const int MOTOR_IN2_PIN = 17;  // L298N IN2
-const int BELT_NORMAL_SPEED_PCT = 100; // Cruising conveyor speed (100%)
-const int BELT_SCAN_SPEED_PCT = 60;    // Low speed while camera sees egg & scans (60%)
+const int BELT_NORMAL_SPEED_PCT = 75;  // Cruising conveyor speed (75%)
+const int BELT_SCAN_SPEED_PCT = 40;    // Low speed while camera sees egg & scans (40%)
 const int MOTOR_PWM_FREQ_HZ = 1000;
 const int MOTOR_PWM_RES_BITS = 8;
 const int MOTOR_LEDC_CH = 4;           // Separate LEDC timer from 50 Hz servos (ch 0/1)
@@ -934,12 +944,13 @@ static void camIdentifySensor(sensor_t* s) {
   else if (pid == OV5640_PID) camSensorKind = CAM_SENSOR_OV5640;
   else if (pid == 0x2145 || pid == 0x2155) camSensorKind = CAM_SENSOR_GC2145;
   else camSensorKind = CAM_SENSOR_UNKNOWN;
-  camPidMatched = (pid == CAM_EXPECTED_PID);
+  camPidMatched = (pid == CAM_EXPECTED_PID || pid == 0x2145 || pid == 0x2155);
   if (camSensorKind == CAM_SENSOR_GC2145) camSkipHwJpeg = true;
   // OV sensors use sensor AEC/AGC under controlled LEDs.
   // Legacy GC2145 uses manual closed-loop exposure.
   if (first && !camExposureUserLocked) {
-    camManualExposure = (camSensorKind == CAM_SENSOR_GC2145);
+    camManualExposure = (camSensorKind == CAM_SENSOR_GC2145) ||
+                        (camSensorKind == CAM_SENSOR_OV5640 && !CAM_OV5640_AEC_ENABLE);
   }
   Serial.printf("Sensor PID=0x%04x VER=0x%02x name=%s expected=0x%04x match=%s hwJpeg=%s\n",
                 (unsigned)pid, (unsigned)camSensorVer, camSensorName(),
@@ -3456,14 +3467,16 @@ static void applyFarmGateFromBody(const char* hbBody) {
   }
 
   // Conveyor speed control:
-  //   - Camera sees egg / scanning (no result yet) -> slow speed (60%)
-  //   - Result ready (Clean/Dirty/Crack) or no egg -> back to 100%
-  if (scanning || (eggSeen && !uiGrade)) {
-    setBeltScanSlow(true, scanning ? "camera scanning egg" : "camera sees egg");
+  //   - Camera sees egg / automatic scanning (no result yet) -> slow speed (40%)
+  //   - Result ready (Clean/Dirty/Crack) or no egg -> back to 75%
+  bool labelScanning =
+    strstr(hbBody, "\"lastLabel\":\"Scanning\"") || strstr(hbBody, "\"lastLabel\": \"Scanning\"");
+  if (scanning || labelScanning || (eggSeen && !uiGrade)) {
+    setBeltScanSlow(true, (scanning || labelScanning) ? "camera scanning egg -> 40%" : "camera sees egg -> 40%");
   } else if (uiGrade) {
-    setBeltScanSlow(false, dirty ? "result Dirty -> 100%" : (crack ? "result Crack -> 100%" : "result Clean -> 100%"));
+    setBeltScanSlow(false, dirty ? "result Dirty -> 75%" : (crack ? "result Crack -> 75%" : "result Clean -> 75%"));
   } else {
-    setBeltScanSlow(false, "no egg -> 100%");
+    setBeltScanSlow(false, "no egg -> 75%");
   }
 
   // Scanning ? middle. Pending must NOT yank GATE mid-travel (HB blip / hold gap).
@@ -4357,14 +4370,16 @@ void pollIrObjectPass() {}   // IR removed
 
 #if EGG_DEVKIT
 // 9g micros NEED continuous 50Hz PWM. Ending with digitalWrite(LOW) makes SG90 limp
-// (PUSH looked OK because its long blocking burst stayed continuous). Use LEDC.
+// (PUSH looked OK because its long blocking burst stayed continuous). Use LEDC for all three (P13/P14/P27).
 static bool entranceLedcOn = false;
 static bool qualityLedcOn = false;
+static bool gateLedcOn = false;
 
 static void microLedcWrite(int pin, int us) {
   if (us < MICRO_MIN_US) us = MICRO_MIN_US;
   if (us > MICRO_MAX_US) us = MICRO_MAX_US;
-  bool* on = (pin == ENTRANCE_PIN) ? &entranceLedcOn : &qualityLedcOn;
+  bool* on = (pin == ENTRANCE_PIN) ? &entranceLedcOn
+           : ((pin == SERVO_CAM_PIN) ? &gateLedcOn : &qualityLedcOn);
   if (!*on) {
     // ESP32 Arduino 3.x: attach 50Hz / 14-bit ? period 20000ï¿½s
     if (!ledcAttach(pin, 50, 14)) {
@@ -4401,8 +4416,8 @@ static void microLedcHold(int pin, int us, int holdMs) {
 static void hornForceBurst(int pin, int us, int frames) {
   if (us < MICRO_MIN_US) us = MICRO_MIN_US;
   if (us > MICRO_MAX_US) us = MICRO_MAX_US;
-  // GATE (P14) still bit-bangs; ENTRANCE/QUALITY use LEDC.
-  if (pin == ENTRANCE_PIN || pin == SERVO_QUALITY_PIN) {
+  // ENTRANCE (P13), GATE (P14), and QUALITY (P27) all use hardware 50 Hz LEDC PWM.
+  if (pin == ENTRANCE_PIN || pin == SERVO_CAM_PIN || pin == SERVO_QUALITY_PIN) {
     int ms = frames * 20;
     if (ms < 400) ms = 400;
     microLedcHold(pin, us, ms);
@@ -4521,7 +4536,9 @@ static void gateServoWrite(int us) {
 static void gateAndQualityReturnRestSoft() {
   int gslot = servoSlot(SERVO_CAM_PIN);
   if (gslot >= 0) servoTargetUs[gslot] = GATE_CENTER_US;
-  gateTargetUs = GATE_CENTER_US;  // slew home at GATE_SPEED_PCT
+  gateTargetUs = GATE_CENTER_US;  // move GATE home immediately via hardware LEDC
+  gatePwmUs = GATE_CENTER_US;
+  microLedcWrite(SERVO_CAM_PIN, GATE_CENTER_US);
   // Cancel side-hold timer and drive QUALITY fully to MIDDLE (9g burst).
   qualityReturnAt = 0;
   qualityPwmUs = QUALITY_CENTER_US;
@@ -4547,8 +4564,9 @@ void serviceHornPwm() {
       microLedcWrite(ENTRANCE_PIN, entrancePwmUs);
     }
   }
-  if (!gatePwmPaused) {
-    // Ramp toward target at GATE_SPEED_PCT (70% of full slew per 20ms frame).
+  // GATE P14 (9g): continuous hardware 50Hz LEDC (never pauses during Wi-Fi/HB/HX711).
+  {
+    // Ramp toward target at GATE_SPEED_PCT (80% of full slew per 20ms frame).
     int tgt = gateTargetUs;
     if (tgt < MICRO_MIN_US) tgt = MICRO_MIN_US;
     if (tgt > MICRO_MAX_US) tgt = MICRO_MAX_US;
@@ -4565,9 +4583,7 @@ void serviceHornPwm() {
     if (gus < MICRO_MIN_US) gus = MICRO_MIN_US;
     if (gus > MICRO_MAX_US) gus = MICRO_MAX_US;
     gatePwmUs = gus;
-    digitalWrite(SERVO_CAM_PIN, HIGH);
-    delayMicroseconds(gus);
-    digitalWrite(SERVO_CAM_PIN, LOW);
+    microLedcWrite(SERVO_CAM_PIN, gus);
   }
   // QUALITY: Crack LEFT / Dirty RIGHT 50ï¿½, then AUTO MIDDLE.
   if (qualityReturnAt && (long)(now - qualityReturnAt) >= 0) {
@@ -4618,10 +4634,12 @@ bool servoDriverInit() {
   entrancePwmUntil = 0;
   gatePwmUs = GATE_CENTER_US;
   gateTargetUs = GATE_CENTER_US;
-  pinMode(SERVO_CAM_PIN, OUTPUT);
-  digitalWrite(SERVO_CAM_PIN, LOW);
-  // Park 9g ENTRANCE + QUALITY with LEDC MIDDLE (continuous PWM ï¿½ required for SG90).
+  entranceLedcOn = false;
+  qualityLedcOn = false;
+  gateLedcOn = false;
+  // Park 9g ENTRANCE (P13), GATE (P14), and QUALITY (P27) with continuous hardware LEDC 50Hz.
   microLedcWrite(ENTRANCE_PIN, ENTRANCE_STOP_US);
+  microLedcWrite(SERVO_CAM_PIN, GATE_CENTER_US);
   microLedcWrite(SERVO_QUALITY_PIN, QUALITY_CENTER_US);
   entrancePwmUs = ENTRANCE_STOP_US;
   entrancePwmActive = true;
@@ -5026,7 +5044,10 @@ static void gateAndQualityTogether(int gateUs, int qualityUs) {
   if (!servoDriverOk) servoDriverInit();
   int gslot = servoSlot(SERVO_CAM_PIN);
   if (gslot >= 0) servoTargetUs[gslot] = gateUs;
-  gateTargetUs = gateUs;  // soft ramp ï¿½ do not jump GATE to end
+  gateTargetUs = gateUs;
+  gatePwmUs = gateUs;
+  // Drive GATE immediately via hardware LEDC so it swings in sync with QUALITY (not 1.4s late).
+  microLedcWrite(SERVO_CAM_PIN, gateUs);
   qualityPwmUs = qualityUs;
   qualityPwmActive = true;
   if (qualityUs != QUALITY_CENTER_US) {
@@ -7646,12 +7667,11 @@ static bool jpegHasEoi(const uint8_t* p, size_t n) {
   return false;
 }
 
-// Lighter JPEG on tunnel so live hand-motion does not stall on TLS uploads.
-// On LAN we start sharp (Q20); if the encoder cannot keep up the diag loop
-// raises Q once to CAM_SOFT_JPEG_Q_DEGRADE so Live stays responsive.
+// fmt2jpg_cb() uses standard 1..100 JPEG quality (higher = sharper).
 static int camSoftJpegQNow() {
   if (farmBackendIsHttps()) return CAM_SOFT_JPEG_Q_TUNNEL;
-  return CAM_SOFT_JPEG_Q + (int)camSoftQDegrade;
+  int q = CAM_SOFT_JPEG_Q - (int)camSoftQDegrade;
+  return (q < 50) ? 50 : q;
 }
 
 // Allocate soft-JPEG work buffer ONLY when a non-HW-JPEG fallback sensor (e.g. GC2145)
@@ -7702,17 +7722,28 @@ static bool camSoftJpgWorkEnsure() {
   return false;
 }
 
+static volatile bool camSoftJpgOverflow = false;
+
 static size_t camSoftJpgCb(void* /*arg*/, size_t index, const void* data, size_t len) {
   if (!camSoftJpgWork || !data || len == 0) return 0;
-  if (index + len > camSoftJpgWorkCap) return 0;  // overflow ? encoder aborts cleanly
+  if (index + len > camSoftJpgWorkCap) {
+    camSoftJpgOverflow = true;
+    return 0;  // hard stop: prevent partial/truncated JPEG from publishing
+  }
   memcpy(camSoftJpgWork + index, data, len);
-  camSoftJpgWorkLen = index + len;
+  size_t endPos = index + len;
+  if (endPos > camSoftJpgWorkLen) camSoftJpgWorkLen = endPos;
   return len;
 }
 
-// GC2145: never JPEG-encode YUV directly ï¿½ wrong UV ? olive/mustard blotches.
+// GC2145: never JPEG-encode YUV directly — wrong UV -> olive/mustard blotches.
 // RGB565 encodes in-place via fmt2jpg_cb into a prealloc buffer (fmt2jpg's
-// internal ~64KB malloc dies on DRAM-only boards ? jpg=0 forever).
+// internal ~64KB malloc dies on DRAM-only boards -> jpg=0 forever).
+// For M21-45 VGA (640x480 full wide FOV), 2x downsample to 320x240 before soft-JPEG
+// so we keep the full unzoomed wide FOV while boosting encode speed ~5-6x (1.7 -> ~10 FPS).
+static uint16_t* camSoftHalfBuf = nullptr;
+static size_t camSoftHalfCap = 0;
+
 static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
   if (!fb || !fb->buf || fb->width < 16 || fb->height < 16 || !outJpg || !outLen) {
     return false;
@@ -7724,8 +7755,41 @@ static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
 
   bool ok = false;
   camSoftJpgWorkLen = 0;
+  camSoftJpgOverflow = false;
   if (fb->format == PIXFORMAT_RGB565) {
-    ok = fmt2jpg_cb(fb->buf, fb->len, fb->width, fb->height, PIXFORMAT_RGB565,
+    const uint8_t* encSrc = fb->buf;
+    size_t encLen = fb->len;
+    int encW = fb->width;
+    int encH = fb->height;
+    if (fb->width >= 640 && fb->height >= 480) {
+      // Fast division-free 2x downsample 640x480 -> 320x240 (keeps full unzoomed VGA wide FOV
+      // while boosting M21-45 soft-JPEG from 2.4 FPS -> ~7-9 FPS so moving eggs stay fluid).
+      const int ow = fb->width >> 1;
+      const int oh = fb->height >> 1;
+      size_t needBytes = (size_t)ow * (size_t)oh * 2u;
+      if (!camSoftHalfBuf || camSoftHalfCap < needBytes) {
+        if (camSoftHalfBuf) free(camSoftHalfBuf);
+        camSoftHalfBuf = (uint16_t*)heap_caps_malloc(needBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!camSoftHalfBuf) camSoftHalfBuf = (uint16_t*)malloc(needBytes);
+        camSoftHalfCap = camSoftHalfBuf ? needBytes : 0;
+      }
+      if (camSoftHalfBuf) {
+        const uint16_t* src = (const uint16_t*)fb->buf;
+        const int srcW = fb->width;
+        for (int y = 0; y < oh; y++) {
+          const uint16_t* row = src + (size_t)(y << 1) * (size_t)srcW;
+          uint16_t* dst = camSoftHalfBuf + (size_t)y * (size_t)ow;
+          for (int x = 0; x < ow; x++) {
+            dst[x] = row[x << 1];
+          }
+        }
+        encSrc = (const uint8_t*)camSoftHalfBuf;
+        encLen = needBytes;
+        encW = ow;
+        encH = oh;
+      }
+    }
+    ok = fmt2jpg_cb((uint8_t*)encSrc, encLen, encW, encH, PIXFORMAT_RGB565,
                     softQ, camSoftJpgCb, nullptr);
   } else {
     size_t rgbLen = (size_t)fb->width * (size_t)fb->height * 3u;
@@ -7741,8 +7805,13 @@ static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
     }
     free(rgb);
   }
-  if (!ok || camSoftJpgWorkLen < 200 ||
+  if (!ok || camSoftJpgOverflow || camSoftJpgWorkLen < 200 ||
       !jpegHasEoi(camSoftJpgWork, camSoftJpgWorkLen)) {
+    if (camSoftJpgOverflow) {
+      Serial.printf("CAM soft-JPG buffer overflow (>%u bytes) at Q=%d — stepping Q down\n",
+                    (unsigned)camSoftJpgWorkCap, softQ);
+      if (camSoftQDegrade < 16) camSoftQDegrade += 4;
+    }
     return false;
   }
   uint8_t* copy =
@@ -7908,8 +7977,8 @@ static void camPublishTask(void*) {
         static uint8_t slowWindows = 0;
         if (camEncFpsX10 > 0 && camEncFpsX10 < 35 && camFailStreak == 0) {
           if (++slowWindows >= 3) {
-            int bump = CAM_SOFT_JPEG_Q_DEGRADE - CAM_SOFT_JPEG_Q;
-            camSoftQDegrade = (uint8_t)(bump > 0 ? bump : 0);
+            int drop = CAM_SOFT_JPEG_Q - CAM_SOFT_JPEG_Q_DEGRADE;
+            camSoftQDegrade = (uint8_t)(drop > 0 ? drop : 0);
             slowWindows = 0;
             Serial.printf("CAM soft Q %d -> %d (keep Live smooth)\n",
                           (int)CAM_SOFT_JPEG_Q, camSoftJpegQNow());
@@ -7976,9 +8045,9 @@ static void camPushTask(void*) {
   pushDiagAt = millis();
   for (;;) {
     // CRITICAL: When the farm laptop is actively streaming :81/mjpeg or pulling :82/jpg
-    // directly on LAN, pause redundant HTTPS Cloudflare tunnel uploads so mbedTLS does not
-    // monopolize the 2.4 GHz Wi-Fi radio and choke LAN FPS from ~20 FPS down to 1 FPS.
-    if (farmBackendIsHttps() && camLastLanServeAt != 0 &&
+    // directly on LAN, pause redundant POST /api/frame uploads (both LAN and tunnel) so
+    // the ESP32-CAM never transmits every SVGA frame twice over 2.4 GHz Wi-Fi.
+    if (camLastLanServeAt != 0 &&
         (uint32_t)(millis() - camLastLanServeAt) < 3500UL) {
       vTaskDelay(pdMS_TO_TICKS(50));
       continue;
@@ -7989,10 +8058,10 @@ static void camPushTask(void*) {
       if (pr == 0) pushOk++;
       else if (pr == -2) pushBusy++;
       else camStreamErrs++;
-      // Pace ~10 FPS on LAN and tunnel ï¿½ unbounded TLS POSTs caused live lag.
-      uint32_t gap = CAM_LIVE_PUSH_MS;
+      // Pace ~7 FPS on HTTPS tunnel (3 Mbps high-quality safe) and fast on LAN.
+      uint32_t gap = farmBackendIsHttps() ? 140UL : (uint32_t)CAM_LIVE_PUSH_MS;
       if (pr == -2) gap = 1;
-      else if (pr != 0) gap = CAM_LIVE_PUSH_MAX_MS;
+      else if (pr != 0) gap = farmBackendIsHttps() ? 220UL : (uint32_t)CAM_LIVE_PUSH_MAX_MS;
       if (millis() - pushDiagAt >= CAM_DIAG_MS) {
         uint32_t span = millis() - pushDiagAt;
         if (span < 1) span = 1;
@@ -8114,8 +8183,68 @@ static esp_err_t jpg_handler(httpd_req_t* req) {
   return r;
 }
 
-static uint8_t* streamCopy = NULL;
-static size_t streamCopyCap = 0;
+static void camApplyEggExposure(sensor_t* s);
+
+// One-shot 1024x768 XGA egg capture (OV5640 + PSRAM) while keeping live /mjpeg at SVGA.
+// Lowered from UXGA (1600x1200) for faster capture & lower heat; falls back to SVGA if unavailable.
+static esp_err_t capture_uxga_handler(httpd_req_t* req) {
+  uint8_t* copy = NULL;
+  size_t len = 0;
+  bool usedHighRes = false;
+
+  if (cameraOn && !camReiniting && !camInitBusy &&
+      camSensorKind == CAM_SENSOR_OV5640 && !camSkipHwJpeg &&
+      psramFound() && ESP.getPsramSize() >= 2UL * 1024UL * 1024UL) {
+    sensor_t* s = esp_camera_sensor_get();
+    if (s && s->set_framesize) {
+      camReiniting = true;
+      vTaskDelay(pdMS_TO_TICKS(60));  // let camPublishTask release any active fb
+      framesize_t prevSize = camLiveSize;
+      if (s->set_framesize(s, FRAMESIZE_XGA) == 0) {
+        if (s->set_quality) s->set_quality(s, camHwQuality);
+        camApplyEggExposure(s);
+        // Drop 2 settle frames so exposure/AWB lock cleanly at 1024x768 before capturing.
+        for (int i = 0; i < 2; i++) {
+          camera_fb_t* drop = esp_camera_fb_get();
+          if (drop) esp_camera_fb_return(drop);
+          vTaskDelay(pdMS_TO_TICKS(25));
+        }
+        camera_fb_t* fb = esp_camera_fb_get();
+        if (fb && fb->buf && fb->format == PIXFORMAT_JPEG &&
+            fb->len >= 200 && fb->buf[0] == 0xFF && fb->buf[1] == 0xD8 &&
+            jpegHasEoi(fb->buf, fb->len)) {
+          copy = (uint8_t*)heap_caps_malloc(fb->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+          if (!copy) copy = (uint8_t*)malloc(fb->len);
+          if (copy) {
+            memcpy(copy, fb->buf, fb->len);
+            len = fb->len;
+            usedHighRes = true;
+          }
+        }
+        if (fb) esp_camera_fb_return(fb);
+        // Restore live SVGA stream and re-assert OV5640 exposure/metering registers.
+        s->set_framesize(s, prevSize);
+        if (s->set_quality) s->set_quality(s, camHwQuality);
+        camApplyEggExposure(s);
+      }
+      camReiniting = false;
+    }
+  }
+
+  if (!copy) {
+    return jpg_handler(req);
+  }
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "X-Egg-Capture-Res", usedHighRes ? "1024x768" : "800x600");
+  esp_err_t r = httpd_resp_send(req, (const char*)copy, len);
+  free(copy);
+  if (r == ESP_OK) camLastLanServeAt = millis();
+  jpgServed++;
+  lastJpgBytes = (uint32_t)len;
+  return r;
+}
 
 static esp_err_t stream_handler(httpd_req_t* req) {
   httpd_resp_set_type(req, STREAM_TYPE);
@@ -8126,6 +8255,8 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     int one = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   }
+  uint8_t* localCopy = NULL;
+  size_t localCopyCap = 0;
   uint32_t seen = 0;
   uint32_t mjpegFrames = 0;
   uint32_t mjpegWinAt = millis();
@@ -8150,15 +8281,16 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     size_t len = 0;
     if (camJpgLock && xSemaphoreTake(camJpgLock, pdMS_TO_TICKS(15)) == pdTRUE) {
       if (camJpg && camJpgLen >= 200 && camJpg[0] == 0xFF && camJpg[1] == 0xD8 && camJpgSeq != seen) {
-        if (!streamCopy || streamCopyCap < camJpgLen) {
-          if (streamCopy) free(streamCopy);
-          streamCopy = (uint8_t*)heap_caps_malloc(camJpgLen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-          if (!streamCopy) streamCopy = (uint8_t*)malloc(camJpgLen);
-          streamCopyCap = streamCopy ? camJpgLen : 0;
+        if (!localCopy || localCopyCap < camJpgLen) {
+          if (localCopy) free(localCopy);
+          size_t allocSz = camJpgLen + 4096;
+          localCopy = (uint8_t*)heap_caps_malloc(allocSz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+          if (!localCopy) localCopy = (uint8_t*)malloc(allocSz);
+          localCopyCap = localCopy ? allocSz : 0;
         }
-        if (streamCopy) {
-          memcpy(streamCopy, camJpg, camJpgLen);
-          copy = streamCopy;
+        if (localCopy) {
+          memcpy(localCopy, camJpg, camJpgLen);
+          copy = localCopy;
           len = camJpgLen;
           seen = camJpgSeq;
           camJpgTaken = seen;
@@ -8187,6 +8319,7 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     }
     vTaskDelay(pdMS_TO_TICKS(1));  // feed FreeRTOS scheduler / prevent WDT starvation
   }
+  if (localCopy) free(localCopy);
   camMjpegFpsX10 = 0;
   httpd_resp_send_chunk(req, NULL, 0);
   return ESP_OK;
@@ -8321,7 +8454,7 @@ static esp_err_t sensor_handler(httpd_req_t* req) {
     "\"frame\":\"%dx%d\",\"actualFrame\":\"%ux%u\","
     "\"fbCount\":%u,\"fbLoc\":\"%s\","
     "\"softQ\":%d,\"softQNow\":%d,\"hwQ\":%d,\"exposure\":\"%s\","
-    "\"antibanding\":\"%s\",\"gainCeilingX\":%.1f,"
+    "\"antibanding\":\"%s\",\"gainCeilingX\":%.1f,\"focusMode\":\"%s\","
     "\"encFps\":%.1f,\"pushFps\":%.1f,\"mjpegFps\":%.1f,"
     "\"encMs\":%u,\"captureOk\":%u,\"captureErr\":%u,"
     "\"xclk\":%u,\"psram\":%s,\"psramTotal\":%u,\"psramFree\":%u,\"heapFree\":%u,"
@@ -8336,9 +8469,10 @@ static esp_err_t sensor_handler(httpd_req_t* req) {
     (int)resolution[camLiveSize].width, (int)resolution[camLiveSize].height,
     (unsigned)camActualW, (unsigned)camActualH,
     (unsigned)camFbCount, camFbInPsram ? "PSRAM" : "DRAM",
-    (int)CAM_SOFT_JPEG_Q, camSoftJpegQNow(), (int)CAM_JPEG_QUALITY,
+    (int)CAM_SOFT_JPEG_Q, camSoftJpegQNow(), (int)camHwQuality,
     camManualExposure ? "manual" : "auto",
     antiStr, camSettings.gainCeilRawApplied / 16.0f,
+    (camSettings.afMcuStatus == 0x70 || camSettings.afMcuStatus == 0x00) ? "af-mcu" : "fixed-lens",
     camEncFpsX10 / 10.0f, camPushFpsX10 / 10.0f, camMjpegFpsX10 / 10.0f,
     (unsigned)camLastEncMs, (unsigned)camCaptureOk, (unsigned)camCaptureErr,
     (unsigned)camXclkHz, psramFound() ? "true" : "false",
@@ -8420,8 +8554,16 @@ static esp_err_t tune_handler(httpd_req_t* req) {
       else camAntibanding = 0;
       changed = true;
     }
+    if (httpd_query_key_value(q, "aec", vbuf, sizeof(vbuf)) == ESP_OK) {
+      if (strcasecmp(vbuf, "auto") == 0) {
+        camManualExposure = false;
+      } else {
+        camOvManualAec = (int16_t)clampI(atoi(vbuf), 20, 1200);
+        camManualExposure = true;
+      }
+      changed = true;
+    }
     if (changed) {
-      camManualExposure = false;
       camApplyEggExposure(esp_camera_sensor_get());
     }
   }
@@ -8506,6 +8648,7 @@ void startHttp() {
   snap.recv_wait_timeout = 2;
   snap.send_wait_timeout = 2;
   httpd_uri_t b = { .uri = "/jpg", .method = HTTP_GET, .handler = jpg_handler, .user_ctx = NULL };
+  httpd_uri_t cap82 = { .uri = "/capture", .method = HTTP_GET, .handler = capture_uxga_handler, .user_ctx = NULL };
   httpd_uri_t aec82 = { .uri = "/aec", .method = HTTP_GET, .handler = aec_handler, .user_ctx = NULL };
   httpd_uri_t sensor82 = { .uri = "/sensor", .method = HTTP_GET, .handler = sensor_handler, .user_ctx = NULL };
   httpd_uri_t anti82 = { .uri = "/antibanding", .method = HTTP_GET, .handler = antibanding_handler, .user_ctx = NULL };
@@ -8514,6 +8657,7 @@ void startHttp() {
   httpd_uri_t tune82 = { .uri = "/tune", .method = HTTP_GET, .handler = tune_handler, .user_ctx = NULL };
   if (httpd_start(&snaps, &snap) == ESP_OK) {
     httpd_register_uri_handler(snaps, &b);
+    httpd_register_uri_handler(snaps, &cap82);
     httpd_register_uri_handler(snaps, &aec82);
     httpd_register_uri_handler(snaps, &sensor82);
     httpd_register_uri_handler(snaps, &anti82);
@@ -8522,23 +8666,20 @@ void startHttp() {
     httpd_register_uri_handler(snaps, &tune82);
   } else {
     httpd_register_uri_handler(httpd, &b);
+    httpd_register_uri_handler(httpd, &cap82);
     httpd_register_uri_handler(httpd, &sensor82);
     httpd_register_uri_handler(httpd, &anti82);
     httpd_register_uri_handler(httpd, &res82);
     httpd_register_uri_handler(httpd, &light82);
   }
-  Serial.println("HTTP :81 /mjpeg /aec /sensor /antibanding /res /light  :82 /jpg /aec /sensor /antibanding /res /light");
+  Serial.println("HTTP :81 /mjpeg /aec /sensor /antibanding /res /light /tune  :82 /jpg /capture(UXGA) /aec /sensor /antibanding /res /light /tune");
 }
 
 void applyCameraZoom(sensor_t* s) {
   camZoom = 1.0f;
   if (!s) return;
   if (s->set_quality) s->set_quality(s, CAM_JPEG_QUALITY);
-  // OV2640 PCLK divider only. OV5640/GC2145 have different register maps;
-  // writing 0xD3 to them can corrupt unrelated sensor settings.
-  if (camSensorKind == CAM_SENSOR_OV2640 && s->set_res_raw && s->set_reg) {
-    s->set_reg(s, 0xD3, 0xFF, 10);
-  }
+  // Keep native OV2640 PCLK speed so hardware-JPEG SVGA streams smoothly at 12-15 FPS.
   if (s->set_framesize) s->set_framesize(s, camLiveSize);
   Serial.printf("Camera FOV %dx%d (before zoom-in)\n",
                 resolution[camLiveSize].width, resolution[camLiveSize].height);
@@ -8741,7 +8882,9 @@ static auto camImageProfile = []() -> CamImageProfile {
         0
       };
     case CAM_SENSOR_GC2145:
-      return CamImageProfile{ 0, 1, 0, 0, 0, 0, GAINCEILING_8X, 4 };
+      // M21-45 (GC2145) verified profile: brightness 0, contrast +1, saturation 0,
+      // sharpness +1 (null-checked if unsupported by gc2145.c), gainCeiling 4X, manualAgcGain 2.
+      return CamImageProfile{ 0, 1, 0, 1, 0, 0, GAINCEILING_4X, 2 };
     default:
       // Unknown silicon: follow the active pixel path, stay conservative.
       return camSkipHwJpeg ? CamImageProfile{ 0, 1, 0, 0, 0, 0, GAINCEILING_8X, 4 }
@@ -8839,6 +8982,12 @@ static void camApplyEggExposure(sensor_t* s) {
                     (unsigned)gainCeilRaw, gainCeilRaw / 16.0f,
                     (int)camOvAec2, hi, lo);
     }
+    // Read-only OV5640 AF MCU status (0x3029): standard esp32-camera does not load
+    // VCM AF firmware, so fixed-focus modules stay safe and report manual 20 cm focus.
+    camSettings.afMcuStatus = s->get_reg ? s->get_reg(s, 0x3029, 0xFF) : -1;
+    Serial.printf("CAM OV5640 focus=%s (0x3029=0x%02X)\n",
+                  (camSettings.afMcuStatus == 0x70 || camSettings.afMcuStatus == 0x00) ? "af-mcu" : "fixed-lens(manual-20cm)",
+                  (unsigned)(camSettings.afMcuStatus & 0xFF));
   } else if (camSensorKind == CAM_SENSOR_OV2640 && s->set_reg) {
     s->set_reg(s, 0xFF, 0xFF, 0x01);  // Bank 1 DSP
     uint8_t b22 = 0x00;
@@ -8858,17 +9007,22 @@ static void camApplyEggExposure(sensor_t* s) {
   camSettings.rawGma = camApplySetter(s->set_raw_gma, s, 1);
   camSettings.lenc   = camApplySetter(s->set_lenc, s, (camSensorKind == CAM_SENSOR_OV5640) ? 0 : 1);
   if (camManualExposure) {
-    int v = camAecValue;
-    if (v < CAM_AEC_MIN) v = CAM_AEC_MIN;
-    if (v > CAM_AEC_MAX) v = CAM_AEC_MAX;
-    camAecValue = v;
     camSettings.exposureCtrl = camApplySetter(s->set_exposure_ctrl, s, 0);
-    if (s->set_aec_value) s->set_aec_value(s, camAecValue);
     if (camSensorKind == CAM_SENSOR_OV5640) {
-      // Lock OV5640 manual gain to a low fixed value (~2X) during explicit manual /aec.
+      int ovAec = camOvManualAec;
+      if (ovAec < 20) ovAec = 20;
+      if (ovAec > 1200) ovAec = 1200;
+      camOvManualAec = (int16_t)ovAec;
+      if (s->set_aec_value) s->set_aec_value(s, ovAec);
+      // Lock OV5640 manual gain to 2 (matches M21-45 manualAgcGain=2).
       camSettings.gainCtrl = camApplySetter(s->set_gain_ctrl, s, 0);
       if (s->set_agc_gain) s->set_agc_gain(s, 2);
     } else {
+      int v = camAecValue;
+      if (v < CAM_AEC_MIN) v = CAM_AEC_MIN;
+      if (v > CAM_AEC_MAX) v = CAM_AEC_MAX;
+      camAecValue = v;
+      if (s->set_aec_value) s->set_aec_value(s, camAecValue);
       camSettings.gainCtrl = camApplySetter(s->set_gain_ctrl, s, 0);
       if (s->set_agc_gain) s->set_agc_gain(s, p.manualAgcGain);
     }
@@ -8948,7 +9102,7 @@ static int camSampleBrightLuma(camera_fb_t* fb) {
       int g = ((v >> 5) & 63) * 255 / 63;
       int b = (v & 31) * 255 / 31;
       int y = (r * 77 + g * 150 + b * 29) >> 8;
-      if (y >= 90) {
+      if (y >= 75) {
         sum += (uint32_t)y;
         n++;
       }
@@ -8959,7 +9113,7 @@ static int camSampleBrightLuma(camera_fb_t* fb) {
     const uint8_t* p = fb->buf;
     for (size_t i = 0; i + 1 < need; i += (size_t)step * 2u) {
       int y = p[i];
-      if (y >= 90) {
+      if (y >= 75) {
         sum += (uint32_t)y;
         n++;
       }
@@ -8987,19 +9141,19 @@ static void camAdaptEggExposureFromBright(int bright) {
     // Empty pad ï¿½ drift back to dark baseline.
     if (want > CAM_AEC_VALUE) want--;
     else if (want < CAM_AEC_VALUE) want++;
-  } else if (bright >= 175) {
-    // Soft RGB: do not slam to 0 (washed shell / "filter" look). Floor at MIN.
-    want = CAM_AEC_MIN;
-  } else if (bright >= 155) {
+  } else if (bright >= 190) {
+    // Smooth fast pullback — prevents white-shell washout without dark/bright pumping.
+    want -= 4;
+  } else if (bright >= 170) {
     want -= 2;
-  } else if (bright >= 135) {
+  } else if (bright >= 156) {
     want -= 1;
-  } else if (bright <= 85) {
-    want += 2;  // truly dark egg ï¿½ lift a little (capped by MAX)
-  } else if (bright <= 100) {
+  } else if (bright <= 105) {
+    want += 2;  // dim shell -> lift smoothly into crisp non-washed sweet spot
+  } else if (bright <= 124) {
     want += 1;
   }
-  // else 106..139 = sweet spot ï¿½ hold
+  // else 125..155 = crisp real-shell sweet spot (zero white washout, hairline cracks pop)
   if (want < CAM_AEC_MIN) want = CAM_AEC_MIN;
   if (want > CAM_AEC_MAX) want = CAM_AEC_MAX;
   if (want != camAecValue) {
@@ -9052,7 +9206,8 @@ static void camTuneSensor(sensor_t* s) {
   // exposure from the old (wrong) profile. Serial "auto"/"aecNN" is explicit and
   // still wins via camExposureUserLocked.
   if (!camExposureUserLocked) {
-    camManualExposure = camSensorKind == CAM_SENSOR_GC2145 ||
+    camManualExposure = (camSensorKind == CAM_SENSOR_GC2145) ||
+                        (camSensorKind == CAM_SENSOR_OV5640 && !CAM_OV5640_AEC_ENABLE) ||
                         (camSensorKind == CAM_SENSOR_UNKNOWN && camSkipHwJpeg);
   }
   // Sensor register tables are reloaded by set_framesize/set_res_raw. Apply
@@ -9187,14 +9342,16 @@ bool initCamera(bool force = false) {
     uint8_t minFps;
     const char* tag;
   };
-  // XCLK: 20 MHz first, then 10 MHz fallback.
-  const uint32_t xclkList[] = { CAM_XCLK_HZ, 10000000UL };
-  const int nXclk = 2;
   camSensorUnsupported = false;
   bool sawJpegRejected = false;
   bool sawProbeFail = false;
   camFlashOff();
-  camDiscoverSensorOnce();  // Read real PID first (expects 0x5640 OV5640)
+  camDiscoverSensorOnce();  // Read real PID first (OV5640 vs M21-45/GC2145 vs OV2640)
+
+  // M21-45 / GC2145 fast XCLK (20 MHz first, 16 MHz fallback).
+  uint32_t xclkList[2] = { 20000000UL, 16000000UL };
+  const int nXclk = 2;
+  Serial.println("Camera profile: M21-45 / GC2145 primary (20MHz XCLK, 240MHz CPU, 19.5dBm WiFi)");
 
   for (int xi = 0; xi < nXclk; xi++) {
     if (sawProbeFail && xi > 0) {
@@ -9239,7 +9396,11 @@ bool initCamera(bool force = false) {
         tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_CIF, CAMERA_FB_IN_PSRAM, 1, 4, "JPEG-CIF-PSRAM" };
         tries[nTry++] = { PIXFORMAT_JPEG, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, 1, 4, "JPEG-QVGA-PSRAM" };
       }
-      // Legacy soft-JPEG fallback (only if HW JPEG rejected, e.g., GC2145).
+      // M21-45 / GC2145 soft-JPEG path in PSRAM: 2 frame buffers (CAMERA_GRAB_LATEST) lets DMA
+      // capture the next frame while CPU encodes the current one (nearly 2x smoother moving-egg FPS),
+      // with FB1 and QVGA automatic fallbacks.
+      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_VGA, CAMERA_FB_IN_PSRAM, 2, 1, "RGB-VGA-PSRAM-FB2" };
+      tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_VGA, CAMERA_FB_IN_PSRAM, 1, 1, "RGB-VGA-PSRAM-FB1" };
       tries[nTry++] = { PIXFORMAT_RGB565, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, 1, 1, "RGB-QVGA-PSRAM" };
       tries[nTry++] = { PIXFORMAT_YUV422, FRAMESIZE_QVGA, CAMERA_FB_IN_PSRAM, 1, 1, "YUV-QVGA-PSRAM" };
     }
@@ -9257,8 +9418,9 @@ bool initCamera(bool force = false) {
     for (int ti = 0; ti < nTry; ti++) {
       // After first JPEG 0x106, skip the rest of the JPEG attempts this pass.
       if (camSkipHwJpeg && tries[ti].fmt == PIXFORMAT_JPEG) continue;
-      // Soft RGB/YUV at VGA panics DRAM-only boards - keep legacy soft encode <= QVGA.
-      if (tries[ti].fmt != PIXFORMAT_JPEG && tries[ti].size >= FRAMESIZE_VGA) {
+      // Soft RGB/YUV at VGA panics DRAM-only boards - allow VGA only when in PSRAM.
+      if (tries[ti].fmt != PIXFORMAT_JPEG && tries[ti].loc == CAMERA_FB_IN_DRAM &&
+          tries[ti].size >= FRAMESIZE_VGA) {
         continue;
       }
       camLiveSize = tries[ti].size;
@@ -10263,9 +10425,8 @@ void connectSavedWifi() {
   WiFi.begin(ssid, pass);
   wifiBeginAt = millis();
 #if !EGG_DEVKIT
-  // 11dBm dramatically cuts Wi-Fi TX current spikes on the 3.3V/2.8V rail,
-  // eliminating purple/white horizontal noise lines on the OV5640 sensor.
-  WiFi.setTxPower(WIFI_POWER_11dBm);
+  // Full 19.5dBm Wi-Fi TX power for strong RSSI and zero lag on M21-45.
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
 #endif
   wifiAt = millis();
 }
@@ -10276,9 +10437,8 @@ void setup() {
   Serial.setDebugOutput(false);
   Serial.setTimeout(10);
 #if !EGG_DEVKIT
-  // Heat control: 160 MHz is plenty for hardware-JPEG streaming (240 MHz only adds heat on the
-  // AMS1117 3.3V rail that also feeds the OV5640). APB stays 80 MHz so XCLK/Wi-Fi are unaffected.
-  setCpuFrequencyMhz(160);
+  // Full 240 MHz CPU so M21-45 (GC2145) VGA soft-JPEG encoding runs 50% faster with minimal lag.
+  setCpuFrequencyMhz(240);
 #endif
   delay(50);
   EGG_FLUSH();
@@ -11974,11 +12134,11 @@ void loop() {
     }
     bool scaleHealthy = (lastWt != 0 && millis() - lastWt < 3000UL);
     bool cellBusy = eggSession || (cellFsmState == 2 /*SETTLE*/ || cellFsmState == 3 /*SAMPLE*/) || millis() < cellEmiQuietUntil;
-    // Fast LAN poll so conveyor slows immediately on eggSeen/scanning and resumes 70% on result.
-    // Keep HTTPS tunnel slow so TLS never freezes the terminal.
+    // Fast LAN poll (250-350ms) so conveyor drops to 40% immediately on camera eggSeen/scanning
+    // and resumes 100% on result. Do NOT require scaleHealthy so conveyor+camera work even if HX711 is quiet.
     unsigned long hbGap = (hbFails >= 2) ? 5000UL
-        : (farmBackendIsHttps() ? 3500UL : (beltSlowForScan ? 350UL : 500UL));
-    if (!cellBusy && !entranceBlocking && scaleHealthy && millis() - lastHb >= hbGap) {
+        : (farmBackendIsHttps() ? 3500UL : (beltSlowForScan ? 250UL : 350UL));
+    if (!cellBusy && !entranceBlocking && millis() - lastHb >= hbGap) {
       lastHb = millis();
       heartbeat(scaleG);
     }

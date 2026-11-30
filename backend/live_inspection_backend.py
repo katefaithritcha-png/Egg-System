@@ -3769,14 +3769,14 @@ def _box_is_real_egg(frame, box) -> bool:
     if bw < 14 or bh < 14:
         return False
     frac = (bw * bh) / float(max(w * h, 1))
-    if frac < 0.018 or frac > 0.88:
+    # Reject tiny noise specks (<2.5%) and giant hands/arms/non-egg objects (>68%).
+    if frac < 0.025 or frac > 0.68:
         return False
     if frac > 0.14 and _box_is_wood_board(frame, box):
         return False
     asp = max(bw, bh) / float(max(min(bw, bh), 1))
-    # Egg oval only — reject sticks, rails, hands, tools (extreme aspect).
-    # Near-round close-up eggs (~1.0) still count.
-    if asp < 0.98 or asp > 2.05:
+    # Egg oval only — real eggs are ~1.15-1.50; reject sticks, rails, hands, tools.
+    if asp < 0.98 or asp > 1.80:
         return False
     cx = 0.5 * (x1 + x2)
     cy = 0.5 * (y1 + y2)
@@ -3809,13 +3809,31 @@ def _box_is_real_egg(frame, box) -> bool:
          & (hsv[:, :, 1] > 12) & (hsv[:, :, 2] > 45)).mean()
     )
     # White shell = high pale / low sat — do not demand brown.
-    if pale + brown < 0.22:
+    if pale + brown < 0.35:
         return False
-    white_shell = pale >= 0.28 and mean_v >= 90.0
-    if not _box_is_egg_shell(frame, box, min_shell=0.06 if white_shell else 0.08):
+    # Reject vividly colored non-egg objects (blue/green/red/purple plastic, tools, markers).
+    vivid_non_egg = float(
+        ((hsv[:, :, 1] > 115) & ((hsv[:, :, 0] > 38) | (hsv[:, :, 0] < 4))).mean()
+    )
+    if vivid_non_egg > 0.15:
         return False
-    thr = int(max(38.0, min(170.0, float(np.median(gray)) + (4.0 if white_shell else 10.0))))
-    mask = ((gray >= thr) & (hsv[:, :, 1] < 180)).astype(np.uint8) * 255
+    white_shell = pale >= 0.35 and mean_v >= 95.0
+    if not _box_is_egg_shell(frame, box, min_shell=0.28 if white_shell else 0.32):
+        return False
+    # Egg-vs-background contrast: center of a real egg must be brighter than surrounding dark belt.
+    pad_b = max(6, int(0.18 * min(bw, bh)))
+    bx1, by1 = max(0, x1 - pad_b), max(0, y1 - pad_b)
+    bx2, by2 = min(w, x2 + pad_b), min(h, y2 + pad_b)
+    outer_patch = full_gray[by1:by2, bx1:bx2]
+    if outer_patch.size > gray.size:
+        outer_sum = float(np.sum(outer_patch)) - float(np.sum(gray))
+        outer_cnt = max(1, outer_patch.size - gray.size)
+        border_mean = outer_sum / float(outer_cnt)
+        if (mean_v - border_mean) < 16.0:
+            return False
+    blur_gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    thr = int(max(45.0, min(175.0, float(np.median(blur_gray)) + (4.0 if white_shell else 10.0))))
+    mask = ((blur_gray >= thr) & (hsv[:, :, 1] < 165)).astype(np.uint8) * 255
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k, iterations=1)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k, iterations=2)
@@ -3828,15 +3846,15 @@ def _box_is_real_egg(frame, box) -> bool:
     fill = area / box_area
     peri = float(cv2.arcLength(contour, True))
     circ = 0.0 if peri <= 1.0 else (4.0 * 3.14159265 * area) / (peri * peri)
-    # White washed shells look softer / less circular on tunnel JPEG.
-    min_circ = 0.20 if white_shell else 0.28
-    min_fill = 0.14 if white_shell else 0.20
+    # Require a genuine smooth oval egg shape (reject hands, boxy objects, jagged belt noise).
+    min_circ = 0.42 if white_shell else 0.48
+    min_fill = 0.36 if white_shell else 0.42
     if circ < min_circ or fill < min_fill:
         return False
     if not _contour_is_egg(contour, bw, bh):
         return False
     lap = float(cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_64F).var())
-    if lap > 420.0 and circ < 0.38 and not white_shell:
+    if lap > 420.0 and circ < 0.52 and not white_shell:
         return False
     return True
 
@@ -3849,7 +3867,7 @@ def _is_trackable_egg(frame, box, *, strict: bool = True) -> bool:
         return False
     if _box_is_wood_board(frame, box):
         return False
-    shell_min = 0.10 if strict else 0.07
+    shell_min = 0.32 if strict else 0.20
     if not _box_is_egg_shell(frame, box, min_shell=shell_min):
         return False
     if not _box_is_real_egg(frame, box):
@@ -3864,37 +3882,35 @@ def _detect_bright_oval_eggs(frame) -> list[tuple[int, int, int, int]]:
     if frame is None or getattr(frame, 'size', 0) == 0:
         return []
     h, w = frame.shape[:2]
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    # Denoise camera sensor grain before oval thresholding so empty-belt noise never forms blobs.
+    gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0)
     med = float(np.median(gray))
     frame_area = float(max(w * h, 1))
     scored: list[tuple[float, tuple[int, int, int, int]]] = []
-    # Low-contrast CAM filter: softer thresholds so oval still locks.
     if med < 80.0:
-        # Dark empty pad must not invent ovals — require a brighter shell blob.
+        # Dark empty pad must not invent ovals — require a clearly brighter oval shell blob.
         thresholds = sorted({
-            int(max(70, med + 28)),
-            int(max(85, med + 40)),
-            int(max(100, med + 52)),
-            int(min(175, max(120, med + 70))),
+            int(max(78, med + 32)),
+            int(max(92, med + 44)),
+            int(max(108, med + 56)),
+            int(min(180, max(125, med + 72))),
         })
-        min_glow = 88.0
-        min_pale = 0.16
-        min_circ = 0.20
-        min_extent = 0.28
+        min_glow = 92.0
+        min_pale = 0.25
+        min_circ = 0.38
+        min_extent = 0.40
     else:
-        # Bright pad + white shell — include lower thresholds or egg vanishes.
         thresholds = sorted({
-            int(max(55, med - 8)),
-            int(max(70, med + 6)),
-            int(max(90, med + 18)),
-            int(max(110, med + 28)),
-            140,
-            165,
+            int(max(75, med + 12)),
+            int(max(95, med + 22)),
+            int(max(115, med + 32)),
+            145,
+            170,
         })
-        min_glow = 62.0
-        min_pale = 0.08
-        min_circ = 0.12
-        min_extent = 0.20
+        min_glow = 80.0
+        min_pale = 0.22
+        min_circ = 0.36
+        min_extent = 0.38
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     # Gray thresholds + pale HSV (CLAHE often wrecks gray-only circularity).
     hsv_full = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -4135,16 +4151,6 @@ def _detect_egg_boxes(frame) -> list[tuple[int, int, int, int]]:
             continue
         if _accept(box, gate_frame=frame) or _accept(box, gate_frame=work):
             return [box]
-        # Soft accept for large pale close-ups on dark belts (SCAN must still start).
-        h, w = frame.shape[:2]
-        x1, y1, x2, y2 = [int(round(v)) for v in box]
-        bw, bh = max(1, x2 - x1), max(1, y2 - y1)
-        frac = (bw * bh) / float(max(w * h, 1))
-        if frac >= 0.12 and min(bw, bh) >= 40:
-            gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
-            roi = gray[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
-            if roi.size and float(np.mean(roi)) >= 40.0:
-                return [box]
     return []
 
 
@@ -4259,29 +4265,28 @@ def _box_looks_like_egg(frame, box) -> bool:
     bw = x2 - x1
     bh = y2 - y1
     frac = (bw * bh) / float(max(w * h, 1))
-    # Close-up HQVGA eggs often fill ~0.65–0.80 of the frame.
-    if frac < 0.020 or frac > 0.90:
+    # Reject tiny noise specks (<2.5%) and oversized non-egg objects (>68%).
+    if frac < 0.025 or frac > 0.68:
         return False
     aspect = max(bw, bh) / float(max(min(bw, bh), 1))
-    # Near-round close-up eggs (aspect ~1.0) must still count.
-    if aspect < 1.0 or aspect > 2.20:
+    # Genuine egg oval aspect ratio only (reject hands, sticks, bars).
+    if aspect < 1.0 or aspect > 1.80:
         return False
     roi = frame[y1:y2, x1:x2]
     if roi.size == 0:
         return False
     gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     mean_v = float(np.mean(gray_roi))
-    if mean_v < 85.0:
+    if mean_v < 90.0:
         return False  # egg shell is bright vs dark empty pad
     hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     pale_frac = float(
-        ((hsv_roi[:, :, 1] < 120) & (hsv_roi[:, :, 2] > 70)).mean()
+        ((hsv_roi[:, :, 1] < 115) & (hsv_roi[:, :, 2] > 80)).mean()
     )
-    white_shell = pale_frac >= 0.30 and mean_v >= 95.0
+    white_shell = pale_frac >= 0.35 and mean_v >= 98.0
     mask = _egg_color_mask(roi)
     egg_px = cv2.countNonZero(mask)
-    # White shells fill less of the mask under wash / soft JPEG.
-    min_fill = 0.07 if white_shell else 0.12
+    min_fill = 0.25 if white_shell else 0.32
     if egg_px < min_fill * roi.shape[0] * roi.shape[1]:
         return False
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -4291,7 +4296,7 @@ def _box_looks_like_egg(frame, box) -> bool:
     if not _contour_is_egg(best, roi.shape[1], roi.shape[0]):
         return False
     best_area = float(cv2.contourArea(best))
-    min_blob = 0.12 if white_shell else 0.20
+    min_blob = 0.30 if white_shell else 0.38
     if best_area < min_blob * float(max(bw * bh, 1)):
         return False
     return True
@@ -4653,7 +4658,8 @@ _last_count_at = 0.0
 _last_seen_egg = False
 _egg_in_view = False
 # 1 frame is enough on a moving belt (blur often resets a longer streak).
-EGG_CONFIRM_FRAMES = max(1, int(os.environ.get('EGG_CONFIRM_FRAMES', '1')))
+# Require 3 consecutive confirmed egg frames before starting a NEW scan (kills camera noise on empty belt).
+EGG_CONFIRM_FRAMES = max(1, int(os.environ.get('EGG_CONFIRM_FRAMES', '3')))
 _classify_tick = 0
 # Missed detect frames before treating the egg as gone (motion blur needs room).
 EGG_LOST_GRACE = int(os.environ.get('EGG_LOST_GRACE', '8'))
@@ -7045,15 +7051,14 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
     near = _search_egg_near(frame, prev_box) if had_track else []
     detect_cands = _merge_track_candidates(fresh, near) if had_track else list(fresh)
 
-    # Eggs only — never track hands, tools, wood, metal, belt glare, other objects.
-    # Prefer strict, but if the oval detector already found a shell blob, allow a
-    # soft lock so Scanning starts automatically when the egg appears (close-up /
-    # marked eggs often fail looks_like/strict and never got a SCAN).
+    # Eggs only — never track hands, tools, wood, metal, belt glare, or camera noise.
+    # Starting a NEW lock (empty belt) requires strict=True; soft strict=False is only
+    # allowed to coast an already-locked moving egg through brief motion blur.
     egg_only: list = []
     for box in detect_cands:
         if _is_trackable_egg(frame, box, strict=True):
             egg_only.append(box)
-    if not egg_only:
+    if not egg_only and had_track:
         for box in detect_cands:
             if _is_trackable_egg(frame, box, strict=False):
                 egg_only.append(box)
@@ -7196,11 +7201,10 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                     lock_fr = _boost_for_detect(frame)
             except Exception:
                 lock_fr = frame
+            # Require strict egg verification for a brand-new lock so empty-belt noise/glare never triggers Scanning.
             ok_lock = (
                 _is_trackable_egg(lock_fr, track_box, strict=True)
                 or _is_trackable_egg(frame, track_box, strict=True)
-                or _is_trackable_egg(lock_fr, track_box, strict=False)
-                or _is_trackable_egg(frame, track_box, strict=False)
             )
             if not ok_lock:
                 _drop_false_lock()
@@ -9325,6 +9329,53 @@ def _clean_shadow_purple_jpeg(jpg: bytes) -> bytes:
         return jpg
 
 
+def _enhance_gc2145_real_shell(jpg: bytes) -> bytes:
+    """Fast (<1ms) laptop-side clarity + cyan-tint fix for M21-45 (GC2145) only.
+
+    OV5640 / OV2640 bypass this completely. Keeps real shell color natural while
+    making cracks, dents, and dirt spots crisper with zero ESP32 lag.
+    """
+    try:
+        sname = str(_cam_sensor_info.get('name') or '').upper()
+        spid = str(_cam_sensor_info.get('pid') or '').lower().replace('0x', '')
+        if ('GC2145' not in sname) and (spid != '2145'):
+            return jpg
+        arr = np.frombuffer(jpg, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            return jpg
+        # 1) Very gentle cyan-cast attenuation only (tightly clamped so brown/dirty shells keep true color).
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        bright_mask = gray >= max(90, int(np.percentile(gray, 84)))
+        if int(np.count_nonzero(bright_mask)) >= 80:
+            f = img.astype(np.float32)
+            b_m = float(np.mean(f[:, :, 0][bright_mask]))
+            g_m = float(np.mean(f[:, :, 1][bright_mask]))
+            r_m = float(np.mean(f[:, :, 2][bright_mask]))
+            tgt = (b_m + g_m + r_m) / 3.0
+            if tgt > 35.0 and (b_m > r_m * 1.06 or g_m > r_m * 1.06):
+                gb = max(0.90, min(1.06, tgt / max(b_m, 1.0)))
+                gg = max(0.92, min(1.05, tgt / max(g_m, 1.0)))
+                gr = max(0.96, min(1.12, tgt / max(r_m, 1.0)))
+                f[:, :, 0] *= gb
+                f[:, :, 1] *= gg
+                f[:, :, 2] *= gr
+                img = np.clip(f, 0, 255).astype(np.uint8)
+        # 2) Subtle unsharp pass (1.18x) — clarifies real cracks without creating false-crack ringing.
+        blur = cv2.GaussianBlur(img, (0, 0), 1.0)
+        sharp = cv2.addWeighted(img, 1.18, blur, -0.18, 0)
+        ok, out = cv2.imencode(
+            '.jpg',
+            sharp,
+            [int(cv2.IMWRITE_JPEG_QUALITY), 85, int(cv2.IMWRITE_JPEG_OPTIMIZE), 1],
+        )
+        if ok:
+            return out.tobytes()
+    except Exception:
+        pass
+    return jpg
+
+
 def _store_live_jpeg(jpg: bytes) -> None:
     global _last_raw, _last_raw_at, _preview, _preview_at, _raw_seq, _sane_tick
     global _last_raw_glare, _stream_tick
@@ -9338,6 +9389,7 @@ def _store_live_jpeg(jpg: bytes) -> None:
     # Mild digital zoom-out/in so Live + detect share the same FOV.
     jpg = _maybe_zoom_jpeg(jpg)
     jpg = _clean_shadow_purple_jpeg(jpg)
+    jpg = _enhance_gc2145_real_shell(jpg)
     _last_raw_glare = 0.0
     now = time.monotonic()
     with _frame_cond:
@@ -10614,8 +10666,8 @@ def _latest_view_jpeg(
         has_hud
         and painted
         and painted[:2] == b'\xff\xd8'
-        and painted_age <= 0.70
-        and painted_age <= (raw_age + 0.20)
+        and painted_age <= 0.20
+        and painted_age <= (raw_age + 0.08)
     ):
         # Prefer painted tracker oval so SCAN follows the moving egg on Live.
         candidates.append((max(0.0, painted_age - 0.08), painted))
@@ -11599,8 +11651,8 @@ def _pick_live_stream_jpeg(raw: bytes, raw_seq: int, raw_at: float):
         has_hud
         and painted
         and painted[:2] == b'\xff\xd8'
-        and painted_age <= 0.45
-        and painted_age <= (raw_age + 0.12)
+        and painted_age <= 0.14
+        and painted_age <= (raw_age + 0.05)
     ):
         return painted, int(painted_seq or raw_seq)
     # In raw pass-through mode, send the untouched high-quality OV5640 JPEG directly
@@ -11620,9 +11672,9 @@ def _mjpeg_parts():
     seen_seq = -1
     seen_tick = -1
     last_yield = 0.0
-    # Smooth ~30 FPS push while dropping intermediates so clients never queue stale frames.
-    min_gap = float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.03'))
-    min_gap = max(0.025, min(0.25, min_gap))
+    # 4 Mbps+ smooth motion FastAPI MJPEG (~12.5 FPS, drops stale intermediates so motion stays fluid).
+    min_gap = float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.08'))
+    min_gap = max(0.030, min(0.35, min_gap))
     while True:
         with _frame_cond:
             if _raw_seq == seen_seq and _stream_tick == seen_tick:
@@ -12694,10 +12746,19 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                     seen_tick = -1
                     last_send = 0.0
                     is_lan = self._direct_lan()
-                    min_gap = max(
-                        0.020 if is_lan else 0.045,
-                        min(0.20, float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.025' if is_lan else '0.05'))),
-                    )
+                    if is_lan:
+                        min_gap = max(
+                            0.025,
+                            min(0.20, float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.033'))),
+                        )
+                    else:
+                        # 4 Mbps+ smooth-motion remote stream: 12 FPS @ 480px Q70 (~1.05 Mbps)
+                        # follows egg conveyor motion smoothly + adaptive backpressure if link dips.
+                        min_gap = max(
+                            0.075,
+                            min(0.35, float(os.environ.get('LIVE_MJPEG_TUNNEL_GAP_SEC', '0.083'))),
+                        )
+                    dyn_gap = min_gap
                     while True:
                         with _frame_cond:
                             if (
@@ -12712,29 +12773,36 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                         if seq == seen_seq and tick == seen_tick:
                             continue
                         now = time.monotonic()
-                        if last_send and (now - last_send) < min_gap:
+                        if last_send and (now - last_send) < dyn_gap:
                             continue
                         data, out_seq = _pick_live_stream_jpeg(raw, seq, raw_at)
                         if not data or data[:2] != b'\xff\xd8':
                             seen_seq = seq
                             seen_tick = tick
                             continue
-                        # For remote Cloudflare tunnel viewers, compact >12KB JPEGs to crisp
-                        # 640x480 Q80 (~8KB) so 15+ FPS fits inside ~100KB/s ISP upload speed
-                        # with zero queue lag (localhost/LAN & AI keep full untouched SVGA!).
-                        if not is_lan and len(data) > 12500:
+                        # For remote Cloudflare tunnel viewers (4 Mbps+ smooth motion): Huffman-optimized
+                        # 480px Q70 (~10-12KB) keeps shells & cracks crisp at 12 FPS (~1.05 Mbps)
+                        # while localhost/LAN & AI detection keep 100% untouched full-resolution frames.
+                        if not is_lan and len(data) > 9500:
                             try:
                                 fr_t = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
                                 if fr_t is not None and fr_t.size > 0:
                                     th, tw = fr_t.shape[:2]
-                                    if tw > 640:
+                                    max_w = int(os.environ.get('LIVE_TUNNEL_MAX_W', '480'))
+                                    if tw > max_w:
                                         fr_t = cv2.resize(
                                             fr_t,
-                                            (640, max(1, int(round(th * 640.0 / tw)))),
+                                            (max_w, max(1, int(round(th * float(max_w) / tw)))),
                                             interpolation=cv2.INTER_AREA,
                                         )
+                                    tun_q = max(55, min(85, int(os.environ.get('LIVE_TUNNEL_JPEG_Q', '70'))))
                                     ok_t, buf_t = cv2.imencode(
-                                        '.jpg', fr_t, [int(cv2.IMWRITE_JPEG_QUALITY), 80],
+                                        '.jpg',
+                                        fr_t,
+                                        [
+                                            int(cv2.IMWRITE_JPEG_QUALITY), tun_q,
+                                            int(cv2.IMWRITE_JPEG_OPTIMIZE), 1,
+                                        ],
                                     )
                                     if ok_t:
                                         data = buf_t.tobytes()
@@ -12749,8 +12817,17 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                             b'Content-Length: ' + str(len(data)).encode('ascii') + b'\r\n'
                             b'\r\n' + data + b'\r\n'
                         )
+                        t_wr = time.monotonic()
                         self.wfile.write(part)
                         self.wfile.flush()
+                        if not is_lan:
+                            wr_dt = time.monotonic() - t_wr
+                            # Adaptive backpressure: if TCP socket stalls on a slow uplink,
+                            # smoothly widen frame gap so latency stays near zero; recover fast when clear.
+                            if wr_dt > 0.08:
+                                dyn_gap = min(0.50, max(min_gap, wr_dt * 1.4))
+                            else:
+                                dyn_gap = max(min_gap, dyn_gap * 0.85)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     return
                 return

@@ -1032,6 +1032,7 @@ class AppState extends ChangeNotifier {
 
   Timer? _livePollingTimer;
   bool _metricsPollInFlight = false;
+  DateTime? _lastRecordsPollAt;
   final http.Client _farmHttp = http.Client();
   /// Keep LIVE badge sticky for brief tunnel blips after camera was seen online.
   DateTime? _lastCameraLiveAt;
@@ -1105,14 +1106,18 @@ class AppState extends ChangeNotifier {
   DateTime? get sessionExpiresAt => _sessionExpiresAt;
 
   void startLiveInspectionPolling({
-    // Realtime detect labels — keep metrics close to the camera poll rate.
-    Duration interval = const Duration(milliseconds: 350),
+    // 4 Mbps+ smooth motion cadence: 650ms on hosted HTTPS tunnel, 400ms on LAN/native.
+    Duration? interval,
   }) {
+    final Duration effectiveInterval = interval ??
+        (ApiConfig.isHostedHttpsWeb
+            ? const Duration(milliseconds: 650)
+            : const Duration(milliseconds: 400));
     _livePollingTimer?.cancel();
     ensureDailyProductionRollover();
     unawaited(_pollLiveInspectionMetrics());
     _livePollingTimer = Timer.periodic(
-      interval,
+      effectiveInterval,
       (_) {
         ensureDailyProductionRollover(persist: false);
         _pollLiveInspectionMetrics();
@@ -1229,22 +1234,28 @@ class AppState extends ChangeNotifier {
               : const Duration(seconds: 4);
           // Cache-bust so browsers/CDN never serve a stale empty board.
           final int bust = DateTime.now().millisecondsSinceEpoch;
-          // Metrics first. /records must not hold the live board while the
-          // tunnel is slow — recentRecords on /metrics is the same tick.
+          // Metrics every tick; throttle full /records to every 5s on 3 Mbps links
+          // (recentRecords inside /metrics already delivers real-time live updates).
+          final DateTime nowPoll = DateTime.now();
+          final bool needRecords = _lastRecordsPollAt == null ||
+              nowPoll.difference(_lastRecordsPollAt!) >=
+                  const Duration(seconds: 5);
           final Future<http.Response> metricsFut = _farmHttp
               .get(
                 Uri.parse('$base/metrics?_=$bust'),
                 headers: _authHeaders,
               )
               .timeout(timeout);
-          final Future<http.Response?> recordsFut = _farmHttp
-              .get(
-                Uri.parse('$base/records?_=$bust'),
-                headers: _authHeaders,
-              )
-              .timeout(timeout)
-              .then<http.Response?>((http.Response r) => r)
-              .catchError((_) => null);
+          final Future<http.Response?>? recordsFut = needRecords
+              ? _farmHttp
+                  .get(
+                    Uri.parse('$base/records?_=$bust'),
+                    headers: _authHeaders,
+                  )
+                  .timeout(timeout)
+                  .then<http.Response?>((http.Response r) => r)
+                  .catchError((_) => null)
+              : null;
           http.Response candidate;
           try {
             candidate = await metricsFut;
@@ -1254,10 +1265,15 @@ class AppState extends ChangeNotifier {
           if (candidate.statusCode == 200 && candidate.body.isNotEmpty) {
             metricsResp = candidate;
             usedBase = base;
-            recordsResp = await recordsFut.timeout(
-              const Duration(milliseconds: 1500),
-              onTimeout: () => null,
-            );
+            if (recordsFut != null) {
+              recordsResp = await recordsFut.timeout(
+                const Duration(milliseconds: 1500),
+                onTimeout: () => null,
+              );
+              if (recordsResp != null) {
+                _lastRecordsPollAt = nowPoll;
+              }
+            }
             break;
           }
         } catch (_) {
