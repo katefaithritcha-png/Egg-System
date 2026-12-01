@@ -43,7 +43,7 @@
 // NEVER flash EGG_DEVKIT=1 onto the CAM.
 // Workflow: set 1 ? Upload COM5 ? set 0 ? Upload CAM.
 // WEIGH FIRST: leave 1 while tuning HX711 / SORT / PUSH (CAM later).
-#define EGG_DEVKIT 0
+#define EGG_DEVKIT 1
 // 1 = 1 kg load cell (egg station). 20 = old 20 kg cell (not used).
 #define LOAD_CELL_KG 1
 // 1 = HX711 bench only (WiFi OFF). 0 = full online station (WiFi + servos).
@@ -411,12 +411,12 @@ static void camSetLastError(const char* msg) {
 #define HREF_GPIO_NUM 23
 #define PCLK_GPIO_NUM 22
 
-// Station servo map (expansion yellow S holes) ï¿½ names match the job:
-//   P13 ENTRANCE | P14 GATE (9g) | P25 PUSH (MG995) | P26 SORT | P27 QUALITY
-// Pins/functions unchanged ï¿½ only the physical servos were swapped on GATE?PUSH.
-const int ENTRANCE_PIN = 13;    // positional ï¿½ RIGHT 30ï¿½ then auto MIDDLE
-const int SERVO_GATE_PIN = 14;  // GATE ï¿½ micro 9g ï¿½ Clean LEFT / Crackï¿½Dirty RIGHT / idle MIDDLE
-const int SERVO_PUSH_PIN = 25;  // PUSH ï¿½ MG995 ï¿½ only after SORT has set the size lane
+// Station servo map (expansion yellow S holes) — names match the job:
+//   P13 ENTRANCE (9g) | P14 GATE (MG995/MG996) | P25 PUSH (9g) | P26 SORT | P27 QUALITY (9g)
+// Pins/functions unchanged — physical servos swapped: GATE=MG995/MG996, PUSH=micro 9g.
+const int ENTRANCE_PIN = 13;    // positional — RIGHT 30° then auto MIDDLE
+const int SERVO_GATE_PIN = 14;  // GATE — MG995/MG996 — Clean LEFT / Crack·Dirty RIGHT / idle MIDDLE
+const int SERVO_PUSH_PIN = 25;  // PUSH — micro 9g — only after SORT has set the size lane
 const int SERVO_SORT_PIN = 26;  // SORT ï¿½ 1 SMALL / 2 MEDIUM / 3 LARGE / 4 JUMBO
 #if EGG_DEVKIT
 const int SERVO_QUALITY_PIN = 27;  // QUALITY Y ï¿½ Crack LEFT bin1 / Dirty RIGHT bin2
@@ -581,25 +581,25 @@ long lastTareSpan = 0;    // ADC flicker at last tare â€” high = bad zero =
 bool tareSuspect = false;
 const unsigned long EGG_ARM_TIMEOUT_MS = 35000UL;
 const int MOTOR_DUTY = 170;
-// Micro 9g (SG90-class): ENTRANCE / GATE / QUALITY ï¿½ safe pulse 500ï¿½2400ï¿½s.
-// MG995 (metal): PUSH ï¿½ wider 500ï¿½2500ï¿½s. Jobs unchanged; only horn hardware swapped.
+// Micro 9g (SG90-class): ENTRANCE / PUSH / QUALITY — safe pulse 500–2400µs.
+// MG995/MG996 (metal): GATE — wider 500–2500µs. Jobs unchanged; only horn hardware swapped.
 const int MICRO_MIN_US = 500;
 const int MICRO_MAX_US = 2400;
-const int MICRO_US_PER_DEG = 11;  // ~11ï¿½s/deg within 500ï¿½2400
+const int MICRO_US_PER_DEG = 11;  // ~11µs/deg within 500–2400
 const int MG995_MIN_US = 500;
 const int MG995_MAX_US = 2500;
-const int MG995_US_PER_DEG = 11;  // ~11ï¿½s/deg within 500ï¿½2500 ï¿½ 180ï¿½
-// GATE P14 = micro 9g degrees: Clean 0ï¿½ | Middle 90ï¿½ | Crack/Dirty 180ï¿½.
+const int MG995_US_PER_DEG = 11;  // ~11µs/deg within 500–2500 ≈ 180°
+// GATE P14 = MG995/MG996 degrees: Clean 0° | Middle 90° | Crack/Dirty 180°.
 const int GATE_MID_DEG = 90;
 const int GATE_CLEAN_DEG = 0;
 const int GATE_REJECT_DEG = 180;
-// ï¿½s = 500 + degï¿½11 (clamped to 500ï¿½2400).
-const int GATE_CENTER_US = MICRO_MIN_US + (GATE_MID_DEG * MICRO_US_PER_DEG);     // 90ï¿½  ? 1490
-const int GATE_LEFT_US = MICRO_MIN_US + (GATE_CLEAN_DEG * MICRO_US_PER_DEG);     // 0ï¿½   ? 500 (Clean)
+// µs = 500 + deg×11 (clamped to 500–2500 for MG995/MG996).
+const int GATE_CENTER_US = MG995_MIN_US + (GATE_MID_DEG * MG995_US_PER_DEG);     // 90°  → 1490
+const int GATE_LEFT_US = MG995_MIN_US + (GATE_CLEAN_DEG * MG995_US_PER_DEG);     // 0°   → 500 (Clean)
 const int GATE_RIGHT_US =
-  (MICRO_MIN_US + (GATE_REJECT_DEG * MICRO_US_PER_DEG) > MICRO_MAX_US)
-    ? MICRO_MAX_US
-    : (MICRO_MIN_US + (GATE_REJECT_DEG * MICRO_US_PER_DEG));                     // 180ï¿½ ? 2400
+  (MG995_MIN_US + (GATE_REJECT_DEG * MG995_US_PER_DEG) > MG995_MAX_US)
+    ? MG995_MAX_US
+    : (MG995_MIN_US + (GATE_REJECT_DEG * MG995_US_PER_DEG));                     // 180° → 2480
 // Motion speed: 100 = as-fast-as-commanded, 70 = slower ramp each 20ms PWM frame.
 const int GATE_SPEED_PCT = 80;
 const int GATE_SLEW_FULL_US = 100;  // ï¿½s stepped per 20ms at 100% speed
@@ -639,15 +639,15 @@ const unsigned long SORT_AIM_HOLD_MS = 700;           // blocking aim pulse (one
 const unsigned long SORT_SETTLE_MS = 500;             // aim wait after hold, then PUSH
 const unsigned long SORT_PASS_MS = 350;               // dwell after PUSH so egg clears diverter
 const unsigned long SORT_CYCLE_MAX_MS = 8000UL;       // watchdog: force SORT/PUSH home
-// PUSH P25 = MG995: rest/start 45ï¿½ ? swing to 180ï¿½ ? return to 45ï¿½.
-// ï¿½s = 500 + degï¿½11 (clamped 500ï¿½2500). Instant command (no step ramp).
+// PUSH P25 = micro 9g (SG90): rest/start 45° → swing to 180° → return to 45°.
+// µs = 500 + deg×11 (clamped 500–2400 for micro 9g). Instant command (no step ramp).
 const int PUSH_HOME_DEG = 45;               // rest / start angle
 const int PUSH_END_DEG = 180;               // full throw end
-const int PUSH_HOME_US = MG995_MIN_US + (PUSH_HOME_DEG * MG995_US_PER_DEG);  // 45ï¿½ ? 995
+const int PUSH_HOME_US = MICRO_MIN_US + (PUSH_HOME_DEG * MICRO_US_PER_DEG);  // 45° → 995
 const int PUSH_STROKE_US =
-  (MG995_MIN_US + (PUSH_END_DEG * MG995_US_PER_DEG) > MG995_MAX_US)
-    ? MG995_MAX_US
-    : (MG995_MIN_US + (PUSH_END_DEG * MG995_US_PER_DEG));                   // 180ï¿½ ? 2480
+  (MICRO_MIN_US + (PUSH_END_DEG * MICRO_US_PER_DEG) > MICRO_MAX_US)
+    ? MICRO_MAX_US
+    : (MICRO_MIN_US + (PUSH_END_DEG * MICRO_US_PER_DEG));                    // 180° → 2400
 const int PUSH_DEG = (PUSH_END_DEG - PUSH_HOME_DEG);  // swing span (~135ï¿½)
 const int PUSH_OUT_FRAMES = 24;             // drive to 180ï¿½ until throw finishes
 const int PUSH_HOME_FRAMES = 20;            // drive hard back to 45ï¿½
@@ -3586,9 +3586,8 @@ static void applyFarmGateFromBody(const char* hbBody) {
         Serial.printf(
           "UI %s seq=%lu ï¿½ GATE RIGHT + QUALITY 50ï¿½ ? AUTO MIDDLE after %lums\n",
           dirty ? "Dirty" : "Crack", gateSeq, (unsigned long)QUALITY_SIDE_MS);
-        // Do NOT claimServoGpio here ï¿½ gpio_reset kills LEDC on 9g QUALITY.
-        // Dirty ? RIGHT 50ï¿½, Crack ? LEFT 50ï¿½, then auto middle (qualityReturnAt).
-        qualityServoWrite(qUs);
+        // Do NOT claimServoGpio here — gpio_reset kills LEDC on 9g QUALITY.
+        // Drive GATE RIGHT + QUALITY (Dirty RIGHT 50° / Crack LEFT 50°) together in sync.
         gateAndQualityTogether(GATE_RIGHT_US, qUs);
         gateAngle = 1;
         awaitNextEgg = false;
@@ -4306,9 +4305,9 @@ int servoSlot(int pin) {
 void servoApply(int slot) {
   if (slot < 0 || slot > 3) return;
   int us = servoTargetUs[slot];
-  // Slot 1 = PUSH MG995 (500ï¿½2500). Slot 2 = GATE 9g (500ï¿½2400).
-  const int usMin = (slot == 1) ? MG995_MIN_US : ((slot == 2) ? MICRO_MIN_US : 500);
-  const int usMax = (slot == 1) ? MG995_MAX_US : ((slot == 2) ? MICRO_MAX_US : 2500);
+  // Slot 1 = PUSH micro 9g (500–2400). Slot 2 = GATE MG995/MG996 (500–2500).
+  const int usMin = (slot == 1) ? MICRO_MIN_US : ((slot == 2) ? MG995_MIN_US : 500);
+  const int usMax = (slot == 1) ? MICRO_MAX_US : ((slot == 2) ? MG995_MAX_US : 2500);
   if (us < usMin) us = usMin;
   if (us > usMax) us = usMax;
   servoTargetUs[slot] = us;
@@ -4351,10 +4350,10 @@ static void servoFrameCb(void* /*arg*/) {
     if (pin == SERVO_SIZE_PIN && pushStrokeActive) continue;
 #endif
     int us = servoTargetUs[i];
-    const int usMin = (pin == SERVO_SIZE_PIN) ? MG995_MIN_US
-                     : ((pin == SERVO_CAM_PIN) ? MICRO_MIN_US : 500);
-    const int usMax = (pin == SERVO_SIZE_PIN) ? MG995_MAX_US
-                     : ((pin == SERVO_CAM_PIN) ? MICRO_MAX_US : 2500);
+    const int usMin = (pin == SERVO_SIZE_PIN) ? MICRO_MIN_US
+                     : ((pin == SERVO_CAM_PIN) ? MG995_MIN_US : 500);
+    const int usMax = (pin == SERVO_SIZE_PIN) ? MICRO_MAX_US
+                     : ((pin == SERVO_CAM_PIN) ? MG995_MAX_US : 2500);
     if (us < usMin) us = usMin;
     if (us > usMax) us = usMax;
     digitalWrite(pin, HIGH);
@@ -4376,8 +4375,10 @@ static bool qualityLedcOn = false;
 static bool gateLedcOn = false;
 
 static void microLedcWrite(int pin, int us) {
-  if (us < MICRO_MIN_US) us = MICRO_MIN_US;
-  if (us > MICRO_MAX_US) us = MICRO_MAX_US;
+  const int usMin = (pin == SERVO_CAM_PIN) ? MG995_MIN_US : MICRO_MIN_US;
+  const int usMax = (pin == SERVO_CAM_PIN) ? MG995_MAX_US : MICRO_MAX_US;
+  if (us < usMin) us = usMin;
+  if (us > usMax) us = usMax;
   bool* on = (pin == ENTRANCE_PIN) ? &entranceLedcOn
            : ((pin == SERVO_CAM_PIN) ? &gateLedcOn : &qualityLedcOn);
   if (!*on) {
@@ -4414,8 +4415,10 @@ static void microLedcHold(int pin, int us, int holdMs) {
 }
 
 static void hornForceBurst(int pin, int us, int frames) {
-  if (us < MICRO_MIN_US) us = MICRO_MIN_US;
-  if (us > MICRO_MAX_US) us = MICRO_MAX_US;
+  const int usMin = (pin == SERVO_CAM_PIN) ? MG995_MIN_US : MICRO_MIN_US;
+  const int usMax = (pin == SERVO_CAM_PIN) ? MG995_MAX_US : MICRO_MAX_US;
+  if (us < usMin) us = usMin;
+  if (us > usMax) us = usMax;
   // ENTRANCE (P13), GATE (P14), and QUALITY (P27) all use hardware 50 Hz LEDC PWM.
   if (pin == ENTRANCE_PIN || pin == SERVO_CAM_PIN || pin == SERVO_QUALITY_PIN) {
     int ms = frames * 20;
@@ -4522,10 +4525,10 @@ static void entranceServoWrite(int us) {
 }
 
 static void gateServoWrite(int us) {
-  // GATE is micro 9g after the hardware swap ï¿½ stay in 500ï¿½2400ï¿½s.
+  // GATE is MG995/MG996 after the hardware swap — stay in 500–2500µs.
   // Do not jump: set target and let serviceHornPwm() slew at GATE_SPEED_PCT.
-  if (us < MICRO_MIN_US) us = MICRO_MIN_US;
-  if (us > MICRO_MAX_US) us = MICRO_MAX_US;
+  if (us < MG995_MIN_US) us = MG995_MIN_US;
+  if (us > MG995_MAX_US) us = MG995_MAX_US;
   int slot = servoSlot(SERVO_CAM_PIN);
   if (slot >= 0) servoTargetUs[slot] = us;
   gateTargetUs = us;
@@ -4564,12 +4567,12 @@ void serviceHornPwm() {
       microLedcWrite(ENTRANCE_PIN, entrancePwmUs);
     }
   }
-  // GATE P14 (9g): continuous hardware 50Hz LEDC (never pauses during Wi-Fi/HB/HX711).
+  // GATE P14 (MG995/MG996): continuous hardware 50Hz LEDC (never pauses during Wi-Fi/HB/HX711).
   {
     // Ramp toward target at GATE_SPEED_PCT (80% of full slew per 20ms frame).
     int tgt = gateTargetUs;
-    if (tgt < MICRO_MIN_US) tgt = MICRO_MIN_US;
-    if (tgt > MICRO_MAX_US) tgt = MICRO_MAX_US;
+    if (tgt < MG995_MIN_US) tgt = MG995_MIN_US;
+    if (tgt > MG995_MAX_US) tgt = MG995_MAX_US;
     int gus = gatePwmUs;
     int step = GATE_SLEW_US;
     if (step < 1) step = 1;
@@ -4580,8 +4583,8 @@ void serviceHornPwm() {
       gus -= step;
       if (gus < tgt) gus = tgt;
     }
-    if (gus < MICRO_MIN_US) gus = MICRO_MIN_US;
-    if (gus > MICRO_MAX_US) gus = MICRO_MAX_US;
+    if (gus < MG995_MIN_US) gus = MG995_MIN_US;
+    if (gus > MG995_MAX_US) gus = MG995_MAX_US;
     gatePwmUs = gus;
     microLedcWrite(SERVO_CAM_PIN, gus);
   }
@@ -4777,10 +4780,10 @@ void serviceEntrance() {
 }
 
 #if EGG_DEVKIT
-// Dedicated P25 MG995 pulses (shared 50Hz timer went silent between stroke?home = glitch).
+// Dedicated P25 micro 9g pulses (shared 50Hz timer went silent between stroke→home = glitch).
 static void pushPulsePos(int us, int frames) {
-  if (us < MG995_MIN_US) us = MG995_MIN_US;
-  if (us > MG995_MAX_US) us = MG995_MAX_US;
+  if (us < MICRO_MIN_US) us = MICRO_MIN_US;
+  if (us > MICRO_MAX_US) us = MICRO_MAX_US;
   if (frames < 1) frames = 1;
   if (frames > 80) frames = 80;
   ledcDetach(SERVO_SIZE_PIN);
@@ -4796,7 +4799,7 @@ static void pushPulsePos(int us, int frames) {
   digitalWrite(SERVO_SIZE_PIN, LOW);
 }
 
-// When PUSH starts: 45ï¿½ ? 180ï¿½ ? back to 45ï¿½ (no step ramp).
+// When PUSH starts: 45° → 180° → back to 45° (no step ramp).
 static void pushDoStrokeAndHome() {
   if (pushStrokeActive) return;
   pushStrokeActive = true;
@@ -4804,23 +4807,23 @@ static void pushDoStrokeAndHome() {
   int slot = servoSlot(SERVO_SIZE_PIN);
 
   int toUs = PUSH_STROKE_US;
-  if (toUs < MG995_MIN_US) toUs = MG995_MIN_US;
-  if (toUs > MG995_MAX_US) toUs = MG995_MAX_US;
+  if (toUs < MICRO_MIN_US) toUs = MICRO_MIN_US;
+  if (toUs > MICRO_MAX_US) toUs = MICRO_MAX_US;
   int outFrames = PUSH_OUT_FRAMES;
   if (outFrames < 12) outFrames = 12;
   int homeFrames = PUSH_HOME_FRAMES;
   if (homeFrames < 12) homeFrames = 12;
 
 #if !SERIAL_WEIGHT_ONLY
-  Serial.printf("PUSH P25 ï¿½ %dï¿½?%dï¿½ (us %d?%d), then back to %dï¿½\n",
+  Serial.printf("PUSH P25 [9g] — %d°→%d° (us %d→%d), then back to %d°\n",
                 PUSH_HOME_DEG, PUSH_END_DEG, PUSH_HOME_US, toUs, PUSH_HOME_DEG);
 #endif
 
-  // 0) Start / rest at 45ï¿½.
+  // 0) Start / rest at 45°.
   if (slot >= 0) servoTargetUs[slot] = PUSH_HOME_US;
   pushPulsePos(PUSH_HOME_US, 4);
 
-  // 1) Swing to 180ï¿½ (instant command ï¿½ MG995 spins full speed).
+  // 1) Swing to 180° (instant command — micro 9g spins full speed).
   if (slot >= 0) servoTargetUs[slot] = toUs;
   pushPulsePos(toUs, outFrames);
 
@@ -4961,13 +4964,13 @@ void servicePush() {
 }
 
 void servoWriteUs(int pin, int us) {
-  // PUSH = MG995 (500ï¿½2500). ENTRANCE/QUALITY/GATE = micro 9g (500ï¿½2400).
+  // GATE = MG995/MG996 (500–2500). ENTRANCE/PUSH/QUALITY = micro 9g (500–2400).
   int usMin = 500;
   int usMax = 2500;
-  if (pin == SERVO_SIZE_PIN) {
+  if (pin == SERVO_CAM_PIN) {
     usMin = MG995_MIN_US;
     usMax = MG995_MAX_US;
-  } else if (pin == ENTRANCE_PIN || pin == SERVO_CAM_PIN
+  } else if (pin == ENTRANCE_PIN || pin == SERVO_SIZE_PIN
 #if EGG_DEVKIT
              || pin == SERVO_QUALITY_PIN
 #endif
@@ -5035,10 +5038,10 @@ void qualityServoWrite(int us) {
   if (toSide) qualityPulsePos(us, 15);
 }
 
-// Arm GATE + QUALITY: GATE slews at GATE_SPEED_PCT; QUALITY dedicated 9g burst.
+// Arm GATE (MG995/MG996) + QUALITY (9g): GATE via LEDC; QUALITY dedicated 9g burst.
 static void gateAndQualityTogether(int gateUs, int qualityUs) {
-  if (gateUs < MICRO_MIN_US) gateUs = MICRO_MIN_US;
-  if (gateUs > MICRO_MAX_US) gateUs = MICRO_MAX_US;
+  if (gateUs < MG995_MIN_US) gateUs = MG995_MIN_US;
+  if (gateUs > MG995_MAX_US) gateUs = MG995_MAX_US;
   if (qualityUs < MICRO_MIN_US) qualityUs = MICRO_MIN_US;
   if (qualityUs > MICRO_MAX_US) qualityUs = MICRO_MAX_US;
   if (!servoDriverOk) servoDriverInit();

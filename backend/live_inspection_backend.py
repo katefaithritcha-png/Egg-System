@@ -3317,15 +3317,12 @@ def _grow_box_to_whole_egg(frame, box) -> tuple[int, int, int, int]:
     )
     if whole is None:
         return (x1, y1, x2, y2)
-    # Union with original so we never shrink the lock.
-    ux1 = min(x1, whole[0])
-    uy1 = min(y1, whole[1])
-    ux2 = max(x2, whole[2])
-    uy2 = max(y2, whole[3])
+    # Fit directly to the egg shell contour (can both grow for Jumbo and shrink for Small).
+    ux1, uy1, ux2, uy2 = whole
     # Cap growth so belt glare cannot swallow the frame.
-    max_w = int(0.72 * w)
-    max_h = int(0.80 * h)
-    if (ux2 - ux1) > max_w or (uy2 - uy1) > max_h:
+    max_w = int(0.76 * w)
+    max_h = int(0.84 * h)
+    if (ux2 - ux1) > max_w or (uy2 - uy1) > max_h or (ux2 - ux1) < 12 or (uy2 - uy1) < 12:
         return (x1, y1, x2, y2)
     return (ux1, uy1, ux2, uy2)
 
@@ -3350,8 +3347,8 @@ def _contour_is_egg(contour, crop_w: int, crop_h: int) -> bool:
     if short < min_short or long < min_long:
         return False
     aspect = long / short
-    # Soft JPEG eggs can look a bit stretched.
-    if aspect < 1.0 or aspect > 2.55:
+    # Egg oval only (even with belt motion blur) — rejects pens, fingers, rails.
+    if aspect < 1.0 or aspect > 2.05:
         return False
     # Tall thin vertical rail (the false CRACK on metal).
     if bh >= 1.55 * bw and bw < 0.18 * crop_w:
@@ -3367,16 +3364,16 @@ def _contour_is_egg(contour, crop_w: int, crop_h: int) -> bool:
     hperi = cv2.arcLength(hull, True)
     harea = cv2.contourArea(hull)
     hcirc = (4.0 * np.pi * harea) / (hperi * hperi) if hperi > 0 else 0.0
-    # Eggs are blobby ovals; metal highlights are skinny → low circularity.
-    # Soft HQVGA JPEG is blurrier — keep floor reachable.
-    if max(circ, hcirc) < 0.30 or circ > 0.995:
+    # Eggs are smooth ovals; metal highlights, hands, and tools have low circularity.
+    if max(circ, hcirc) < 0.38 or circ > 0.995:
         return False
-    # Whole-egg solidity: shell fills most of its convex hull.
+    # Whole-egg solidity: convex egg shell fills most of its hull (rejects hands/fingers).
     solidity = area / float(max(harea, 1.0))
-    if solidity < 0.70:
+    if solidity < 0.78:
         return False
+    # Oval extent (~pi/4 = 0.785): rejects sharp rectangular boxes/cards/phones (>0.91).
     extent = area / float(max(bw * bh, 1))
-    if extent < 0.36 or extent > 0.98:
+    if extent < 0.45 or extent > 0.91:
         return False
     if len(contour) >= 5:
         try:
@@ -3388,11 +3385,11 @@ def _contour_is_egg(contour, crop_w: int, crop_h: int) -> bool:
         if e_short < 1:
             return False
         e_asp = e_long / e_short
-        if e_asp < 1.0 or e_asp > 2.35:
+        if e_asp < 1.0 or e_asp > 2.05:
             return False
-        # Ellipse area should match the blob — partial glare ≠ whole egg.
+        # Ellipse area must closely match the blob — non-oval objects/hands fail here.
         e_area = np.pi * (e_short * 0.5) * (e_long * 0.5)
-        if e_area > 1 and (area / e_area) < 0.45:
+        if e_area > 1 and (area / e_area) < 0.58:
             return False
     return True
 
@@ -3769,8 +3766,8 @@ def _box_is_real_egg(frame, box) -> bool:
     if bw < 14 or bh < 14:
         return False
     frac = (bw * bh) / float(max(w * h, 1))
-    # Reject tiny noise specks (<2.5%) and giant hands/arms/non-egg objects (>68%).
-    if frac < 0.025 or frac > 0.68:
+    # Support any-size egg (Small ~1.2% up to close-up Jumbo ~62%); reject specks & full-frame objects.
+    if frac < 0.012 or frac > 0.62:
         return False
     if frac > 0.14 and _box_is_wood_board(frame, box):
         return False
@@ -3847,9 +3844,19 @@ def _box_is_real_egg(frame, box) -> bool:
     peri = float(cv2.arcLength(contour, True))
     circ = 0.0 if peri <= 1.0 else (4.0 * 3.14159265 * area) / (peri * peri)
     # Require a genuine smooth oval egg shape (reject hands, boxy objects, jagged belt noise).
-    min_circ = 0.42 if white_shell else 0.48
-    min_fill = 0.36 if white_shell else 0.42
+    min_circ = 0.48 if white_shell else 0.52
+    min_fill = 0.42 if white_shell else 0.46
     if circ < min_circ or fill < min_fill:
+        return False
+    # Reject hands / fingers reaching in from the frame border (YCrCb skin chrominance).
+    touches_edge = (x1 <= 3 or y1 <= 3 or x2 >= w - 3 or y2 >= h - 3)
+    ycrcb = cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb)
+    cr = ycrcb[:, :, 1]
+    cb = ycrcb[:, :, 2]
+    skin_frac = float(
+        ((cr >= 138) & (cr <= 173) & (cb >= 77) & (cb <= 127) & (hsv[:, :, 1] >= 42)).mean()
+    )
+    if (touches_edge and skin_frac > 0.42) or (skin_frac > 0.58 and circ < 0.66):
         return False
     if not _contour_is_egg(contour, bw, bh):
         return False
@@ -4429,8 +4436,8 @@ def _update_tracker(cands, keep: bool = False, frame=None):
                 _track['confirmed'] = False
                 _track['vx'] = _track['vy'] = 0.0
             return _track['box'], _track['id']
-        # Grow whole-egg rim on new lock + every 5th hit (less size blink).
-        do_grow = prev is None or (int(_track.get('id') or 0) + int(_raw_seq or 0)) % 5 == 0
+        # Fit whole-egg rim on new lock + every 2nd hit so Small/Medium/Large/Jumbo stay tightly fitted.
+        do_grow = prev is None or (int(_track.get('id') or 0) + int(_raw_seq or 0)) % 2 == 0
         if frame is not None and do_grow:
             try:
                 picked = _grow_box_to_whole_egg(frame, picked)
@@ -7123,28 +7130,39 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
 
     # Several solid egg frames before a NEW track (blocks empty-pad noise SCAN).
     can_start = _egg_streak >= EGG_CONFIRM_FRAMES
-    # Moving belt: do not drop on 1–2 blur misses — coast until grace is used up.
+    # Remove tracker promptly when the egg is no longer visible in the camera.
     if (
         had_track
         and not detect_cands
-        and _egg_lost >= max(4, EGG_LOST_GRACE // 2)
+        and _egg_lost >= 3
         and not track_hold
     ):
-        _drop_false_lock()
+        _drop_false_lock(force=True)
         track_box, track_id = None, 0
         had_track = False
-    # Ghost oval on empty pad after grade: hide fast so next egg can SCAN.
+    # Mid-SCAN: if the egg actually left the camera, remove the tracker instead of freezing forever.
+    if (
+        scan_hold
+        and not detect_cands
+        and _egg_lost >= max(5, EGG_LOST_GRACE)
+    ):
+        _drop_false_lock(force=True)
+        track_box, track_id = None, 0
+        had_track = False
+        scan_hold = False
+        track_hold = bool(_one_detection_lock or _fov_egg_committed)
+    # Post-result: hide tracker as soon as the graded egg cannot be seen in the camera.
     if (
         track_hold
         and not scan_hold
         and not detect_cands
-        and _egg_lost >= max(3, min(6, EGG_LOST_GRACE))
+        and _egg_lost >= 3
     ):
         now_gh = time.monotonic()
         if (now_gh - _ghost_hide_log_at) > 2.0:
             _ghost_hide_log_at = now_gh
             print(
-                '[track] empty pad — hide oval (hold 1 detection until egg left FOV)',
+                '[track] egg not in camera — remove tracker (hold 1-scan lock until FOV clear)',
                 flush=True,
             )
         _drop_false_lock(force=True)
@@ -7297,9 +7315,16 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
         visit_done = bool(scan_decided_early) or bool(_fov_egg_committed)
         jumped = _boxes_are_different_eggs(_scan_anchor_box, track_box)
         ref_box = _last_result_box or _scan_anchor_box
-        # Prior egg was removed (FOV cleared) OR oval clearly jumped = next egg.
+        same_tracked_egg = (
+            (_one_detection_lock or _fov_egg_committed)
+            and _scan_track_id > 0
+            and tid == _scan_track_id
+        )
+        # Prior egg was removed (FOV cleared) OR a brand-new track clearly jumped = next egg.
+        # Never treat the same tracked rolling egg as a "next egg".
         next_egg = (
-            (_one_detection_lock or _fov_egg_committed or _ready_for_next_egg)
+            not same_tracked_egg
+            and (_one_detection_lock or _fov_egg_committed or _ready_for_next_egg)
             and track_box is not None
             and (
                 bool(_ready_for_next_egg)
@@ -7321,39 +7346,16 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
             visit_done = False
             hold_fresh = True
         elif _one_detection_lock or _fov_egg_committed:
-            # Same egg already graded — hold result until it leaves (no SCAN #2).
-            # Exception: sticky weight-wait / expired GATE while egg still sits
-            # under the CAM blocked re-test forever ("egg visible, never Scanning").
-            now_u = time.monotonic()
-            gate_live = (now_u < _clean_hold_until) or (now_u < _reject_hold_until)
-            with _egg_pipe_lock:
-                awaiting_u = bool(_egg_pipe.get('awaiting_weight'))
-                opened_u = float(_egg_pipe.get('opened_at') or 0.0)
-            stale_wait = (
-                awaiting_u
-                and opened_u > 0.0
-                and (now_u - opened_u) > 12.0
-            )
-            if (not gate_live and not awaiting_u) or stale_wait:
-                print(
-                    '[scan] FOV lock stale with egg still present — unlock + re-SCAN',
-                    flush=True,
-                )
-                _unlock_egg_cycle(why='stale-lock-rescan')
-                _ready_for_next_egg = False
-                _begin_egg_scan(tid, track_box, why='stale-rescan')
-                scan_decided_early = ''
-                scanning_now = True
-                visit_done = False
-                hold_fresh = True
-            else:
-                visit_done = True
-                hold_fresh = False
-                _fov_visit_active = True
-                if track_box is not None:
-                    _scan_anchor_box = tuple(float(v) for v in track_box)
-                if tid:
-                    _scan_track_id = int(tid)
+            # Same egg already graded — keep following it, NEVER scan it a 2nd time
+            # while it remains visible in the camera.
+            visit_done = True
+            hold_fresh = False
+            _fov_visit_active = True
+            if track_box is not None:
+                _scan_anchor_box = tuple(float(v) for v in track_box)
+                _last_result_box = tuple(float(v) for v in track_box)
+            if tid:
+                _scan_track_id = int(tid)
         elif not _fov_visit_active or _ready_for_next_egg:
             # Fresh egg after FOV clear / prior result removed — start SCAN.
             _ready_for_next_egg = False
@@ -8651,15 +8653,25 @@ def _motion_follow_jpeg(jpg: bytes) -> bytes:
             cy = (y1 + y2) // 2
             rx = max(8, int(round((x2 - x1) * 0.46)))
             ry = max(8, int(round((y2 - y1) * 0.46)))
-            cv2.ellipse(view, (cx, cy), (rx, ry), 0, 0, 360, (0, 220, 80), 2, cv2.LINE_AA)
+            low_lab = label.lower()
+            if 'crack' in low_lab:
+                oval_col = (0, 80, 255)
+            elif 'dirty' in low_lab:
+                oval_col = (0, 175, 255)
+            elif 'scan' in low_lab:
+                oval_col = (40, 220, 255)
+            else:
+                oval_col = (0, 220, 80)
+            cv2.ellipse(view, (cx, cy), (rx, ry), 0, 0, 360, oval_col, 2, cv2.LINE_AA)
             if label:
+                tag = f'{label[:18]} {conf:.0f}%' if conf >= 1.0 else label[:18]
                 cv2.putText(
-                    view, label[:18], (max(8, cx - 40), max(24, cy - ry - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 80), 2, cv2.LINE_AA,
+                    view, tag, (max(8, cx - 44), max(24, cy - ry - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, oval_col, 2, cv2.LINE_AA,
                 )
         except Exception:
             pass
-        ok, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+        ok, buf = cv2.imencode('.jpg', view, [int(cv2.IMWRITE_JPEG_QUALITY), 74])
         return buf.tobytes() if ok else jpg
     except Exception:
         return jpg
@@ -9905,7 +9917,7 @@ def _gate_cue_dict() -> dict:
                     _egg_pipe['category'] = ''
                     _egg_pipe['awaiting_weight'] = False
                     _egg_pipe['id'] = ''
-            if _one_detection_lock or _fov_egg_committed or _fov_visit_active:
+            if (not _egg_in_view) and (_one_detection_lock or _fov_egg_committed or _fov_visit_active):
                 _unlock_egg_cycle(why='reject-hold-ended')
             _reject_hold_until = 0.0
             _egg_seen_sticky_until = 0.0
@@ -9920,11 +9932,12 @@ def _gate_cue_dict() -> dict:
         # else: let normal FOV-clear unlock Clean after weigh/hold
     elif (
         fov_locked
+        and not _egg_in_view
         and not awaiting_weight
         and now >= _reject_hold_until
         and now >= _clean_hold_until
     ):
-        # Stale FOV lock with no active GATE hold (common after Dirty/Crack).
+        # Unlock only once the egg has left the camera (never re-scan the same egg).
         _unlock_egg_cycle(why='stale-fov-lock')
         _egg_seen_sticky_until = 0.0
 
@@ -12752,11 +12765,11 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                             min(0.20, float(os.environ.get('LIVE_MJPEG_MIN_GAP_SEC', '0.033'))),
                         )
                     else:
-                        # 4 Mbps+ smooth-motion remote stream: 12 FPS @ 480px Q70 (~1.05 Mbps)
-                        # follows egg conveyor motion smoothly + adaptive backpressure if link dips.
+                        # Low-lag remote tunnel stream: up to ~20 FPS @ 512px Q72
+                        # (adaptive backpressure widens gap smoothly if uplink dips).
                         min_gap = max(
-                            0.075,
-                            min(0.35, float(os.environ.get('LIVE_MJPEG_TUNNEL_GAP_SEC', '0.083'))),
+                            0.045,
+                            min(0.35, float(os.environ.get('LIVE_MJPEG_TUNNEL_GAP_SEC', '0.050'))),
                         )
                     dyn_gap = min_gap
                     while True:
@@ -12788,21 +12801,18 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                                 fr_t = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
                                 if fr_t is not None and fr_t.size > 0:
                                     th, tw = fr_t.shape[:2]
-                                    max_w = int(os.environ.get('LIVE_TUNNEL_MAX_W', '480'))
+                                    max_w = int(os.environ.get('LIVE_TUNNEL_MAX_W', '512'))
                                     if tw > max_w:
                                         fr_t = cv2.resize(
                                             fr_t,
                                             (max_w, max(1, int(round(th * float(max_w) / tw)))),
                                             interpolation=cv2.INTER_AREA,
                                         )
-                                    tun_q = max(55, min(85, int(os.environ.get('LIVE_TUNNEL_JPEG_Q', '70'))))
+                                    tun_q = max(55, min(85, int(os.environ.get('LIVE_TUNNEL_JPEG_Q', '72'))))
                                     ok_t, buf_t = cv2.imencode(
                                         '.jpg',
                                         fr_t,
-                                        [
-                                            int(cv2.IMWRITE_JPEG_QUALITY), tun_q,
-                                            int(cv2.IMWRITE_JPEG_OPTIMIZE), 1,
-                                        ],
+                                        [int(cv2.IMWRITE_JPEG_QUALITY), tun_q],
                                     )
                                     if ok_t:
                                         data = buf_t.tobytes()

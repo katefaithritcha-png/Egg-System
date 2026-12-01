@@ -17,7 +17,13 @@ CORS(
     app,
     origins=cors_origins(),
     supports_credentials=False,
-    allow_headers=['Authorization', 'Content-Type', 'X-Farm-Device-Token'],
+    allow_headers=[
+        'Authorization',
+        'Content-Type',
+        'X-Farm-Device-Token',
+        'X-Device-Trust',
+        'X-Mfa-Trust',
+    ],
 )
 init_auth(app)
 

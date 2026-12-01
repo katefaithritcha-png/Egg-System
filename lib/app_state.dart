@@ -4162,11 +4162,11 @@ class AppState extends ChangeNotifier {
       if (ApiConfig.isHostedHttpsWeb) ApiConfig.apiBaseUrl,
     ].where((String u) => u.startsWith('https://')).toSet().toList();
 
-    // Device trust skips MFA for 15 days — must not time out too aggressively
-    // or every hard-refresh re-login will request a new code.
+    // Device trust skips MFA for 15 days — look up by email so switching
+    // between Admin / Worker / Sales on the same device keeps every account trusted.
     String? trustToken;
     try {
-      trustToken = await SecureSessionStore.readDeviceTrust()
+      trustToken = await SecureSessionStore.readDeviceTrust(email: email)
           .timeout(const Duration(seconds: 3));
     } catch (_) {
       trustToken = null;
@@ -4193,7 +4193,7 @@ class AppState extends ChangeNotifier {
         // the session + 15-day MFA device trust.
         try {
           await _persistSession(result.session.token);
-          await _persistDeviceTrust(result.deviceTrust);
+          await _persistDeviceTrust(result.deviceTrust, email: user.email);
           await _persistCachedUser();
           await OfflineStore.clearLocalAccounts();
         } catch (_) {}
@@ -4260,7 +4260,7 @@ class AppState extends ChangeNotifier {
     // Await persist before return — hard refresh must not lose session/trust.
     try {
       await _persistSession(result.session.token);
-      await _persistDeviceTrust(result.deviceTrust);
+      await _persistDeviceTrust(result.deviceTrust, email: user.email);
       await _persistCachedUser();
       await OfflineStore.clearLocalAccounts();
     } catch (_) {}
@@ -4675,14 +4675,19 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _persistDeviceTrust(AuthDeviceTrust? trust) async {
+  Future<void> _persistDeviceTrust(
+    AuthDeviceTrust? trust, {
+    String? email,
+  }) async {
     final String? token = trust?.token.trim();
     if (token == null || token.isEmpty) {
       return;
     }
-    // Fixed 15-day window from MFA success — after expiry, login asks for a new code.
+    // Fixed 15-day window from MFA success — stored per email so switching
+    // accounts on the same device does not overwrite another account's trust.
     await SecureSessionStore.writeDeviceTrust(
       token,
+      email: email ?? _currentUser?.email,
       expiresAt: trust?.expiresAt,
     );
   }

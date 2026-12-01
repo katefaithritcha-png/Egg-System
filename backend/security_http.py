@@ -20,7 +20,8 @@ def apply_security_headers(response):
     if origin.startswith('http://127.0.0.1') or origin.startswith('http://localhost'):
         response.headers['Access-Control-Allow-Origin'] = origin
         response.headers['Access-Control-Allow-Headers'] = (
-            'Authorization, Content-Type, X-Farm-Device-Token, X-Device-Token'
+            'Authorization, Content-Type, X-Farm-Device-Token, X-Device-Token, '
+            'X-Device-Trust, X-Mfa-Trust'
         )
         response.headers['Access-Control-Allow-Methods'] = (
             'GET, POST, PUT, PATCH, DELETE, OPTIONS'
@@ -121,7 +122,8 @@ def allow_local_browser(app: Flask) -> None:
         if origin.startswith('http://127.0.0.1') or origin.startswith('http://localhost'):
             response.headers['Access-Control-Allow-Origin'] = origin
             response.headers['Access-Control-Allow-Headers'] = (
-                'Authorization, Content-Type, X-Farm-Device-Token, X-Device-Token'
+                'Authorization, Content-Type, X-Farm-Device-Token, X-Device-Token, '
+                'X-Device-Trust, X-Mfa-Trust'
             )
             response.headers['Access-Control-Allow-Methods'] = (
                 'GET, POST, PUT, PATCH, DELETE, OPTIONS'

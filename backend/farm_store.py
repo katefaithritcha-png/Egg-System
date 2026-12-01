@@ -301,23 +301,33 @@ def _patch_doc(collection: str, doc_id: str, data: dict[str, Any]) -> bool:
 def _get_doc(collection: str, doc_id: str) -> dict[str, Any] | None:
     if not firestore_enabled():
         return None
-    request = urllib.request.Request(
-        _doc_url(collection, doc_id),
-        headers=firestore_http_headers(),
-        method='GET',
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            payload = json.loads(response.read().decode('utf-8'))
-        return _decode_fields(payload.get('fields'))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+    url = _doc_url(collection, doc_id)
+    for attempt in range(2):
+        request = urllib.request.Request(
+            url,
+            headers=firestore_http_headers(),
+            method='GET',
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read().decode('utf-8'))
+            return _decode_fields(payload.get('fields'))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            if exc.code in (401, 403) and attempt == 0:
+                global _ID_TOKEN, _ID_TOKEN_EXPIRES_AT
+                _ID_TOKEN = None
+                _ID_TOKEN_EXPIRES_AT = 0.0
+                continue
+            print(f'[farm-store] GET {collection}/{doc_id} failed: {exc.code}', flush=True)
             return None
-        print(f'[farm-store] GET {collection}/{doc_id} failed: {exc.code}', flush=True)
-        return None
-    except urllib.error.URLError as exc:
-        print(f'[farm-store] GET {collection}/{doc_id} skipped: {exc}', flush=True)
-        return None
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            if attempt == 0:
+                continue
+            print(f'[farm-store] GET {collection}/{doc_id} skipped: {exc}', flush=True)
+            return None
+    return None
 
 
 def _delete_doc(collection: str, doc_id: str) -> bool:
