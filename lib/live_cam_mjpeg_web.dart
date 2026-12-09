@@ -178,6 +178,10 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
     }
   }
 
+  bool get _isRemoteTunnel =>
+      ApiConfig.isHostedHttpsWeb &&
+      (_localLoopbackBase == null || _localLoopbackBase!.isEmpty);
+
   void _notePaint([_]) {
     _lastPaint = DateTime.now();
     _mjpegMisses = 0;
@@ -185,8 +189,8 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
     if (!_useJpgPoll) {
       _mjpegLive = true;
     } else if (_run && mounted) {
-      // Immediate back-to-back chaining on fallback /live.jpg for fluid motion.
-      Future<void>.delayed(const Duration(milliseconds: 10), () {
+      // Immediate back-to-back chaining on /live.jpg — zero buffering delay.
+      Future<void>.delayed(Duration.zero, () {
         if (_run && mounted && _useJpgPoll) {
           _attachJpg();
         }
@@ -225,9 +229,10 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
     // Safety backup tick if a frame stalls; normal cadence is driven by _notePaint chaining.
     _jpgPoll = Timer.periodic(const Duration(milliseconds: 200), (_) {
       if (!_run || !mounted) return;
-      // After 15s on /live.jpg fallback, retry continuous /live.mjpeg so a transient
-      // startup blip never permanently traps the UI in snapshot polling.
+      // Only retry continuous /live.mjpeg on direct LAN/loopback — remote Cloudflare
+      // tunnel stays on /live.jpg so HTTP/2 edge buffering can never cause multi-second delay.
       if (!widget.pollSnapshots &&
+          !_isRemoteTunnel &&
           _jpgPollSince != null &&
           DateTime.now().difference(_jpgPollSince!).inSeconds >= 15) {
         _useJpgPoll = false;
@@ -274,9 +279,10 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
   @override
   void initState() {
     super.initState();
-    // Prefer continuous MJPEG even on hosted HTTPS (smoother motion).
-    // Fall back to /live.jpg poll only if MJPEG stalls.
-    _useJpgPoll = widget.pollSnapshots;
+    // On remote HTTPS (Cloudflare Tunnel), use back-to-back /live.jpg polling so
+    // HTTP/2 proxy buffering never queues up 2-5s of stale MJPEG frames.
+    // If on the farm PC itself, _probeLocalLoopback() upgrades instantly to 127.0.0.1 MJPEG.
+    _useJpgPoll = widget.pollSnapshots || _isRemoteTunnel;
     _viewType =
         'live-cam-${identityHashCode(this)}-${DateTime.now().microsecondsSinceEpoch}';
     // ignore: undefined_prefixed_name

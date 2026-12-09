@@ -1,10 +1,10 @@
 {
-    "versionName":  "1.1.0",
-    "versionCode":  4,
+    "versionName":  "1.1.1",
+    "versionCode":  8,
     "apkPath":  "/downloads/smartsort.apk",
     "apkUrl":  "https://egg-farm.eggsorting.site/downloads/smartsort.apk",
     "apkUrlWorker":  "https://egg-system.paghasianjustine.workers.dev/downloads/smartsort.apk",
     "downloadPage":  "https://egg-system.paghasianjustine.workers.dev/downloads",
-    "releasedAt":  "2026-11-16T06:11:31Z",
-    "changelog":  "15-day MFA device trust, dual OTP, OTA updates."
+    "releasedAt":  "2026-12-03T06:38:18Z",
+    "changelog":  "SMARTSORT 1.1.1 (build 8): route safety guards, model-only live detection boxes, and improved farm sync."
 }

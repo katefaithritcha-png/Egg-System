@@ -1,6 +1,5 @@
 import 'package:flutter/foundation.dart';
-
-import 'offline_store.dart';
+import 'package:http/http.dart' as http;
 
 /// Cloudflare-only farm API. No localhost / LAN bases for clients.
 ///
@@ -92,11 +91,27 @@ class ApiConfig {
     return urls.where((String u) => u.isNotEmpty).toSet().toList();
   }
 
+  static Future<bool> ping(String baseUrl) async {
+    for (final String path in <String>['/health', '/auth/health']) {
+      try {
+        final http.Response response = await http
+            .get(Uri.parse('$baseUrl$path'))
+            .timeout(const Duration(seconds: 3));
+        if (response.statusCode == 200) {
+          return true;
+        }
+      } catch (_) {
+        continue;
+      }
+    }
+    return false;
+  }
+
   static Future<String?> discover({String? preferred}) async {
     final List<String> urls = candidates(preferred: preferred);
     final List<String?> hits = await Future.wait(
       urls.map((String url) async {
-        final bool ok = await OfflineStore.ping(url);
+        final bool ok = await ping(url);
         return ok ? url : null;
       }),
     );

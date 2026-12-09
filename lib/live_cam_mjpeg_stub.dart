@@ -67,36 +67,40 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
   }
 
   Future<void> _readSnapshots() async {
-    while (_run && mounted) {
-      final HttpClient client = HttpClient();
-      _client = client;
-      try {
-        final HttpClientRequest req = await client.getUrl(
-          Uri.parse(_snapshotUrl),
-        );
-        final HttpClientResponse res = await req.close().timeout(
-          const Duration(seconds: 4),
-        );
-        final BytesBuilder builder = BytesBuilder(copy: false);
-        await for (final List<int> chunk in res) {
-          if (!_run || !mounted) break;
-          builder.add(chunk);
+    final HttpClient client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 3);
+    _client = client;
+    try {
+      while (_run && mounted) {
+        try {
+          final HttpClientRequest req = await client.getUrl(
+            Uri.parse(_snapshotUrl),
+          );
+          final HttpClientResponse res = await req.close().timeout(
+            const Duration(seconds: 3),
+          );
+          final BytesBuilder builder = BytesBuilder(copy: false);
+          await for (final List<int> chunk in res) {
+            if (!_run || !mounted) break;
+            builder.add(chunk);
+          }
+          final Uint8List jpg = builder.takeBytes();
+          if (res.statusCode == 200 &&
+              jpg.length > 2 &&
+              jpg[0] == 0xFF &&
+              jpg[1] == 0xD8 &&
+              mounted) {
+            setState(() => _jpg = jpg);
+          }
+        } catch (_) {
+          // Keep the last good frame and retry shortly.
+          await Future<void>.delayed(const Duration(milliseconds: 120));
         }
-        final Uint8List jpg = builder.takeBytes();
-        if (res.statusCode == 200 &&
-            jpg.length > 2 &&
-            jpg[0] == 0xFF &&
-            jpg[1] == 0xD8 &&
-            mounted) {
-          setState(() => _jpg = jpg);
-        }
-      } catch (_) {
-        // Keep the last good frame and try again.
-      } finally {
-        client.close(force: true);
+        // Minimal pause — keep-alive socket fetches the newest frame immediately.
+        await Future<void>.delayed(const Duration(milliseconds: 15));
       }
-      // 50–200 ms live refresh for smooth egg motion on native.
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -121,6 +125,7 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
           next.setAll(0, buf);
           next.setAll(buf.length, chunk);
           buf = next;
+          Uint8List? latestJpg;
           while (true) {
             final int start = _find(buf, 0xFF, 0xD8);
             if (start < 0) {
@@ -134,15 +139,15 @@ class _LiveCamMjpegState extends State<LiveCamMjpeg> {
               if (start > 0) buf = buf.sublist(start);
               break;
             }
-            final Uint8List jpg = Uint8List.fromList(
-              buf.sublist(start, end + 2),
-            );
+            latestJpg = Uint8List.fromList(buf.sublist(start, end + 2));
             buf = buf.sublist(end + 2);
+          }
+          if (latestJpg != null) {
             final int now = DateTime.now().microsecondsSinceEpoch;
-            // Cap paint to ~50 ms (20 fps) — smoother than 33 ms decode spam.
-            if (now - _lastPaintUs < 50000) continue;
-            _lastPaintUs = now;
-            if (mounted) setState(() => _jpg = jpg);
+            if (now - _lastPaintUs >= 33000) {
+              _lastPaintUs = now;
+              if (mounted) setState(() => _jpg = latestJpg);
+            }
           }
         }
       } catch (_) {

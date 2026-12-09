@@ -219,16 +219,23 @@ export default {
       const appShell =
         path === '/' ||
         path.endsWith('.html') ||
-        path.endsWith('main.dart.js') ||
-        path.endsWith('flutter.js') ||
         path.endsWith('flutter_bootstrap.js') ||
         path.endsWith('flutter_service_worker.js') ||
+        path.endsWith('main.dart.js') ||
+        path.endsWith('flutter.js') ||
         path.endsWith('version.json') ||
         path.endsWith('manifest.json');
+      const revalidatedBundle = false;
 
       if (longLived) {
         headers.set('Cache-Control', 'public, max-age=2592000, immutable');
         headers.set('CDN-Cache-Control', 'public, max-age=2592000');
+        headers.delete('Pragma');
+      } else if (revalidatedBundle) {
+        // Cache multi-MB Flutter JS with ETag revalidation so repeat visits open
+        // instantly instead of re-downloading the entire bundle every refresh.
+        headers.set('Cache-Control', 'public, max-age=3600, must-revalidate');
+        headers.set('CDN-Cache-Control', 'public, max-age=3600');
         headers.delete('Pragma');
       } else if (appShell) {
         headers.set('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');

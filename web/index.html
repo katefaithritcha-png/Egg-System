@@ -96,14 +96,11 @@
 
   <script>
     (function () {
+      // Unregister legacy Flutter service worker only (do not wipe HTTP cache
+      // every visit — keeping CanvasKit & main.dart.js cached makes loads instant).
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.getRegistrations().then(function (regs) {
           regs.forEach(function (r) { r.unregister(); });
-        });
-      }
-      if (window.caches && caches.keys) {
-        caches.keys().then(function (keys) {
-          keys.forEach(function (k) { caches.delete(k); });
         });
       }
       window.addEventListener('flutter-first-frame', function () {

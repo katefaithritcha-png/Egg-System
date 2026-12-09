@@ -12,13 +12,9 @@ import 'package:firebase_core/firebase_core.dart';
 
 import 'auth_api.dart';
 import 'api_config.dart';
-import 'egg_record.dart';
-import 'egg_record_store.dart';
-import 'egg_sync_engine.dart';
 import 'app_theme.dart';
 import 'flutter_conversion.dart';
 import 'iot_egg_reading.dart';
-import 'offline_store.dart';
 import 'secure_session_store.dart';
 
 class ProductionRecord {
@@ -693,35 +689,44 @@ class DetectionRecord {
       };
 }
 
-// ── Egg size classification (only four system sizes) ───────────────────────
+// ── Egg size classification (6 standard Philippine PNS/BAFS weight sizes) ──
 
 enum EggSizeClass {
+  pewee,
   small,
   medium,
   large,
+  extraLarge,
   jumbo;
 
-  /// Same lanes as DevKit / farm classify_size:
-  ///   Small [47, 53) | Medium [53, 60) | Large [60, 70) | Jumbo ≥ 70
+  /// Standard 6-class egg weight bands (g):
+  ///   Pewee < 50 | Small [50, 55) | Medium [55, 60) |
+  ///   Large [60, 65) | Extra Large [65, 70) | Jumbo ≥ 70
   static EggSizeClass fromGrams(double g) {
-    if (g < 53.0) return EggSizeClass.small;
+    if (g < 50.0) return EggSizeClass.pewee;
+    if (g < 55.0) return EggSizeClass.small;
     if (g < 60.0) return EggSizeClass.medium;
-    if (g < 70.0) return EggSizeClass.large;
+    if (g < 65.0) return EggSizeClass.large;
+    if (g < 70.0) return EggSizeClass.extraLarge;
     return EggSizeClass.jumbo;
   }
 
-  /// Identity — system has only Small / Medium / Large / Jumbo.
+  /// Identity — system supports Pewee / Small / Medium / Large / Extra Large / Jumbo.
   EggSizeClass get canonical => this;
 
   /// Short display label shown in badges and chips.
   String get label {
     switch (this) {
+      case EggSizeClass.pewee:
+        return 'Pewee';
       case EggSizeClass.small:
         return 'Small';
       case EggSizeClass.medium:
         return 'Medium';
       case EggSizeClass.large:
         return 'Large';
+      case EggSizeClass.extraLarge:
+        return 'Extra Large';
       case EggSizeClass.jumbo:
         return 'Jumbo';
     }
@@ -730,12 +735,16 @@ enum EggSizeClass {
   /// Abbreviated code used in compact display (e.g. badge inside a card).
   String get code {
     switch (this) {
+      case EggSizeClass.pewee:
+        return 'PW';
       case EggSizeClass.small:
         return 'SM';
       case EggSizeClass.medium:
         return 'MD';
       case EggSizeClass.large:
         return 'LG';
+      case EggSizeClass.extraLarge:
+        return 'XL';
       case EggSizeClass.jumbo:
         return 'JMB';
     }
@@ -744,14 +753,18 @@ enum EggSizeClass {
   /// Gram range description for tooltips/detail views.
   String get rangeLabel {
     switch (this) {
+      case EggSizeClass.pewee:
+        return '40–49.9 g';
       case EggSizeClass.small:
-        return '47–52.9 g';
+        return '50–54.9 g';
       case EggSizeClass.medium:
-        return '53–59.9 g';
+        return '55–59.9 g';
       case EggSizeClass.large:
-        return '60–69.9 g';
+        return '60–64.9 g';
+      case EggSizeClass.extraLarge:
+        return '65–69.9 g';
       case EggSizeClass.jumbo:
-        return '70–89.9 g';
+        return '70–90.0 g';
     }
   }
 }
@@ -851,14 +864,26 @@ class AppState extends ChangeNotifier {
 
   int get workerDamagedCount => liveCrackedEggs + liveDirtyEggs;
 
+  static const String _notificationReadKey = 'egg_system.notification_read_v1';
+
+  Future<void> _saveNotificationReadKeys() async {
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final List<String> list = _notificationReadIds.toList();
+      final List<String> capped =
+          list.length > 200 ? list.sublist(list.length - 200) : list;
+      await prefs.setString(_notificationReadKey, jsonEncode(capped));
+    } catch (_) {}
+  }
+
   /// Mark all notifications as read (persisted for web + mobile).
   void markAllNotificationsRead() {
     for (final WorkerNotification n in workerNotifications) {
       n.read = true;
       _notificationReadIds.add(n.id);
-      }
-      notifyListeners();
-    unawaited(OfflineStore.saveNotificationReadKeys(_notificationReadIds));
+    }
+    notifyListeners();
+    unawaited(_saveNotificationReadKeys());
   }
 
   void markNotificationRead(String id) {
@@ -872,11 +897,21 @@ class AppState extends ChangeNotifier {
       }
     }
     notifyListeners();
-    unawaited(OfflineStore.saveNotificationReadKeys(_notificationReadIds));
+    unawaited(_saveNotificationReadKeys());
   }
 
   Future<void> _loadNotificationReadState() async {
-    final Set<String> keys = await OfflineStore.loadNotificationReadKeys();
+    final Set<String> keys = <String>{};
+    try {
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      final String? raw = prefs.getString(_notificationReadKey);
+      if (raw != null && raw.isNotEmpty) {
+        final Object? decoded = jsonDecode(raw);
+        if (decoded is List) {
+          keys.addAll(decoded.map((dynamic e) => '$e'));
+        }
+      }
+    } catch (_) {}
     _notificationReadIds
       ..clear()
       ..addAll(keys);
@@ -1039,25 +1074,12 @@ class AppState extends ChangeNotifier {
   Timer? _connectivityTimer;
   bool backendReachable = false;
   bool farmSyncPending = false;
-  int eggPendingCount = 0;
-  int eggSyncedCount = 0;
   List<IotEggReading> iotReadings = <IotEggReading>[];
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _iotSubscription;
-  EggRecordStore? _eggStore;
-  EggSyncEngine? _eggSync;
-  Timer? _eggSyncTimer;
 
   AppState();
 
-  String get connectionLabel {
-    final String counts = '$eggPendingCount pending · $eggSyncedCount synced';
-    if (backendReachable) {
-      return eggPendingCount > 0
-          ? 'Online — uploading egg records · $counts'
-          : 'Online — $counts';
-    }
-    return 'Offline — egg records stay on this device · $counts';
-  }
+  String get connectionLabel => backendReachable ? 'Online' : 'Offline';
 
   DemoUser? get currentUser => _currentUser;
   bool get isAuthenticated =>
@@ -1642,32 +1664,39 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Map farm/size strings → Small | Medium | Large | Jumbo only.
-  /// Old peewee/xl aliases collapse into Small/Jumbo (not system sizes).
+  /// Map farm/size strings → Pewee | Small | Medium | Large | Extra Large | Jumbo.
   static EggSizeClass _sizeClassFromString(
     String raw, {
     required EggSizeClass fallback,
   }) {
     switch (raw.trim().toLowerCase()) {
+      case 'pewee':
+      case 'peewee':
+      case 'pw':
+        return EggSizeClass.pewee;
       case 'small':
       case 's':
-      case 'peewee': // legacy alias → Small
-      case 'pw':
+      case 'sm':
         return EggSizeClass.small;
       case 'medium':
       case 'med':
       case 'm':
+      case 'md':
         return EggSizeClass.medium;
       case 'large':
       case 'l':
+      case 'lg':
         return EggSizeClass.large;
-      case 'jumbo':
-      case 'j':
-      case 'extralarge': // legacy alias → Jumbo
+      case 'extralarge':
       case 'extra large':
       case 'extra-large':
+      case 'extra_large':
       case 'xl':
       case 'x-large':
+        return EggSizeClass.extraLarge;
+      case 'jumbo':
+      case 'j':
+      case 'jmb':
         return EggSizeClass.jumbo;
       default:
         return fallback;
@@ -1698,7 +1727,6 @@ class AppState extends ChangeNotifier {
     await _deleteTodaysFirestoreEggs();
     detectionRecords = const <DetectionRecord>[];
     iotReadings = <IotEggReading>[];
-    await OfflineStore.clearLiveDetections();
     // Drop today's live production rollup so the week chart also resets.
     productionRecords = productionRecords
         .where((ProductionRecord r) => r.id != 'live-inspection-today')
@@ -1776,7 +1804,6 @@ class AppState extends ChangeNotifier {
       reconcileLinkedEggStock();
       notifyListeners();
       unawaited(_persistLiveDetectionsOnly());
-      unawaited(_rememberDetections(raw));
       return true;
     }
     final int before = detectionRecords.length;
@@ -1846,7 +1873,6 @@ class AppState extends ChangeNotifier {
     if (detectionRecords.isNotEmpty) {
       unawaited(persistFarm(markDirty: false, notify: false));
     }
-    unawaited(_rememberDetections(raw));
     final bool changed = detectionRecords.length != before ||
         (detectionRecords.isNotEmpty && detectionRecords.first.id != beforeTop);
     return changed || next.isNotEmpty;
@@ -1883,29 +1909,44 @@ class AppState extends ChangeNotifier {
     final List<DetectionRecord> merged = byId.values.toList()
       ..sort((DetectionRecord a, DetectionRecord b) =>
           b.timestamp.compareTo(a.timestamp));
-    // Collapse duplicate trackId (>0) to one egg — prefer real grams.
-    final Map<int, DetectionRecord> byTrack = <int, DetectionRecord>{};
+    // Collapse duplicate trackId (>0) ONLY within the same ~15s scan window
+    // (trackId resets to 1, 2, 3... after every backend restart — collapsing
+    // globally by trackId overwrote today's live detections with old records).
     final List<DetectionRecord> deduped = <DetectionRecord>[];
     for (final DetectionRecord row in merged) {
       if (row.trackId <= 0) {
         deduped.add(row);
         continue;
       }
-      final DetectionRecord? prev = byTrack[row.trackId];
-      if (prev == null) {
-        byTrack[row.trackId] = row;
+      final DateTime? rowDt = DateTime.tryParse(row.timestamp);
+      int matchIdx = -1;
+      for (int i = 0; i < deduped.length; i++) {
+        final DetectionRecord prev = deduped[i];
+        if (prev.trackId != row.trackId) {
+          continue;
+        }
+        final DateTime? prevDt = DateTime.tryParse(prev.timestamp);
+        if (rowDt != null &&
+            prevDt != null &&
+            rowDt.difference(prevDt).inSeconds.abs() <= 15) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx < 0) {
+        deduped.add(row);
         continue;
       }
+      final DetectionRecord prev = deduped[matchIdx];
       if (row.weightGrams >= 5.0 && prev.weightGrams < 5.0) {
-        byTrack[row.trackId] = row;
+        deduped[matchIdx] = row;
       } else if (row.isRejectQuality && !prev.isRejectQuality) {
-        byTrack[row.trackId] = row;
+        deduped[matchIdx] = row;
       } else if (!row.awaitingWeight && prev.awaitingWeight) {
-        byTrack[row.trackId] = row;
+        deduped[matchIdx] = row;
       }
       // else keep prev (newer already first)
     }
-    deduped.addAll(byTrack.values);
     deduped.sort((DetectionRecord a, DetectionRecord b) =>
         b.timestamp.compareTo(a.timestamp));
     // Keep ~30 days of egg history for calendar day views across modules.
@@ -2152,27 +2193,32 @@ class AppState extends ChangeNotifier {
   int productionTotalForDate(DateTime day) {
     final String iso = _isoDate(day);
     final String today = _isoDate(DateTime.now());
-    // Today = live counters only (start at 0 each morning).
+    // Consistent accounting equation for every day:
+    //   Production = Sorted Stock (for date) + Sold (for date) + Damaged/Rejected (for date)
+    final int sortedStock = sellableEggSizes.fold<int>(
+      0,
+      (int sum, String size) => sum + eggsForSizeOnDate(size, day),
+    );
+    final int sold = salesEggCountForDate(day);
+    final int damaged = damagedCountForDate(day);
+    final int calculated = sortedStock + sold + damaged;
     if (iso == today) {
-      final int live = liveProductionToday;
-      final int boardToday = _detectionCountForDate(today);
-      return live > boardToday ? live : boardToday;
+      return calculated;
     }
-    // Past days = saved production records for that date (calendar history).
+    // Past days: fall back to saved manual production count only when no graded/damaged rows exist.
+    if (calculated > 0) {
+      return calculated;
+    }
     int saved = 0;
     for (final ProductionRecord record in productionRecords) {
-      if (record.date != iso) {
+      if (record.date != iso || record.id == 'live-inspection-today') {
         continue;
-      }
-      if (record.id == 'live-inspection-today') {
-        continue; // never attribute live row to a past day
       }
       if (record.count > saved) {
         saved = record.count;
       }
     }
-    final int boardThatDay = _detectionCountForDate(iso);
-    return saved > boardThatDay ? saved : boardThatDay;
+    return saved;
   }
 
   int salesEggCountForDate(DateTime day) {
@@ -2192,37 +2238,46 @@ class AppState extends ChangeNotifier {
   int damagedCountForDate(DateTime day) {
     final String iso = _isoDate(day);
     final String today = _isoDate(DateTime.now());
-    if (iso == today) {
-      return liveCrackedEggs + liveDirtyEggs;
-    }
-    int cracked = 0;
-    int dirty = 0;
+    int detCracked = 0;
+    int detDirty = 0;
     for (final DetectionRecord row in detectionRecords) {
       final DateTime? parsed = DateTime.tryParse(row.timestamp)?.toLocal();
       if (parsed == null || _isoDate(parsed) != iso) {
         continue;
       }
       final String low = '${row.label} ${row.category}'.toLowerCase();
-      if (low.contains('crack')) {
-        cracked += 1;
+      if (low.contains('crack') && !low.contains('no crack')) {
+        detCracked += 1;
       } else if (low.contains('dirty') ||
           low.contains('soil') ||
           low.contains('stain')) {
-        dirty += 1;
+        detDirty += 1;
       }
     }
+    int gradeCracked = 0;
+    int gradeDirty = 0;
     for (final GradingRecord row in gradingRecords) {
       if (row.date != iso) {
         continue;
       }
       final String q = row.quality.toLowerCase();
-      if (q.contains('crack')) {
-        cracked += row.quantity;
-      } else if (q.contains('dirt')) {
-        dirty += row.quantity;
+      if (q.contains('crack') && !q.contains('no crack')) {
+        gradeCracked += row.quantity;
+      } else if (q.contains('dirt') || q.contains('soil') || q.contains('stain')) {
+        gradeDirty += row.quantity;
       }
     }
-    return cracked + dirty;
+    if (iso == today) {
+      final int c = <int>[liveCrackedEggs, detCracked, gradeCracked]
+          .reduce((int a, int b) => a > b ? a : b);
+      final int d = <int>[liveDirtyEggs, detDirty, gradeDirty]
+          .reduce((int a, int b) => a > b ? a : b);
+      return c + d;
+    }
+    // Avoid double-counting auto-waste-* grading rows against detectionRecords.
+    final int c = detCracked > gradeCracked ? detCracked : gradeCracked;
+    final int d = detDirty > gradeDirty ? detDirty : gradeDirty;
+    return c + d;
   }
 
   Future<void> _rehydrateFarmRecords() async {
@@ -2606,8 +2661,9 @@ class AppState extends ChangeNotifier {
         .fold<int>(0, (int sum, ProductionRecord record) => sum + record.count);
   }
 
-  int get totalInventoryUnits =>
-      inventoryItems.fold<int>(0, (int total, item) => total + item.quantity);
+  /// Sellable eggs currently in stock (Small + Medium + Large + Jumbo minus sold).
+  /// Never mixes trays or Cracked/Rejected waste into Current Inventory.
+  int get totalInventoryUnits => availableSellableEggs;
 
   int get lowStockCount => inventoryItems
       .where((item) => item.minThreshold > 0 && item.quantity <= item.minThreshold)
@@ -2902,9 +2958,11 @@ class AppState extends ChangeNotifier {
     // Shared ledger: manual grading + auto-stock from live SmartSort.
     final int graded = gradingRecords
         .where(
-          (GradingRecord record) =>
-              record.quality.trim().toLowerCase() == 'good' &&
-              normalizeSellableSize(record.size) == key,
+          (GradingRecord record) {
+            final String q = record.quality.trim().toLowerCase();
+            return (q == 'good' || q.contains('clean')) &&
+                normalizeSellableSize(record.size) == key;
+          },
         )
         .fold<int>(
           0,
@@ -2920,6 +2978,43 @@ class AppState extends ChangeNotifier {
         .fold<int>(0, (int sum, EggSale sale) => sum + sale.eggCount);
     final int left = supply - sold;
     return left < 0 ? 0 : left;
+  }
+
+  /// Consistent per-size sellable stock for any calendar day (today or past).
+  int eggsForSizeOnDate(String size, DateTime day) {
+    final String iso = _isoDate(day);
+    final String today = _isoDate(DateTime.now());
+    if (iso == today) {
+      return eggsAvailableForSize(size);
+    }
+    final String key = normalizeSellableSize(size);
+    final int graded = gradingRecords
+        .where((GradingRecord record) {
+          final String q = record.quality.trim().toLowerCase();
+          return record.date == iso &&
+              (q == 'good' || q.contains('clean')) &&
+              normalizeSellableSize(record.size) == key;
+        })
+        .fold<int>(0, (int sum, GradingRecord record) => sum + record.quantity);
+    final int sold = eggSales
+        .where(
+          (EggSale sale) =>
+              _saleDayIso(sale) == iso &&
+              normalizeSellableSize(sale.size) == key,
+        )
+        .fold<int>(0, (int sum, EggSale sale) => sum + sale.eggCount);
+    final int left = graded - sold;
+    return left < 0 ? 0 : left;
+  }
+
+  /// Unweighed Clean eggs seen today that do not yet have a Small/Med/Large/Jumbo size.
+  int get pendingWeightGoodEggsToday {
+    final int sizedLive = sellableEggSizes.fold<int>(
+      0,
+      (int sum, String size) => sum + (liveGoodEggsBySize()[size] ?? 0),
+    );
+    final int diff = liveGoodEggs - sizedLive;
+    return diff > 0 ? diff : 0;
   }
 
   int traysAvailableForSize(String size) =>
@@ -3088,170 +3183,43 @@ class AppState extends ChangeNotifier {
         return;
       }
       await _restoreOfflineSession(token, notify: false);
-      // Always re-validate with /auth/me on hard refresh so last_seen updates
-      // and a missing cached profile cannot leave the UI stuck on /auth.
+      // If we already restored a cached session locally, open the Dashboard
+      // immediately and validate /auth/me in the background so startup never
+      // hangs for 12s on a slow/restarting tunnel.
       if (!_isLocalSessionToken(token)) {
-        try {
-          backendBaseUrl = ApiConfig.apiBaseUrl;
-          _authApi = AuthApi(baseUrl: backendBaseUrl);
-          final result = await _authApi.me(
-            token,
-            timeout: const Duration(seconds: 12),
-          );
-          _applySession(
-            await _respectSalesDesk(DemoUser.fromJson(result.user)),
-            result.session,
-          );
-          backendReachable = true;
-          await _persistCachedUser();
-        } on AuthException catch (error) {
-          if (error.isUnauthorized) {
-            await SecureSessionStore.clear();
-            _clearSession(notify: false);
+        final String remoteToken = token;
+        Future<void> validateRemote() async {
+          try {
+            backendBaseUrl = ApiConfig.apiBaseUrl;
+            _authApi = AuthApi(baseUrl: backendBaseUrl);
+            final result = await _authApi.me(
+              remoteToken,
+              timeout: const Duration(seconds: 10),
+            );
+            _applySession(
+              await _respectSalesDesk(DemoUser.fromJson(result.user)),
+              result.session,
+            );
+            backendReachable = true;
+            await _persistCachedUser();
+          } on AuthException catch (error) {
+            if (error.isUnauthorized) {
+              await SecureSessionStore.clear();
+              _clearSession(notify: true);
+              onUnauthenticated?.call();
+            }
+          } catch (_) {
+            // Keep offline-restored session if the farm is temporarily unreachable.
           }
-        } catch (_) {
-          // Keep offline-restored session if the farm is temporarily unreachable.
+        }
+
+        if (isAuthenticated) {
+          unawaited(validateRemote());
+        } else {
+          await validateRemote();
         }
       }
     } catch (_) {}
-  }
-
-  Future<void> _startEggSync() async {
-    try {
-      final EggRecordStore store = EggRecordStore();
-      await store.open();
-      _eggStore = store;
-      _eggSync = EggSyncEngine(store, push: _pushEggRecord);
-      await _refreshEggCounts();
-      _eggSyncTimer?.cancel();
-      _eggSyncTimer = Timer.periodic(
-        const Duration(seconds: 8),
-        (_) => unawaited(_syncEggs()),
-      );
-      unawaited(_syncEggs());
-    } catch (_) {}
-  }
-
-  Future<void> _refreshEggCounts() async {
-    final EggRecordStore? store = _eggStore;
-    if (store == null) {
-      return;
-    }
-    final counts = await store.counts();
-    if (counts.pending == eggPendingCount && counts.synced == eggSyncedCount) {
-      return;
-    }
-    eggPendingCount = counts.pending;
-    eggSyncedCount = counts.synced;
-    notifyListeners();
-  }
-
-  Future<EggPushResult> _pushEggRecord(EggRecord record) async {
-    final String? token = _sessionToken;
-    if (token == null || _isLocalSessionToken(token)) {
-      return EggPushResult.failed;
-    }
-    final http.Response response = await http
-        .post(
-          Uri.parse('$backendBaseUrl/api/egg-records'),
-          headers: <String, String>{
-            ..._authHeaders,
-            'Content-Type': 'application/json',
-          },
-          body: jsonEncode(record.toJson()),
-        )
-        .timeout(const Duration(seconds: 8));
-    if (response.statusCode != 200) {
-      return EggPushResult.failed;
-    }
-    final Object? parsed = jsonDecode(response.body);
-    if (parsed is Map && parsed['syncStatus'] == 'synced') {
-      return EggPushResult.synced;
-    }
-    // Farm SQLite accepted the row; cloud upload may still be pending.
-    if (parsed is Map && parsed['ok'] == true) {
-      final Object? status = parsed['syncStatus'];
-      if (status == 'pending' || status == 'local') {
-        return EggPushResult.synced;
-      }
-      return EggPushResult.pending;
-    }
-    return EggPushResult.failed;
-  }
-
-  Future<void> _syncEggs() async {
-    final EggSyncEngine? engine = _eggSync;
-    if (engine == null) {
-      return;
-    }
-    final String? token = _sessionToken;
-    engine.serverReachable = backendReachable &&
-        token != null &&
-        !_isLocalSessionToken(token);
-    try {
-      await engine.syncOnce();
-    } catch (_) {}
-    await _refreshEggCounts();
-  }
-
-  String _stableEggId(Map<String, dynamic> row) {
-    final String given = (row['id'] as String?)?.trim() ?? '';
-    if (RegExp(r'^[A-Za-z0-9_-]{8,80}$').hasMatch(given)) {
-      return given;
-    }
-    final String raw =
-        '${row['timestamp']}|${row['weightGrams']}|${row['label']}|${row['category']}';
-    var hash = 2166136261;
-    for (final int byte in utf8.encode(raw)) {
-      hash ^= byte;
-      hash = (hash * 16777619) & 0xFFFFFFFF;
-    }
-    return 'egg${hash.toRadixString(16)}';
-  }
-
-  Future<void> _rememberDetections(List<dynamic> raw) async {
-    final EggRecordStore? store = _eggStore;
-    if (store == null) {
-      return;
-    }
-    final DateTime due = DateTime.now().toUtc();
-    for (final dynamic item in raw) {
-      if (item is! Map) {
-        continue;
-      }
-      final Map<String, dynamic> row = Map<String, dynamic>.from(item);
-      final double weight = (row['weightGrams'] as num?)?.toDouble() ?? 0;
-      if (weight <= 0 || weight >= 500) {
-        continue;
-      }
-      final String category = row['category'] as String? ?? '';
-      final String sorting = category == 'goodEggs'
-          ? 'Good'
-          : category == 'crackedEggs'
-              ? 'Cracked'
-              : category == 'dirtyEggs'
-                  ? 'Dirty'
-                  : 'UNSORTED';
-      final String size = (row['sizeClass'] as String?)?.trim().isNotEmpty == true
-          ? row['sizeClass'] as String
-          : EggSizeClass.fromGrams(weight).name;
-      final DateTime created =
-          DateTime.tryParse(row['timestamp'] as String? ?? '')?.toUtc() ?? due;
-      await store.insertIgnore(
-        EggRecord(
-          id: _stableEggId(row),
-          createdAt: created,
-          weight: weight,
-          size: size,
-          cameraResult: (row['label'] as String?) ?? '',
-          sortingResult: sorting,
-          syncStatus: 'pending',
-          attempts: 0,
-          nextAttemptAt: due,
-        ),
-      );
-    }
-    await _syncEggs();
   }
 
   Future<void> startBackgroundServices() async {
@@ -3263,7 +3231,6 @@ class AppState extends ChangeNotifier {
     await _loadNotificationReadState();
     refreshOperationalNotifications();
     _startConnectivityWatch();
-    await _startEggSync();
     startLiveInspectionPolling();
     // Do not mass-delete egg_readings from the client (IDOR / data wipe).
     startIotReadingsListener();
@@ -3283,13 +3250,13 @@ class AppState extends ChangeNotifier {
       // Don't stall buttons on a fresh ping when we already know the farm is up.
       if (backendReachable) {
         unawaited(
-          OfflineStore.ping(api).then((bool ok) {
+          ApiConfig.ping(api).then((bool ok) {
             backendReachable = ok;
           }),
         );
         return true;
       }
-      final bool ok = await OfflineStore.ping(api);
+      final bool ok = await ApiConfig.ping(api);
       backendReachable = ok;
       if (!ok && !silent) {
         throw AuthException(
@@ -3487,7 +3454,6 @@ class AppState extends ChangeNotifier {
         final SharedPreferences prefs = await SharedPreferences.getInstance();
         await prefs.remove(_sessionStorageKey);
         await SecureSessionStore.clear();
-        await OfflineStore.clearCachedUser();
         _clearSession(notify: true);
         onUnauthenticated?.call();
       }
@@ -3498,26 +3464,9 @@ class AppState extends ChangeNotifier {
     String token, {
     bool notify = true,
   }) async {
-    // Reject legacy local-only tokens — sessions must come from Firebase auth.
+    // Offline cached sessions are disabled — sessions must come from the live server.
     if (_isLocalSessionToken(token)) {
       await SecureSessionStore.clear();
-      await OfflineStore.clearCachedUser();
-      await OfflineStore.clearLocalAccounts();
-      return;
-    }
-    final cached = await OfflineStore.loadCachedUser();
-    if (cached == null) {
-      return;
-    }
-    _currentUser = DemoUser.fromJson(cached.user);
-    _sessionToken = token;
-    _sessionExpiresAt = cached.expiresAt.isAfter(DateTime.now().toUtc())
-        ? cached.expiresAt
-        : DateTime.now().toUtc().add(const Duration(hours: 12));
-    _armSessionTimers(_sessionExpiresAt!);
-    backendReachable = false;
-    if (notify) {
-      notifyListeners();
     }
   }
 
@@ -3531,12 +3480,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _refreshConnectivity() async {
-    final bool online = await OfflineStore.ping(liveInspectionBackendUrl);
+    final bool online = await ApiConfig.ping(liveInspectionBackendUrl);
     final bool changed = online != backendReachable;
     backendReachable = online;
     if (online) {
       await _pushFarmIfDirty();
-      unawaited(_syncEggs());
       if (_sessionToken != null) {
         try {
           final result = await _authApi.me(_sessionToken!);
@@ -3552,15 +3500,17 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _loadFarmFromDisk() async {
-    // Hydrate sales/inventory immediately so a refresh does not wipe history
-    // while the remote /farm/snapshot pull is still in flight.
+    // Offline farm cache removed: purge any legacy keys left in SharedPreferences
+    // so the UI always reflects live backend/Firebase data.
     try {
-      final Map<String, dynamic>? stored = await OfflineStore.loadFarm();
-      if (stored != null && stored.isNotEmpty) {
-        _applyFarmSnapshot(stored);
-      }
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.remove('egg_system.farm_v3');
+      await prefs.remove('egg_system.live_detections_v1');
+      await prefs.remove('egg_system.farm_dirty');
+      await prefs.remove('egg_system.cached_user_v1');
+      await prefs.remove('egg_system.local_accounts_v1');
     } catch (_) {}
-    farmSyncPending = await OfflineStore.isDirty();
+    farmSyncPending = false;
   }
 
   Map<String, dynamic> _farmSnapshot() {
@@ -3711,22 +3661,10 @@ class AppState extends ChangeNotifier {
     bool notify = true,
     bool clearLiveBoard = false,
   }) async {
-    if (clearLiveBoard || _liveBoardHardReset) {
-      await OfflineStore.clearLiveDetections();
-    }
-    // Always write local ledger first so sales survive refresh / offline.
-    try {
-      await OfflineStore.saveFarm(
-        _farmSnapshot(),
-        allowEmptyLiveBoard: clearLiveBoard || _liveBoardHardReset,
-      );
-    } catch (_) {}
     if (!markDirty) {
       farmSyncPending = false;
-      await OfflineStore.markSynced();
     } else {
       farmSyncPending = true;
-      await OfflineStore.markDirty();
       if (backendReachable) {
         unawaited(_pushFarmIfDirty());
       }
@@ -3932,7 +3870,7 @@ class AppState extends ChangeNotifier {
     final int eggs = availableSellableEggs;
     final int trays = availableTrays;
     final int cracked = liveCrackedEggs;
-    final int dirty = liveDirtyEggs;
+    final int totalRejected = damagedCountForDate(DateTime.now());
     final List<InventoryItem> next = <InventoryItem>[];
     for (final InventoryItem item in inventoryItems) {
       if (item.id == 'inv-trays') {
@@ -3948,7 +3886,7 @@ class AppState extends ChangeNotifier {
         continue;
       }
       if (item.id == 'inv-reject') {
-        next.add(_withQuantity(item, dirty));
+        next.add(_withQuantity(item, totalRejected));
         continue;
       }
       next.add(item);
@@ -3973,16 +3911,11 @@ class AppState extends ChangeNotifier {
 
   Future<void> _pushFarmIfDirty() async {
     final String? token = _sessionToken;
-    if (token == null || !backendReachable) {
-      return;
-    }
-    final bool dirty = await OfflineStore.isDirty();
-    if (!dirty && !farmSyncPending) {
+    if (token == null || !backendReachable || !farmSyncPending) {
       return;
     }
     try {
       await _authApi.saveFarmSnapshot(token: token, snapshot: _farmSnapshot());
-      await OfflineStore.markSynced();
       farmSyncPending = false;
       notifyListeners();
     } catch (_) {}
@@ -4195,7 +4128,6 @@ class AppState extends ChangeNotifier {
           await _persistSession(result.session.token);
           await _persistDeviceTrust(result.deviceTrust, email: user.email);
           await _persistCachedUser();
-          await OfflineStore.clearLocalAccounts();
         } catch (_) {}
         unawaited(
           _finishLoginInBackground(email: email, password: password),
@@ -4262,7 +4194,6 @@ class AppState extends ChangeNotifier {
       await _persistSession(result.session.token);
       await _persistDeviceTrust(result.deviceTrust, email: user.email);
       await _persistCachedUser();
-      await OfflineStore.clearLocalAccounts();
     } catch (_) {}
     if (password != null && password.isNotEmpty) {
       unawaited(
@@ -4310,7 +4241,6 @@ class AppState extends ChangeNotifier {
       _applySession(user, effective.session!);
       backendReachable = true;
       await _persistCachedUser();
-      await OfflineStore.clearLocalAccounts();
       await _pullRemoteFarmIfAny();
     }
     // Also mirror into Firebase Auth so the account appears in the console.
@@ -4564,12 +4494,6 @@ class AppState extends ChangeNotifier {
     _applySession(user, result.session);
     backendReachable = true;
     await _persistCachedUser();
-    await OfflineStore.saveLocalAccount(
-      email: email,
-      password: password,
-      role: appRoleName(user.role),
-      name: user.name,
-    );
     unawaited(
       _finishLoginInBackground(email: email, password: password),
     );
@@ -4626,7 +4550,6 @@ class AppState extends ChangeNotifier {
     await SecureSessionStore.clear();
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await prefs.remove(_sessionStorageKey);
-    await OfflineStore.clearCachedUser();
     if (!_isLocalSessionToken(token)) {
       await _authApi.logout(token);
     }
@@ -4654,15 +4577,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _persistCachedUser() async {
-    final DemoUser? user = _currentUser;
-    final DateTime? expires = _sessionExpiresAt;
-    if (user == null || expires == null) {
-      return;
-    }
-    await OfflineStore.saveCachedUser(
-      user: user.toJson(),
-      expiresAt: expires.toIso8601String(),
-    );
+    // Offline user cache disabled.
   }
 
   Future<void> _persistSession(String token) async {
@@ -4793,8 +4708,6 @@ class AppState extends ChangeNotifier {
     final Object? farm = result['farm'] ?? backup['farm'];
     if (farm is Map) {
       _replaceFarmSnapshot(Map<String, dynamic>.from(farm));
-      await OfflineStore.saveFarm(Map<String, dynamic>.from(farm));
-      await OfflineStore.markSynced();
       farmSyncPending = false;
     }
     refreshOperationalNotifications();

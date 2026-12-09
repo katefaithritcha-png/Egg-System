@@ -199,6 +199,7 @@ class _RedirectScreenState extends State<RedirectScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       Navigator.of(context).pushReplacementNamed(widget.to);
     });
   }
@@ -228,6 +229,7 @@ class _AuthRequiredScreenState extends State<AuthRequiredScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       Navigator.of(context).pushReplacementNamed(AppPaths.auth);
     });
   }
@@ -2300,9 +2302,17 @@ class _AdminDashboardBodyState extends State<_AdminDashboardBody> {
         route: AppPaths.production,
       ),
       _DashboardStat(
-        label: 'Current Inventory',
-        value: appState.totalInventoryUnits.toString(),
-        unit: 'Eggs in Stock (live)',
+        label: _isViewingToday ? 'Current Inventory' : 'Stock · $_viewDayLabel',
+        value: AppState.sellableEggSizes
+            .fold<int>(
+              0,
+              (int sum, String size) =>
+                  sum + appState.eggsForSizeOnDate(size, _viewDay),
+            )
+            .toString(),
+        unit: _isViewingToday
+            ? 'Sorted sellable eggs in stock'
+            : 'Sorted stock that date',
         icon: Icons.inventory_2_outlined,
         accent: _DashboardPalette.foreground,
         route: AppPaths.inventory,
@@ -3397,7 +3407,6 @@ class InventoryScreen extends StatefulWidget {
 }
 
 class _InventoryScreenState extends State<InventoryScreen> {
-  late List<InventoryItem> _items;
   late DateTime _viewDay;
 
   @override
@@ -3405,18 +3414,13 @@ class _InventoryScreenState extends State<InventoryScreen> {
     super.initState();
     _viewDay = _dashboardDay(DateTime.now());
     widget.appState.addListener(_onAppState);
-    _reloadFromAppState();
   }
 
   void _onAppState() {
     if (!mounted) {
       return;
     }
-    setState(_reloadFromAppState);
-  }
-
-  void _reloadFromAppState() {
-    _items = List<InventoryItem>.from(widget.appState.inventoryItems);
+    setState(() {});
   }
 
   @override
@@ -3427,55 +3431,18 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   bool get _isViewingToday => _viewDay == _dashboardDay(DateTime.now());
 
-  String get _activeDateString => _toIsoDate(_viewDay);
+  /// Rejected waste (Cracked + Dirty) for the selected day — single source of truth.
+  int get _rejectedEggs => widget.appState.damagedCountForDate(_viewDay);
 
-  int _qtyById(String id) {
-    for (final InventoryItem item in _items) {
-      if (item.id == id) {
-        return item.quantity;
-      }
-    }
-    return 0;
-  }
-
-  /// Rejected waste for the selected day.
-  int get _rejectedEggs {
-    if (!_isViewingToday) {
-      return widget.appState.damagedCountForDate(_viewDay);
-    }
-    final int stored = _qtyById('inv-reject');
-    // Dirty/waste from live QC counts as rejected when stock row is empty.
-    final int liveWaste = widget.appState.liveDirtyEggs;
-    return stored > liveWaste ? stored : liveWaste;
-  }
-
-  int _eggsForSize(String size) {
-    if (_isViewingToday) {
-      return widget.appState.eggsAvailableForSize(size);
-    }
-    final String key = AppState.normalizeSellableSize(size);
-    final String iso = _activeDateString;
-    return widget.appState.gradingRecords
-        .where(
-          (GradingRecord record) =>
-              record.date == iso &&
-              record.quality.trim().toLowerCase() == 'good' &&
-              AppState.normalizeSellableSize(record.size) == key,
-        )
-        .fold<int>(0, (int sum, GradingRecord record) => sum + record.quantity);
-  }
+  int _eggsForSize(String size) =>
+      widget.appState.eggsForSizeOnDate(size, _viewDay);
 
   int _traysForSize(String size) => _eggsForSize(size) ~/ AppState.eggsPerTray;
 
-  int get _sellableEggs {
-    if (_isViewingToday) {
-      return widget.appState.availableSellableEggs;
-    }
-    return AppState.sellableEggSizes.fold<int>(
-      0,
-      (int sum, String size) => sum + _eggsForSize(size),
-    );
-  }
+  int get _sellableEggs => AppState.sellableEggSizes.fold<int>(
+        0,
+        (int sum, String size) => sum + _eggsForSize(size),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -3706,9 +3673,13 @@ class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
   @override
   void didUpdateWidget(covariant _InventoryDayCalendar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final DateTime prevSelected = _dashboardDay(oldWidget.selected);
     final DateTime selected = _dashboardDay(widget.selected);
-    if (selected.year != _visibleMonth.year ||
-        selected.month != _visibleMonth.month) {
+    // Only jump the calendar month when the selected date itself actually changed
+    // (otherwise periodic AppState live polls snap _visibleMonth back every second).
+    if (selected != prevSelected &&
+        (selected.year != _visibleMonth.year ||
+            selected.month != _visibleMonth.month)) {
       _visibleMonth = DateTime(selected.year, selected.month);
     }
   }
@@ -3721,17 +3692,11 @@ class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
 
   int _goodEggsOnDay(DateTime day) {
     final DateTime date = _dashboardDay(day);
-    if (date == _dashboardDay(DateTime.now())) {
-      return widget.appState.availableSellableEggs;
-    }
-    final String iso = _dashboardIsoDate(date);
-    return widget.appState.gradingRecords
-        .where(
-          (GradingRecord record) =>
-              record.date == iso &&
-              record.quality.trim().toLowerCase() == 'good',
-        )
-        .fold<int>(0, (int sum, GradingRecord record) => sum + record.quantity);
+    return AppState.sellableEggSizes.fold<int>(
+      0,
+      (int sum, String size) =>
+          sum + widget.appState.eggsForSizeOnDate(size, date),
+    );
   }
 
   @override
@@ -3787,9 +3752,16 @@ class _InventoryDayCalendarState extends State<_InventoryDayCalendar> {
                   ),
                 ),
               ),
-              if (!viewingToday)
+              if (!viewingToday ||
+                  _visibleMonth.year != today.year ||
+                  _visibleMonth.month != today.month)
                 TextButton(
-                  onPressed: () => widget.onDaySelected(today),
+                  onPressed: () {
+                    setState(() {
+                      _visibleMonth = DateTime(today.year, today.month);
+                    });
+                    widget.onDaySelected(today);
+                  },
                   style: TextButton.styleFrom(
                     foregroundColor: _DashboardPalette.primary,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -10863,15 +10835,20 @@ class _EggResultCard extends StatelessWidget {
       }
       return 'Scanning…';
     }
-    if (s.contains('crack') || s.contains('broken')) return 'Cracked';
-    if (s.contains('dirty') || s.contains('soil') || s.contains('stain')) {
-      return 'Dirty';
+    if ((s.contains('dirty') && s.contains('crack')) ||
+        s.contains('dirty-crack') ||
+        s.contains('dirty_crack')) {
+      return 'Dirty-Crack';
     }
     if (s.contains('no crack') ||
         s.contains('clean') ||
         s.contains('good') ||
         s.contains('ok')) {
       return 'Clean';
+    }
+    if (s.contains('crack') || s.contains('broken')) return 'Cracked';
+    if (s.contains('dirty') || s.contains('soil') || s.contains('stain')) {
+      return 'Dirty';
     }
     return label;
   }
@@ -10946,6 +10923,7 @@ class _EggResultCard extends StatelessWidget {
         !hasWeight &&
         (qShort == 'Cracked' ||
             qShort == 'Dirty' ||
+            qShort == 'Dirty-Crack' ||
             ((appState.liveLastIsReject ||
                     appState.liveLastMeasurementStatus == 'reject') &&
                 qShort != 'Clean' &&
@@ -11197,16 +11175,17 @@ class _EggCountRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Prefer live metrics, but never show 0 when TODAY's board has eggs.
-    // Multi-day history must not inflate Good/Dirty/Cracked.
-    int good = appState.liveGoodEggs;
+    // Multi-day history must not inflate Clean/Dirty/Cracked/Dirty-Crack.
+    int clean = appState.liveGoodEggs;
     int cracked = appState.liveCrackedEggs;
     int dirty = appState.liveDirtyEggs;
     final String today = _dashboardDay(
       DateTime.now(),
     ).toIso8601String().substring(0, 10);
-    int boardGood = 0;
+    int boardClean = 0;
     int boardCrack = 0;
     int boardDirty = 0;
+    int boardDirtyCrack = 0;
     for (final DetectionRecord row in appState.detectionRecords) {
       final DateTime? parsed = DateTime.tryParse(row.timestamp);
       if (parsed == null) {
@@ -11220,25 +11199,38 @@ class _EggCountRow extends StatelessWidget {
       }
       final String cat = row.category.toLowerCase();
       final String lab = row.label.toLowerCase();
+      final bool isDirtyCrack =
+          (lab.contains('dirty') && lab.contains('crack')) ||
+          lab.contains('dirty-crack') ||
+          lab.contains('dirty_crack');
       final bool isCrack =
-          cat == 'crackedeggs' ||
-          (lab.contains('crack') && !lab.contains('no crack'));
+          !isDirtyCrack &&
+          (cat == 'crackedeggs' ||
+              (lab.contains('crack') && !lab.contains('no crack')));
       final bool isDirty =
+          !isDirtyCrack &&
           !isCrack &&
           (cat == 'dirtyeggs' ||
               lab.contains('dirty') ||
               lab.contains('soil') ||
               lab.contains('stain'));
-      if (isCrack) {
+      if (isDirtyCrack) {
+        boardDirtyCrack += 1;
+      } else if (isCrack) {
         boardCrack += 1;
       } else if (isDirty) {
         boardDirty += 1;
       } else {
-        boardGood += 1;
+        boardClean += 1;
       }
     }
-    if (boardGood > good) {
-      good = boardGood;
+    if (boardClean > clean) {
+      clean = boardClean;
+    }
+    int dirtyCrack = boardDirtyCrack;
+    // Backend counts Dirty-Crack inside crackedEggs; separate it so it is not double-counted.
+    if (dirtyCrack > 0 && cracked >= dirtyCrack) {
+      cracked = cracked - dirtyCrack;
     }
     if (boardCrack > cracked) {
       cracked = boardCrack;
@@ -11246,35 +11238,67 @@ class _EggCountRow extends StatelessWidget {
     if (boardDirty > dirty) {
       dirty = boardDirty;
     }
-    return Row(
-      children: <Widget>[
-        Expanded(
-          child: _CountTile(
-            label: 'Good',
-            value: good,
-            icon: Icons.check_circle_outline_rounded,
-            accent: _DashboardPalette.success,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _CountTile(
-            label: 'Dirty',
-            value: dirty,
-            icon: Icons.spa_outlined,
-            accent: _DashboardPalette.danger,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _CountTile(
-            label: 'Cracked',
-            value: cracked,
-            icon: Icons.warning_amber_rounded,
-            accent: _DashboardPalette.warning,
-          ),
-        ),
-      ],
+    final List<Widget> tiles = <Widget>[
+      _CountTile(
+        label: 'Clean',
+        value: clean,
+        icon: Icons.check_circle_outline_rounded,
+        accent: _DashboardPalette.success,
+      ),
+      _CountTile(
+        label: 'Dirty',
+        value: dirty,
+        icon: Icons.spa_outlined,
+        accent: _DashboardPalette.danger,
+      ),
+      _CountTile(
+        label: 'Cracked',
+        value: cracked,
+        icon: Icons.warning_amber_rounded,
+        accent: _DashboardPalette.warning,
+      ),
+      _CountTile(
+        label: 'Dirty-Crack',
+        value: dirtyCrack,
+        icon: Icons.report_problem_outlined,
+        accent: const Color(0xFFF97316),
+      ),
+    ];
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        if (constraints.maxWidth < 520) {
+          return Column(
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Expanded(child: tiles[0]),
+                  const SizedBox(width: 10),
+                  Expanded(child: tiles[1]),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  Expanded(child: tiles[2]),
+                  const SizedBox(width: 10),
+                  Expanded(child: tiles[3]),
+                ],
+              ),
+            ],
+          );
+        }
+        return Row(
+          children: <Widget>[
+            Expanded(child: tiles[0]),
+            const SizedBox(width: 10),
+            Expanded(child: tiles[1]),
+            const SizedBox(width: 10),
+            Expanded(child: tiles[2]),
+            const SizedBox(width: 10),
+            Expanded(child: tiles[3]),
+          ],
+        );
+      },
     );
   }
 }
@@ -11530,19 +11554,25 @@ class _IotReadingsPanel extends StatelessWidget {
 }
 
 String _farmRecordQuality(DetectionRecord rec) {
+  final String lab = rec.label.toLowerCase();
   final String s = '${rec.label} ${rec.category}'.toLowerCase();
+  if ((lab.contains('dirty') && lab.contains('crack')) ||
+      lab.contains('dirty-crack') ||
+      lab.contains('dirty_crack')) {
+    return 'Dirty-Crack';
+  }
+  if (s.contains('no crack') ||
+      s.contains('clean') ||
+      s.contains('good') ||
+      s.contains('goodeggs')) {
+    return 'Clean';
+  }
   if (s.contains('crack') || s.contains('broken')) return 'Cracked';
   if (s.contains('dirty') ||
       s.contains('soil') ||
       s.contains('stain') ||
       s.contains('dirtyeggs')) {
     return 'Dirty';
-  }
-  if (s.contains('clean') ||
-      s.contains('good') ||
-      s.contains('no crack') ||
-      s.contains('goodeggs')) {
-    return 'Good';
   }
   return rec.label.isNotEmpty ? rec.label : 'Egg';
 }
@@ -11555,12 +11585,15 @@ String _formatIotTime(DateTime time) {
 
 Color _iotQualityColor(String quality) {
   switch (quality.toLowerCase()) {
+    case 'clean':
     case 'good':
       return _DashboardPalette.success;
     case 'cracked':
       return _DashboardPalette.warning;
     case 'dirty':
       return _DashboardPalette.danger;
+    case 'dirty-crack':
+      return const Color(0xFFF97316);
     default:
       return const Color(0xFFE4A11B);
   }

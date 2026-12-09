@@ -54,14 +54,14 @@ LABELS_PATH = Path(
 )
 HOST = os.environ.get('EGG_QUALITY_RELAY_HOST', '127.0.0.1')
 PORT = int(os.environ.get('EGG_QUALITY_RELAY_PORT', '8090') or 8090)
-CONF_MIN = float(os.environ.get('EGG_QUALITY_CONF_MIN', '0.22') or 0.22)
-# Crack threshold tuned for SVGA OV5640 live feed: catch localized cracks
-# (>=32%) without requiring Crack to outscore whole-egg Clean by +12%.
+CONF_MIN = float(os.environ.get('EGG_QUALITY_CONF_MIN', '0.12') or 0.12)
+# Crack threshold tuned for SVGA/VGA live feed: catch localized cracks
+# (>=32%) without requiring Crack to outscore whole-egg Clean.
 CRACK_CONF_MIN = float(os.environ.get('EGG_QUALITY_CRACK_CONF_MIN', '0.32') or 0.32)
-# Only reject genuinely whole-frame/whole-egg mislabeled crack boxes (>=50% frame).
-CRACK_MAX_AREA_FRAC = float(os.environ.get('EGG_QUALITY_CRACK_MAX_AREA', '0.50') or 0.50)
+# Whole-egg 4-class model: only reject full-frame >=92% bogus boxes.
+CRACK_MAX_AREA_FRAC = float(os.environ.get('EGG_QUALITY_CRACK_MAX_AREA', '0.92') or 0.92)
 CRACK_OVER_SURFACE = float(os.environ.get('EGG_QUALITY_CRACK_MARGIN', '0.0'))
-DIRTY_CONF_MIN = float(os.environ.get('EGG_QUALITY_DIRTY_CONF_MIN', '0.28') or 0.28)
+DIRTY_CONF_MIN = float(os.environ.get('EGG_QUALITY_DIRTY_CONF_MIN', '0.26') or 0.26)
 # Dirty beats Clean if Dirty is solid (>=35%) and within this margin of Clean.
 DIRTY_VS_CLEAN_TOL = float(os.environ.get('EGG_QUALITY_DIRTY_CLEAN_TOL', '10.0'))
 IOU_NMS = float(os.environ.get('EGG_QUALITY_IOU', '0.45') or 0.45)
@@ -72,13 +72,14 @@ IMGSZ = 640
 COLOR_CLEAN = (139, 14, 139)     # purple — Clean XX%
 COLOR_DIRTY = (65, 104, 136)     # muted orange/brown — Dirty XX%
 COLOR_CRACK = (223, 225, 0)      # teal — Crack XX%
+COLOR_DIRTY_CRACK = (176, 206, 232)  # warm sand — Dirty-Crack XX%
 COLOR_SCAN = (200, 200, 80)
 
 _lock = threading.Lock()
 _interpreter = None
 _in_detail = None
 _out_detail = None
-_labels = ['clean', 'crack', 'dirty']
+_labels = ['clean', 'crack', 'dirty', 'dirty-crack']
 _ready = False
 _load_error = ''
 _infer_n = 0
@@ -202,6 +203,129 @@ def _crack_line_evidence(bgr: np.ndarray, box) -> bool:
     return stretch >= 1.6 or n_edge >= 18
 
 
+def _shell_interior_metrics(bgr: np.ndarray, box) -> dict[str, float] | None:
+    """Glare-immune physical shell metrics inside the eroded egg oval.
+
+    Clips bright LED specular hotspots BEFORE computing local background dip so
+    an LED reflection on a clean white egg never creates fake dark-dip / Sobel
+    edges. Measures connected dark defect blobs (fissures/dents/dirt) directly.
+    """
+    if bgr is None or getattr(bgr, 'size', 0) == 0 or box is None or len(box) < 4:
+        return None
+    h, w = bgr.shape[:2]
+    x1, y1, x2, y2 = [int(round(float(v))) for v in box]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    bw, bh_box = x2 - x1, y2 - y1
+    if bw < 24 or bh_box < 24:
+        return None
+    roi = bgr[y1:y2, x1:x2]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, thr = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    cnts, _ = cv2.findContours(thr, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    cnt = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(cnt) < 0.20 * bw * bh_box:
+        return None
+    mask = np.zeros_like(gray)
+    cv2.drawContours(mask, [cnt], -1, 255, -1)
+    er = max(5, int(min(bw, bh_box) * 0.14))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er * 2 + 1, er * 2 + 1))
+    inner_u8 = cv2.erode(mask, k)
+    inner = inner_u8 > 0
+    if int(np.count_nonzero(inner)) < 80:
+        return None
+    # Clip bright LED specular glare above 85th percentile so bright reflections
+    # never inflate Gaussian background or black-hat on a clean white shell.
+    p85 = float(np.percentile(gray[inner], 85))
+    gray_ng = np.minimum(gray.astype(np.float32), p85).astype(np.uint8)
+    bg = cv2.GaussianBlur(gray_ng, (0, 0), sigmaX=max(7.0, min(bw, bh_box) * 0.14))
+    dip_map = np.maximum(0.0, bg.astype(np.float32) - gray_ng.astype(np.float32))
+    dip = dip_map[inner]
+    rb = (roi[:, :, 2].astype(np.float32) - roi[:, :, 0].astype(np.float32))[inner]
+    rb_med = float(np.median(rb))
+    rb_p95 = float(np.percentile(rb - rb_med, 95))
+    k_bh = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    bh_map = cv2.morphologyEx(gray_ng, cv2.MORPH_BLACKHAT, k_bh)
+    bh_in = bh_map[inner].astype(np.float32)
+    # Largest contiguous dark crack/dent/spot cluster inside eroded shell (ignores 1-2px sensor grain).
+    dark_bin = ((bh_map >= 12) & inner).astype(np.uint8) * 255
+    num_cc, _, stats, _ = cv2.connectedComponentsWithStats(dark_bin, connectivity=8)
+    max_dark_blob = 0
+    for ci in range(1, num_cc):
+        area = int(stats[ci, cv2.CC_STAT_AREA])
+        if area > max_dark_blob:
+            max_dark_blob = area
+    return {
+        'dip_area': float(np.mean(dip >= 10.0)) * 100.0,
+        'dip_p99': float(np.percentile(dip, 99)),
+        'rb_p95': rb_p95,
+        'bh_p99': float(np.percentile(bh_in, 99.2)),
+        'bh_max': float(np.max(bh_in)),
+        'max_dark_blob': float(max_dark_blob),
+    }
+
+
+def _verify_det_with_shell(bgr: np.ndarray, det: dict) -> dict:
+    """Cross-check TFLite class against glare-immune shell pixels inside the egg box."""
+    m = _shell_interior_metrics(bgr, det.get('box'))
+    if not m:
+        return det
+    lab = str(det.get('label') or '').lower()
+    dip_area = m['dip_area']
+    dip_p99 = m['dip_p99']
+    rb_p95 = m['rb_p95']
+    bh_max = m['bh_max']
+    max_dark_blob = m['max_dark_blob']
+
+    # 1) Physically smooth, spotless shell (even with bright LED glare!) -> Clean.
+    # A real crack/dent or dirt stain has either dip_area >= 1.5%, a dark dip >= 11,
+    # or a contiguous dark fissure/spot cluster >= 10 pixels (bh >= 12).
+    is_physically_clean = (
+        dip_area < 1.5
+        and dip_p99 < 11.0
+        and max_dark_blob < 10.0
+        and bh_max < 20.0
+    )
+    if is_physically_clean and lab in ('crack', 'dirty', 'dirty-crack'):
+        out = dict(det)
+        out['label'] = 'clean'
+        out['classId'] = _labels.index('clean') if 'clean' in _labels else 0
+        out['confidence'] = max(88.0, min(97.0, float(det.get('confidence') or 92.0)))
+        out['shellVerified'] = 'clean-override'
+        return out
+
+    # 2) Broad brown/dark dirt stains without crack-only profile -> Dirty (not plain Crack).
+    if lab == 'crack' and dip_area >= 9.0 and rb_p95 >= 11.0:
+        out = dict(det)
+        out['label'] = 'dirty'
+        out['classId'] = _labels.index('dirty') if 'dirty' in _labels else 2
+        out['shellVerified'] = 'dirty-override'
+        return out
+
+    # 3) Model says Clean, but shell clearly has heavy dirt stains -> Dirty.
+    if lab == 'clean' and dip_area >= 8.0 and dip_p99 >= 18.0 and rb_p95 >= 11.0:
+        out = dict(det)
+        out['label'] = 'dirty'
+        out['classId'] = _labels.index('dirty') if 'dirty' in _labels else 2
+        out['confidence'] = max(84.0, min(95.0, float(det.get('confidence') or 86.0)))
+        out['shellVerified'] = 'dirty-rescue'
+        return out
+
+    # 4) Model says Clean, but shell has an unmistakable contiguous dark crack/dent -> Crack.
+    if lab == 'clean' and dip_area >= 0.8 and max_dark_blob >= 16.0 and bh_max >= 26.0 and dip_area < 8.0:
+        out = dict(det)
+        out['label'] = 'crack'
+        out['classId'] = _labels.index('crack') if 'crack' in _labels else 1
+        out['confidence'] = max(82.0, min(94.0, float(det.get('confidence') or 84.0)))
+        out['shellVerified'] = 'crack-rescue'
+        return out
+
+    return det
+
+
 def _sanitize_crack_det(bgr: np.ndarray, det: dict, src_w: int, src_h: int) -> dict | None:
     """Filter bogus whole-frame Crack detections without hiding real cracks.
 
@@ -222,12 +346,15 @@ def _sanitize_crack_det(bgr: np.ndarray, det: dict, src_w: int, src_h: int) -> d
     # Whole-frame-sized crack (>=50% of image) → drop as whole-egg mislabel.
     if area_frac >= CRACK_MAX_AREA_FRAC:
         return None
+    # Tiny speck/glare noise box → drop unless it spans at least a real fissure.
+    if max(bw, bh) < 16.0 or (bw * bh) < 180.0:
+        return None
     if conf01 < CRACK_CONF_MIN:
         return None
-    # Confident localized crack (>=40%): trust the trained model directly.
-    if conf01 >= 0.40:
+    # Confident localized crack (>=50%): trust the trained model directly.
+    if conf01 >= 0.50:
         return det
-    # Borderline crack (32%..40%): require light edge evidence; drop if absent.
+    # Borderline crack (32%..50%): require dark linear edge evidence; drop if absent.
     if not _crack_line_evidence(bgr, box):
         return None
     return det
@@ -254,7 +381,7 @@ def _decode_yolo(out: np.ndarray, scale: float, pad_x: int, pad_y: int, src_w: i
     floors = np.full(len(confs), CONF_MIN, dtype=np.float64)
     for i, cid in enumerate(cls_ids):
         name = _labels[int(cid)] if 0 <= int(cid) < len(_labels) else ''
-        if name == 'crack':
+        if name in ('crack', 'dirty-crack'):
             floors[i] = max(CONF_MIN, CRACK_CONF_MIN)
         elif name == 'dirty':
             floors[i] = max(CONF_MIN, DIRTY_CONF_MIN)
@@ -438,13 +565,26 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
     _ensure_model()
     assert _interpreter is not None and _in_detail is not None and _out_detail is not None
     h, w = bgr.shape[:2]
-    letter, scale, pad_x, pad_y = _letterbox(bgr, IMGSZ)
-    rgb = cv2.cvtColor(letter, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    # Model expects NCHW [1,3,640,640]
-    nchw = np.transpose(rgb, (2, 0, 1))[None, ...]
+    # Gentle edge-preserving denoise: removes GC2145/JPEG sensor grain on flat shell
+    # while keeping hairline cracks and dirt edges sharp.
+    denoised = cv2.bilateralFilter(bgr, 5, 22, 22)
+    letter, scale, pad_x, pad_y = _letterbox(denoised, IMGSZ)
+    in_shape = tuple(int(x) for x in _in_detail['shape'])
+    in_dtype = _in_detail['dtype']
+    rgb_u8 = cv2.cvtColor(letter, cv2.COLOR_BGR2RGB)
+    if in_dtype == np.uint8:
+        img_in = rgb_u8
+    else:
+        img_in = rgb_u8.astype(np.float32) / 255.0
+    # Match model layout: NCHW [1,3,H,W] vs NHWC [1,H,W,3]
+    if len(in_shape) == 4 and in_shape[1] == 3 and in_shape[3] != 3:
+        tensor_in = np.transpose(img_in, (2, 0, 1))[None, ...]
+    else:
+        tensor_in = img_in[None, ...]
+    tensor_in = np.ascontiguousarray(tensor_in, dtype=in_dtype)
     t0 = time.perf_counter()
     with _lock:
-        _interpreter.set_tensor(_in_detail['index'], nchw)
+        _interpreter.set_tensor(_in_detail['index'], tensor_in)
         _interpreter.invoke()
         out = _interpreter.get_tensor(_out_detail['index']).copy()
     _last_ms = (time.perf_counter() - t0) * 1000.0
@@ -455,45 +595,37 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
     for d in raw_dets:
         fixed = _sanitize_crack_det(bgr, d, w, h)
         if fixed is not None:
-            dets.append(fixed)
+            dets.append(_verify_det_with_shell(bgr, fixed))
 
-    scores = {'clean': 0.0, 'crack': 0.0, 'dirty': 0.0}
+    scores = {'clean': 0.0, 'crack': 0.0, 'dirty': 0.0, 'dirty-crack': 0.0}
     enriched = []
     for d in dets:
         lab = str(d['label']).lower()
         conf = float(d['confidence'])
         if lab in scores:
             scores[lab] = max(scores[lab], conf)
-        # Whole-egg outline always from the egg shell; crack box is local only.
-        if lab == 'crack':
-            # Prefer a surface det box for whole-egg poly later; still compute
-            # a local shell poly around the crack box for masking.
-            egg_poly = _egg_polygon(bgr, d['box'])
-            crack_poly = _crack_spot_polygon(bgr, egg_poly, d['box'])
-            if len(crack_poly) < 2:
-                crack_poly = _box_polygon(d['box'], pad_frac=0.04)
-        else:
-            egg_poly = _egg_polygon(bgr, d['box'])
-            crack_poly = []
-        # Whole-egg color is Clean/Dirty only; crack uses spot color separately.
+        egg_poly = _egg_polygon(bgr, d['box'])
+        crack_poly = []
         color = COLOR_CLEAN
         if lab == 'dirty':
             color = COLOR_DIRTY
         elif lab == 'crack':
             color = COLOR_CRACK
+        elif lab == 'dirty-crack':
+            color = COLOR_DIRTY_CRACK
         enriched.append({
             **d,
             'eggPolygon': egg_poly,
             'crackPolygon': crack_poly,
-            'crackBox': [float(v) for v in d['box']] if lab == 'crack' else None,
+            'crackBox': [float(v) for v in d['box']] if lab in ('crack', 'dirty-crack') else None,
             'colorBgr': [int(c) for c in color],
         })
 
-    # Decision: localized crack wins when validated by _sanitize_crack_det;
-    # dirty beats clean when strong enough even if most of the shell looks white.
+    # 4-class whole-egg decision: Clean | Crack | Dirty | Dirty-Crack.
     clean_s = float(scores.get('clean') or 0.0)
     dirty_s = float(scores.get('dirty') or 0.0)
     crack_s = float(scores.get('crack') or 0.0)
+    dirty_crack_s = float(scores.get('dirty-crack') or 0.0)
     conf_floor = CONF_MIN * 100.0 if CONF_MIN <= 1.0 else CONF_MIN
     dirty_floor = max(conf_floor, DIRTY_CONF_MIN * 100.0)
     crack_floor = max(conf_floor, CRACK_CONF_MIN * 100.0)
@@ -503,33 +635,49 @@ def classify_bgr(bgr: np.ndarray) -> dict[str, Any]:
     )
     surface = 'dirty' if dirty_wins_surface else 'clean'
     surface_score = dirty_s if surface == 'dirty' else clean_s
-    # Localized crack on an otherwise white egg IS a cracked egg — do not force
-    # crack_s to outscore whole-egg clean_s by +12%. Only defer if dirty is much
-    # stronger (+20%), or clean is very high (>=75%) against a borderline crack (<40%).
-    has_crack = (
-        crack_s >= crack_floor
-        and not (dirty_s >= crack_s + 20.0)
-        and not (clean_s >= 75.0 and crack_s < 40.0)
-        and (CRACK_OVER_SURFACE <= 0.0 or crack_s + 0.01 >= surface_score + CRACK_OVER_SURFACE)
+    has_dirty_crack = (
+        dirty_crack_s >= crack_floor
+        and dirty_crack_s >= max(crack_s, dirty_s, clean_s)
     )
-    if has_crack:
+    has_crack = (
+        has_dirty_crack
+        or (
+            crack_s >= crack_floor
+            and not (dirty_s >= crack_s + 20.0)
+            and not (clean_s >= 65.0 and crack_s < 50.0)
+            and (CRACK_OVER_SURFACE <= 0.0 or crack_s + 0.01 >= surface_score + CRACK_OVER_SURFACE)
+        )
+    )
+    if has_dirty_crack:
+        label, conf = 'dirty-crack', dirty_crack_s
+    elif has_crack:
         label, conf = 'crack', crack_s
     elif surface_score >= conf_floor:
         label, conf = surface, surface_score
     else:
-        ranked = [('dirty', dirty_s), ('clean', clean_s), ('crack', crack_s)]
+        ranked = [
+            ('dirty-crack', dirty_crack_s),
+            ('dirty', dirty_s),
+            ('clean', clean_s),
+            ('crack', crack_s),
+        ]
         ranked.sort(key=lambda x: x[1], reverse=True)
         label, conf = ranked[0]
-        if label == 'crack' and conf < crack_floor:
+        if label in ('crack', 'dirty-crack') and conf < crack_floor:
             label, conf = '', 0.0
         elif label == 'dirty' and conf < dirty_floor:
             label, conf = '', 0.0
         elif conf < conf_floor:
             label, conf = '', 0.0
-        has_crack = label == 'crack'
+        has_crack = label in ('crack', 'dirty-crack')
 
     # Roboflow-style predictions (center x/y + width/height, confidence 0..1).
-    class_title = {'clean': 'Clean', 'crack': 'Crack', 'dirty': 'Dirty'}
+    class_title = {
+        'clean': 'Clean',
+        'crack': 'Crack',
+        'dirty': 'Dirty',
+        'dirty-crack': 'Dirty-Crack',
+    }
     predictions = []
     for d in enriched:
         lab = str(d.get('label') or '').lower()
@@ -655,6 +803,12 @@ def draw_detections(bgr: np.ndarray, result: dict) -> np.ndarray:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
     def log_message(self, fmt, *args):  # quieter console
         if _infer_n <= 3 or (_infer_n % 40 == 0):
             print(f'[relay] {self.address_string()} {fmt % args}', flush=True)
@@ -720,7 +874,7 @@ class Handler(BaseHTTPRequestHandler):
             # multipart fallback: find JPEG SOI
             idx = raw.find(b'\xff\xd8')
             if idx >= 0:
-                end = raw.find(b'\xff\xd9', idx)
+                end = raw.rfind(b'\xff\xd9', idx)
                 raw = raw[idx:end + 2] if end > idx else raw[idx:]
         if len(raw) < 200 or raw[:2] != b'\xff\xd8':
             self._send(400, b'{"ok":false,"error":"expected JPEG body"}')

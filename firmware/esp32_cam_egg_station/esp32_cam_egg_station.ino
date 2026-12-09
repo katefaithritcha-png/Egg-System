@@ -23,7 +23,7 @@
  *   P27 QUALITY Y-diverter â€” Crack LEFT bin1 / Dirty RIGHT bin2 / Clean centers.
  *   S23 already used on your board. P34 stays empty. P17/P18 = old L298N only.
  *
- * Serial (optional cal only): t | c50 | egg | gate | push | sort | qcrack | qdirty | qmid
+ * Serial (optional cal only): t | c50 | egg | gate | push | sort | qtest | qcrack | qdirty | qmid
  * Servo bench: all | servos | horn  ? moves EVERY horn once (P13/P14/P25/P26/P27)
  * IoT: boot auto-tare ? keep auto-zero until egg on pad ? auto-weigh ? SORT ? PUSH.
  * Crack/Dirty: GATE right into Y; P27 steers Crack?bin1 / Dirty?bin2 (no scale).
@@ -43,7 +43,7 @@
 // NEVER flash EGG_DEVKIT=1 onto the CAM.
 // Workflow: set 1 ? Upload COM5 ? set 0 ? Upload CAM.
 // WEIGH FIRST: leave 1 while tuning HX711 / SORT / PUSH (CAM later).
-#define EGG_DEVKIT 1
+#define EGG_DEVKIT 0
 // 1 = 1 kg load cell (egg station). 20 = old 20 kg cell (not used).
 #define LOAD_CELL_KG 1
 // 1 = HX711 bench only (WiFi OFF). 0 = full online station (WiFi + servos).
@@ -185,15 +185,15 @@ static void eggEnableTlsPsram() {
 #define CAM_JPEG_QUALITY 10
 #endif
 // Soft-JPEG quality for fmt2jpg_cb() (jpge 1..100 scale: HIGHER = BETTER!).
-// 76 = crisp cracks + fast encode (~7-9 FPS @ 320x240 full-FOV); 68 = degrade/tunnel.
+// 85 = sharp M21-45 cracks/dirt on VGA (fits 128 KB PSRAM buffer); 82 = tunnel, 76 = degrade.
 #ifndef CAM_SOFT_JPEG_Q
-#define CAM_SOFT_JPEG_Q 76
+#define CAM_SOFT_JPEG_Q 70
 #endif
 #ifndef CAM_SOFT_JPEG_Q_TUNNEL
 #define CAM_SOFT_JPEG_Q_TUNNEL 68
 #endif
 #ifndef CAM_SOFT_JPEG_Q_DEGRADE
-#define CAM_SOFT_JPEG_Q_DEGRADE 68
+#define CAM_SOFT_JPEG_Q_DEGRADE 60
 #endif
 // 20 MHz XCLK: fastest frame capture for cool-running M21-45 (GC2145) VGA.
 #ifndef CAM_XCLK_HZ
@@ -267,10 +267,10 @@ static int8_t camHwQuality = CAM_JPEG_QUALITY;
 static int8_t camOvWbMode = CAM_OV5640_WB_MODE;
 static int16_t camOvManualAec = CAM_OV5640_MANUAL_AEC;
 #define CAM_ZOOM_PCT 100  // legacy/unused; LIVE_ZOOM_PCT is the laptop crop
-// Low-lag live cadence: minimal wait on soft-JPEG (M21-45), ~12 FPS cap on HW-JPEG.
-#define CAM_TARGET_FPS 12
+// Low-lag live cadence: minimal wait on soft-JPEG (GC2145), ~22 FPS cap on HW-JPEG (OV5640).
+#define CAM_TARGET_FPS 20
 #define CAM_PUBLISH_GAP_MS 2
-#define CAM_PUBLISH_GAP_JPEG_MS 75
+#define CAM_PUBLISH_GAP_JPEG_MS 42
 // Fast live POST cadence when pushing frames over LAN or tunnel.
 #define CAM_LIVE_PUSH_MS 5
 #define CAM_LIVE_PUSH_MAX_MS 30
@@ -412,8 +412,8 @@ static void camSetLastError(const char* msg) {
 #define PCLK_GPIO_NUM 22
 
 // Station servo map (expansion yellow S holes) — names match the job:
-//   P13 ENTRANCE (9g) | P14 GATE (MG995/MG996) | P25 PUSH (9g) | P26 SORT | P27 QUALITY (9g)
-// Pins/functions unchanged — physical servos swapped: GATE=MG995/MG996, PUSH=micro 9g.
+//   P13 ENTRANCE (micro 9g) | P14 GATE (MG995/MG996) | P25 PUSH (micro 9g) | P26 SORT | P27 QUALITY (MG996R)
+// Pins/functions unchanged — physical servos swapped: GATE=MG995/MG996, QUALITY=MG996R, ENTRANCE/PUSH=micro 9g.
 const int ENTRANCE_PIN = 13;    // positional — RIGHT 30° then auto MIDDLE
 const int SERVO_GATE_PIN = 14;  // GATE — MG995/MG996 — Clean LEFT / Crack·Dirty RIGHT / idle MIDDLE
 const int SERVO_PUSH_PIN = 25;  // PUSH — micro 9g — only after SORT has set the size lane
@@ -442,25 +442,28 @@ const int HX711_SCK = 33;
 
 // SmartSort HX711 (Bogde): grams = (raw - tare) / calibrationFactor.
 // 1 kg cell: boot auto-tare + first egg auto-cal (no typing). Optional: t / c50.
-// Size lanes (grams):
-//   SMALL 47.0ï¿½52.9 | MEDIUM 53.0ï¿½59.9 | LARGE 60.0ï¿½69.9 | JUMBO 70.0ï¿½89.9 | =90 not weight
+// Size bands (grams):
+//   PEWEE 40.0-49.9 | SMALL 50.0-54.9 | MEDIUM 55.0-59.9 |
+//   LARGE 60.0-64.9 | EXTRA LARGE 65.0-69.9 | JUMBO 70.0-90.0 | >90 not weight
 const float DISPLAY_SCALE = 1.0f;  // lockG is already grams
 const float EMPTY_THRESHOLD_G = 5.0f;
-const float SMALL_MIN_G = 47.0f;   // SMALL [47.0, 53.0)
-const float MEDIUM_MIN_G = 53.0f;  // MEDIUM [53.0, 60.0)
-const float LARGE_MIN_G = 60.0f;   // LARGE [60.0, 70.0)
-const float LARGE_END_G = 70.0f;   // end of LARGE (= JUMBO start)
-const float JUMBO_MIN_G = 70.0f;   // JUMBO [70.0, 90.0)
-const float JUMBO_MAX_G = 90.0f;   // =90 ? not weight
+const float PEWEE_MIN_G = 40.0f;   // PEWEE [40.0, 50.0)
+const float SMALL_MIN_G = 50.0f;   // SMALL [50.0, 55.0)
+const float MEDIUM_MIN_G = 55.0f;  // MEDIUM [55.0, 60.0)
+const float LARGE_MIN_G = 60.0f;   // LARGE [60.0, 65.0)
+const float XL_MIN_G = 65.0f;      // EXTRA LARGE [65.0, 70.0)
+const float LARGE_END_G = 70.0f;   // end of XL (= JUMBO start)
+const float JUMBO_MIN_G = 70.0f;   // JUMBO [70.0, 90.0]
+const float JUMBO_MAX_G = 90.0f;   // >90 = not weight
 const float SMALL_MAX_G = MEDIUM_MIN_G;
 const float MEDIUM_MAX_G = LARGE_MIN_G;
-const float LARGE_MAX_G = LARGE_END_G;
-const float XL_MAX_G = JUMBO_MAX_G;
-// Accept weigh window (measure real pad grams; class still uses S/M/L/J bands).
+const float LARGE_MAX_G = XL_MIN_G;
+const float XL_MAX_G = JUMBO_MIN_G;
+// Accept weigh window (measure real pad grams; class uses 6-band scale).
 const float WEIGH_ACCEPT_MIN_G = 30.0f;
 const float WEIGH_ACCEPT_MAX_G = JUMBO_MAX_G;
 const float DETECT_START_MIN_G = 30.0f;
-const float MIN_EGG_G = SMALL_MIN_G;
+const float MIN_EGG_G = PEWEE_MIN_G;
 const float MAX_EGG_G = WEIGH_ACCEPT_MAX_G;
 const float EGG_G = 2.0f;
 const float TRIGGER_RISE_G = 1.0f;
@@ -581,8 +584,8 @@ long lastTareSpan = 0;    // ADC flicker at last tare â€” high = bad zero =
 bool tareSuspect = false;
 const unsigned long EGG_ARM_TIMEOUT_MS = 35000UL;
 const int MOTOR_DUTY = 170;
-// Micro 9g (SG90-class): ENTRANCE / PUSH / QUALITY — safe pulse 500–2400µs.
-// MG995/MG996 (metal): GATE — wider 500–2500µs. Jobs unchanged; only horn hardware swapped.
+// Micro 9g (SG90-class): ENTRANCE / PUSH — safe pulse 500–2400µs.
+// MG995/MG996R (metal): GATE / QUALITY — wider 500–2500µs. Jobs/pins unchanged; only components swapped.
 const int MICRO_MIN_US = 500;
 const int MICRO_MAX_US = 2400;
 const int MICRO_US_PER_DEG = 11;  // ~11µs/deg within 500–2400
@@ -607,14 +610,14 @@ const int GATE_SLEW_US = (GATE_SLEW_FULL_US * GATE_SPEED_PCT) / 100;  // 70
 const unsigned long GATE_PULSE_MS = 500;   // legacy timed pulse (unused for live gate)
 const unsigned long GATE_MAX_HOLD_MS = 12000;  // safety: middle if eggSeen never clears
 #if EGG_DEVKIT
-// QUALITY Y (9g): 50ï¿½ each side ï¿½ Crack LEFT, Dirty RIGHT, then MIDDLE.
+// QUALITY Y (MG996R): 0° MIDDLE, 25° each side — Crack RIGHT (+25°), Dirty LEFT (-25°), then AUTO MIDDLE.
 const int QUALITY_CENTER_US = 1500;
-const int QUALITY_SIDE_DEG = 50;
+const int QUALITY_SIDE_DEG = 25;
 const int QUALITY_CRACK_US =
-  QUALITY_CENTER_US - (QUALITY_SIDE_DEG * MICRO_US_PER_DEG);  // ~950
+  QUALITY_CENTER_US + (QUALITY_SIDE_DEG * MG995_US_PER_DEG);  // +25° RIGHT (~1775)
 const int QUALITY_DIRTY_US =
-  QUALITY_CENTER_US + (QUALITY_SIDE_DEG * MICRO_US_PER_DEG);  // ~2050
-const unsigned long QUALITY_SIDE_MS = 5000UL;  // hold 50ï¿½ side 5s, then AUTO MIDDLE
+  QUALITY_CENTER_US - (QUALITY_SIDE_DEG * MG995_US_PER_DEG);  // -25° LEFT  (~1225)
+const unsigned long QUALITY_SIDE_MS = 5000UL;  // hold 25° side 5s, then AUTO MIDDLE
 #endif
 // SORT P26 ï¿½ mechanical diverter at ramp?bin junction (matches uploaded prototype).
 // Physical TOP bins LEFT ? RIGHT:  1 SMALL | 2 MEDIUM | 3 LARGE | 4 JUMBO
@@ -626,7 +629,7 @@ const int SORT_MID_US = SORT_HOME_US;  // alias used by park / boot
 const int SORT_SMALL_DEG = 40;         // hard LEFT  ? SMALL bin (adjustable)
 const int SORT_MEDIUM_DEG = 16;        // soft LEFT  ? MEDIUM bin
 const int SORT_LARGE_DEG = 11;         // soft RIGHT ? LARGE bin (was 12)
-const int SORT_JUMBO_DEG = 37;         // hard RIGHT ? JUMBO bin
+const int SORT_JUMBO_DEG = 40;         // hard RIGHT → JUMBO bin
 const int SORT_SMALL_US =
   SORT_HOME_US - (SORT_SMALL_DEG * SORT_US_PER_DEG);  // ~950
 const int SORT_MEDIUM_US =
@@ -649,8 +652,8 @@ const int PUSH_STROKE_US =
     ? MICRO_MAX_US
     : (MICRO_MIN_US + (PUSH_END_DEG * MICRO_US_PER_DEG));                    // 180° → 2400
 const int PUSH_DEG = (PUSH_END_DEG - PUSH_HOME_DEG);  // swing span (~135ï¿½)
-const int PUSH_OUT_FRAMES = 24;             // drive to 180ï¿½ until throw finishes
-const int PUSH_HOME_FRAMES = 20;            // drive hard back to 45ï¿½
+const int PUSH_OUT_FRAMES = 28;             // drive to 180° until full throw finishes
+const int PUSH_HOME_FRAMES = 24;            // drive firmly back to 45° rest
 // Entrance P13 = micro 9g: full-swing style, then MIDDLE.
 // OPEN = MICRO_MIN (low side). If horn swings wrong way, set ENTRANCE_OPEN_HIGH 1.
 #ifndef ENTRANCE_OPEN_HIGH
@@ -660,9 +663,9 @@ const int ENTRANCE_STOP_US = 1500;
 const int ENTRANCE_HOLD_US = 1500;
 const int ENTRANCE_OPEN_US =
   ENTRANCE_OPEN_HIGH ? MICRO_MAX_US : MICRO_MIN_US;  // full visible 9g stroke
-const unsigned long ENTRANCE_MOVE_MS = 600;         // match medium PUSH out time
-const unsigned long ENTRANCE_DOWN_MS = 700;         // firm return to MIDDLE
-const unsigned long ENTRANCE_BRAKE_MS = 350;        // extra MIDDLE hold
+const unsigned long ENTRANCE_MOVE_MS = 260;         // fast 9g snap OPEN (~260ms)
+const unsigned long ENTRANCE_DOWN_MS = 280;         // fast 9g snap back to MIDDLE (~280ms)
+const unsigned long ENTRANCE_BRAKE_MS = 100;        // short firm MIDDLE settle (~100ms)
 const unsigned long ENTRANCE_HOLD_PWM_MS = 1800UL;  // keep soft PWM so 9g holds middle
 static int entranceUpFramesDone = 0;
 static volatile bool entranceStrokeActive = false;
@@ -1078,31 +1081,35 @@ String sizeClassFromD(long d) {
   if (d < 10) return "";
   float g = softGramsFromD(d);
   if (g < EMPTY_THRESHOLD_G) return "";
+  if (g < SMALL_MIN_G) return "pewee";
   if (g < MEDIUM_MIN_G) return "small";
   if (g < LARGE_MIN_G) return "medium";
-  if (g < JUMBO_MIN_G) return "large";
+  if (g < XL_MIN_G) return "large";
+  if (g < JUMBO_MIN_G) return "extraLarge";
   return "jumbo";
 }
 #endif
 
-// Bands (g): S 47ï¿½52.9 | M 53ï¿½59.9 | L 60ï¿½69.9 | J 70ï¿½90.0 | >90 none
-// Include 90.0 as Jumbo ï¿½ quarter-gram rounding used to drop 89.9 ? 90.0 ? no class.
+// Bands (g): PW 40-49.9 | S 50-54.9 | M 55-59.9 | L 60-64.9 | XL 65-69.9 | J 70-90.0
 String sizeClassOf(float g) {
   float w = g;
   if (w < 0) w = 0;
-  if (w < SMALL_MIN_G) return "";        // < 47.0 ï¿½ no class
-  if (w < MEDIUM_MIN_G) return "small";  // [47.0, 53.0)
-  if (w < LARGE_MIN_G) return "medium";  // [53.0, 60.0)
-  if (w < JUMBO_MIN_G) return "large";   // [60.0, 70.0)
-  if (w <= JUMBO_MAX_G) return "jumbo";  // [70.0, 90.0]
-  return "";                             // > 90.0 ï¿½ overload / not weight
+  if (w < PEWEE_MIN_G) return "";             // < 40.0 — no class
+  if (w < SMALL_MIN_G) return "pewee";        // [40.0, 50.0)
+  if (w < MEDIUM_MIN_G) return "small";       // [50.0, 55.0)
+  if (w < LARGE_MIN_G) return "medium";       // [55.0, 60.0)
+  if (w < XL_MIN_G) return "large";           // [60.0, 65.0)
+  if (w < JUMBO_MIN_G) return "extraLarge";   // [65.0, 70.0)
+  if (w <= JUMBO_MAX_G) return "jumbo";       // [70.0, 90.0]
+  return "";                                  // > 90.0 — overload / not weight
 }
 
 String gradeOf(const String& s) {
+  if (s == "pewee" || s == "peewee") return "PEWEE";
   if (s == "small") return "SMALL";
   if (s == "medium") return "MEDIUM";
   if (s == "large") return "LARGE";
-  if (s == "extraLarge" || s == "extralarge" || s == "xl") return "LARGE";
+  if (s == "extraLarge" || s == "extralarge" || s == "xl") return "EXTRA LARGE";
   if (s == "jumbo") return "JUMBO";
   return "JUMBO";
 }
@@ -2488,9 +2495,10 @@ void postWeightEx(float g, const char* sizeCls, const char* measStatus, bool com
   } else {
     urlWeight = String(FARM_BACKEND_URL) + "/weight";
   }
-  // Must share the one HTTP lock with heartbeat ï¿½ races assert in lwIP pbuf_free.
-  if (!takeHttpOut(30)) {
-    Serial.println("IoT weight skip ï¿½ HTTP busy");
+  // Must share the one HTTP lock with heartbeat — races assert in lwIP pbuf_free.
+  // Committed egg weights wait longer so an in-flight heartbeat never drops a real weigh.
+  if (!takeHttpOut(commitEgg ? 1500 : 30)) {
+    Serial.println("IoT weight skip — HTTP busy");
     return;
   }
   HTTPClient http;
@@ -3408,7 +3416,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
     padEmptyHits = 0;
   } else if (noCrack && (weighArmHb || cleanEgg || camClean) && !weightShown && !gateCycleBusy && !sortCycleBusy && !pushArmed && !pushReturn && !eggSession && !sizeDone && (freshDetect || weighArmedClean)) {
     // Arm on new pass (seq or cam clear?grade); keep window if already armed.
-    if (!weighArmedClean || millis() >= weighArmedUntil) {
+    if (!weighArmedClean || (long)(millis() - weighArmedUntil) >= 0) {
       if (!freshDetect && !weighArmedClean) {
         // sticky leftover ï¿½ do nothing
       } else {
@@ -3448,7 +3456,7 @@ static void applyFarmGateFromBody(const char* hbBody) {
     strncpy(farmCamResult, "Clean", sizeof(farmCamResult) - 1);
     strncpy(farmSortResult, "Good", sizeof(farmSortResult) - 1);
   } else {
-    if (!(weighArmedClean && awaitNextEgg && millis() < weighArmedUntil)) {
+    if (!(weighArmedClean && awaitNextEgg && (long)(millis() - weighArmedUntil) < 0)) {
       strncpy(farmCamResult, "Pending", sizeof(farmCamResult) - 1);
     }
     strncpy(farmSortResult, "Good", sizeof(farmSortResult) - 1);
@@ -3494,7 +3502,10 @@ static void applyFarmGateFromBody(const char* hbBody) {
         gateHoldUntil = 0;
         camGateDown = true;
       }
-      qualityServoWrite(QUALITY_CENTER_US);
+      // Only center QUALITY on scanning if a 5s Crack/Dirty divert hold is not still active.
+      if (qualityReturnAt == 0 || (long)(millis() - qualityReturnAt) >= 0) {
+        qualityServoWrite(QUALITY_CENTER_US);
+      }
       gateDecisionPulsed = 0;
       // Scanning cancels an open Dirty/Crack cycle; Clean still needs SORT+PUSH clear.
       if (gateCycleBusy && !gateCycleNeedsPush) {
@@ -3529,11 +3540,17 @@ static void applyFarmGateFromBody(const char* hbBody) {
       padEmptyHits = 0;
     }
   } else if (wantSide != 0) {
-    // Clean holds longer for belt; Dirty/Crack 3s then rest ï¿½ next grade may run (no weigh wait).
-    const unsigned long GATE_TRAVEL_MS = (wantSide < 0) ? 5000UL : 3000UL;
-    // Clean: next GATE waits until SORT+PUSH. Dirty/Crack: ready again after rest.
+    // Clean holds 5s for belt; Dirty/Crack holds full QUALITY_SIDE_MS (5s) before returning to middle.
+    const unsigned long GATE_TRAVEL_MS = (wantSide < 0) ? 5000UL : QUALITY_SIDE_MS;
+    // Only block if GATE is still mid-swing or SORT+PUSH is actively moving.
+    // Never let an unweighed previous Clean lock out a brand-new gateSeq for 45s.
     bool newCommit = freshDetect;
     bool wrongSide = (gateAngle != wantSide);
+    if (gateCycleBusy && freshGateSeq && gateAngle == 0 && !sortCycleBusy) {
+      gateCycleBusy = false;
+      gateCycleNeedsPush = false;
+      gateCycleStartedMs = 0;
+    }
     bool gradeBlocked = gateCycleBusy;
     bool needSwing = uiGrade && wrongSide && !gradeBlocked && newCommit;
     if (uiGrade && wrongSide && !newCommit && !gradeBlocked) {
@@ -3608,11 +3625,20 @@ static void applyFarmGateFromBody(const char* hbBody) {
       gateReturnAt = millis() + GATE_TRAVEL_MS;
       gateHoldUntil = gateReturnAt;
     } else if (gateDecisionPulsed == wantSide && gateAngle != 0) {
-      // Already on correct side ï¿½ hold only (no hard re-kick / overshoot).
-      if (newCommit && gateSeq > 0) lastGateSeqDone = gateSeq;
+      // Already on correct side — hold only (no hard re-kick / overshoot).
+      if (newCommit && gateSeq > 0) {
+        lastGateSeqDone = gateSeq;
+        // If reject side is already open and a new Crack/Dirty commit arrives,
+        // re-aim QUALITY Y-diverter (Dirty RIGHT / Crack LEFT) and extend hold.
+        if (wantSide > 0) {
+          qualityServoWrite(dirty ? QUALITY_DIRTY_US : QUALITY_CRACK_US);
+          gateReturnAt = millis() + GATE_TRAVEL_MS;
+          gateHoldUntil = gateReturnAt;
+        }
+      }
       gatePwmPaused = false;
       gateTargetUs = (wantSide < 0) ? GATE_LEFT_US : GATE_RIGHT_US;
-      if (gateReturnAt && millis() >= gateReturnAt) {
+      if (gateReturnAt && (long)(millis() - gateReturnAt) >= 0) {
         // Soft rest after Dirty/Crack RIGHT (hard center kick was overshooting).
         gateAndQualityReturnRestSoft();
         gateAngle = 0;
@@ -3737,11 +3763,15 @@ static int devkitRawHttpsGet(const char* path, char* outBody, size_t outCap) {
                     "Accept-Encoding: identity\r\n"
                     "Connection: close\r\n",
                     path, host);
-  if (strlen(FARM_DEVICE_TOKEN) > 0) {
-    rn += snprintf(req + rn, sizeof(req) - rn,
-                   "X-Farm-Device-Token: %s\r\n", FARM_DEVICE_TOKEN);
+  if (rn > 0 && (size_t)rn < sizeof(req) && strlen(FARM_DEVICE_TOKEN) > 0) {
+    int add = snprintf(req + rn, sizeof(req) - (size_t)rn,
+                       "X-Farm-Device-Token: %s\r\n", FARM_DEVICE_TOKEN);
+    rn = (add > 0) ? (rn + add) : -1;
   }
-  rn += snprintf(req + rn, sizeof(req) - rn, "\r\n");
+  if (rn > 0 && (size_t)rn < sizeof(req)) {
+    int add = snprintf(req + rn, sizeof(req) - (size_t)rn, "\r\n");
+    rn = (add > 0) ? (rn + add) : -1;
+  }
   if (rn <= 0 || (size_t)rn >= sizeof(req) || cli.write((const uint8_t*)req, (size_t)rn) != (size_t)rn) {
     cli.stop();
     return -1;
@@ -4415,8 +4445,13 @@ static void microLedcHold(int pin, int us, int holdMs) {
 }
 
 static void hornForceBurst(int pin, int us, int frames) {
-  const int usMin = (pin == SERVO_CAM_PIN) ? MG995_MIN_US : MICRO_MIN_US;
-  const int usMax = (pin == SERVO_CAM_PIN) ? MG995_MAX_US : MICRO_MAX_US;
+  const bool isMg = (pin == SERVO_CAM_PIN
+#if EGG_DEVKIT
+                     || pin == SERVO_QUALITY_PIN
+#endif
+  );
+  const int usMin = isMg ? MG995_MIN_US : MICRO_MIN_US;
+  const int usMax = isMg ? MG995_MAX_US : MICRO_MAX_US;
   if (us < usMin) us = usMin;
   if (us > usMax) us = usMax;
   // ENTRANCE (P13), GATE (P14), and QUALITY (P27) all use hardware 50 Hz LEDC PWM.
@@ -4441,7 +4476,7 @@ static void hornForceBurst(int pin, int us, int frames) {
 
 static void entrancePulsePos(int us, int frames) {
   int ms = frames * 20;
-  if (ms < 500) ms = 500;
+  if (ms < 80) ms = 80;
   microLedcHold(ENTRANCE_PIN, us, ms);
 }
 
@@ -4456,16 +4491,14 @@ static void entranceDoDownStroke() {
   entranceStrokeActive = true;
   entrancePwmActive = false;
   int frames = (int)(ENTRANCE_DOWN_MS / 20UL);
-  if (frames < 35) frames = 35;
+  if (frames < 12) frames = 12;
   Serial.println(">>> ENTRANCE MIDDLE <<<");
   Serial.printf("ENTRANCE P13 MIDDLE (%dus x %d frames)\n",
                 ENTRANCE_STOP_US, frames);
   entrancePulsePos(ENTRANCE_STOP_US, frames);
-  int brakeFrames = (int)(ENTRANCE_BRAKE_MS / 20UL) + 15;
-  if (brakeFrames < 20) brakeFrames = 20;
+  int brakeFrames = (int)(ENTRANCE_BRAKE_MS / 20UL);
+  if (brakeFrames < 4) brakeFrames = 4;
   entrancePulsePos(ENTRANCE_STOP_US, brakeFrames);
-  delay(40);
-  entrancePulsePos(ENTRANCE_STOP_US, 20);
   entranceOpen = false;
   entranceMovingUp = false;
   entranceDownReq = false;
@@ -4505,9 +4538,9 @@ static void entranceServoWrite(int us) {
   entranceUpFramesDone = 0;
 
   int moveFrames = (int)(ENTRANCE_MOVE_MS / 20UL);
-  if (moveFrames < 35) moveFrames = 35;
-  if (moveFrames > 60) moveFrames = 60;
-  int holdFrames = 12;
+  if (moveFrames < 12) moveFrames = 12;
+  if (moveFrames > 40) moveFrames = 40;
+  int holdFrames = 2;
 
   // Dedicated bursts (PUSH style) ï¿½ soft PWM alone was too weak for 9g.
   entrancePulsePos(driveUs, moveFrames);
@@ -4542,14 +4575,18 @@ static void gateAndQualityReturnRestSoft() {
   gateTargetUs = GATE_CENTER_US;  // move GATE home immediately via hardware LEDC
   gatePwmUs = GATE_CENTER_US;
   microLedcWrite(SERVO_CAM_PIN, GATE_CENTER_US);
-  // Cancel side-hold timer and drive QUALITY fully to MIDDLE (9g burst).
-  qualityReturnAt = 0;
-  qualityPwmUs = QUALITY_CENTER_US;
-  qualityPwmActive = true;
-  qualityPwmUntil = millis() + 2800UL;
-  qualityPulsePos(QUALITY_CENTER_US, 50);
-  qualityPulsePos(QUALITY_CENTER_US, 20);
-  Serial.println("GATE slew ? MIDDLE (80%) + QUALITY full ? MIDDLE [9g]");
+  // Only return QUALITY now if its 5s hold has finished; otherwise let serviceHornPwm() return it at qualityReturnAt.
+  if (qualityReturnAt == 0 || (long)(millis() - qualityReturnAt) >= 0) {
+    qualityReturnAt = 0;
+    qualityPwmUs = QUALITY_CENTER_US;
+    qualityPwmActive = true;
+    qualityPwmUntil = millis() + 2800UL;
+    qualityPulsePos(QUALITY_CENTER_US, 50);
+    qualityPulsePos(QUALITY_CENTER_US, 20);
+    Serial.println("GATE slew -> MIDDLE (80%) + QUALITY full -> MIDDLE [MG996R]");
+  } else {
+    Serial.println("GATE slew -> MIDDLE (80%); QUALITY holding until 5s timer finishes [MG996R]");
+  }
 }
 
 void serviceHornPwm() {
@@ -4819,18 +4856,18 @@ static void pushDoStrokeAndHome() {
                 PUSH_HOME_DEG, PUSH_END_DEG, PUSH_HOME_US, toUs, PUSH_HOME_DEG);
 #endif
 
-  // 0) Start / rest at 45°.
+  // 0) Guarantee start / rest at 45° before pushing.
   if (slot >= 0) servoTargetUs[slot] = PUSH_HOME_US;
-  pushPulsePos(PUSH_HOME_US, 4);
+  pushPulsePos(PUSH_HOME_US, 12);
 
-  // 1) Swing to 180° (instant command — micro 9g spins full speed).
+  // 1) Swing from 45° to 180° (full throw).
   if (slot >= 0) servoTargetUs[slot] = toUs;
   pushPulsePos(toUs, outFrames);
 
-  // 2) Return to 45ï¿½ rest.
+  // 2) Return to 45° rest.
   if (slot >= 0) servoTargetUs[slot] = PUSH_HOME_US;
   pushPulsePos(PUSH_HOME_US, homeFrames);
-  pushPulsePos(PUSH_HOME_US, 8);  // settle on 45ï¿½
+  pushPulsePos(PUSH_HOME_US, 8);  // settle on 45°
 #if !SERIAL_WEIGHT_ONLY
   Serial.println("PUSH P25 ï¿½ back to 45ï¿½ done");
 #endif
@@ -4964,17 +5001,17 @@ void servicePush() {
 }
 
 void servoWriteUs(int pin, int us) {
-  // GATE = MG995/MG996 (500–2500). ENTRANCE/PUSH/QUALITY = micro 9g (500–2400).
+  // GATE / QUALITY = MG995/MG996R (500–2500). ENTRANCE / PUSH = micro 9g (500–2400).
   int usMin = 500;
   int usMax = 2500;
-  if (pin == SERVO_CAM_PIN) {
-    usMin = MG995_MIN_US;
-    usMax = MG995_MAX_US;
-  } else if (pin == ENTRANCE_PIN || pin == SERVO_SIZE_PIN
+  if (pin == SERVO_CAM_PIN
 #if EGG_DEVKIT
-             || pin == SERVO_QUALITY_PIN
+      || pin == SERVO_QUALITY_PIN
 #endif
   ) {
+    usMin = MG995_MIN_US;
+    usMax = MG995_MAX_US;
+  } else if (pin == ENTRANCE_PIN || pin == SERVO_SIZE_PIN) {
     usMin = MICRO_MIN_US;
     usMax = MICRO_MAX_US;
   }
@@ -5016,34 +5053,74 @@ void camServoWrite(int us) {
 }
 
 #if EGG_DEVKIT
-// Crack/Dirty Y on P27 (9g): dedicated bursts like working PUSH ï¿½ soft PWM alone was weak.
+// Crack/Dirty Y on P27 (MG996R): dedicated LEDC bursts with full 500–2500µs range.
 void qualityServoWrite(int us) {
-  if (us < MICRO_MIN_US) us = MICRO_MIN_US;
-  if (us > MICRO_MAX_US) us = MICRO_MAX_US;
+  if (us < MG995_MIN_US) us = MG995_MIN_US;
+  if (us > MG995_MAX_US) us = MG995_MAX_US;
   qualityPwmUs = us;
   qualityPwmActive = true;
   const bool toSide = (us != QUALITY_CENTER_US);
+  qualityPulsePos(us, 50);
+  if (toSide) qualityPulsePos(us, 15);
+  // Start the 5s hold timer AFTER the move burst finishes so the servo stays a full 5 seconds.
   if (toSide) {
     qualityPwmUntil = millis() + QUALITY_SIDE_MS + 2000UL;
     qualityReturnAt = millis() + QUALITY_SIDE_MS;
-    Serial.printf("QUALITY P27 ? ~%dï¿½ (%dus) hold %lums then AUTO MIDDLE\n",
+    Serial.printf("QUALITY P27 [MG996R] -> ~%ddeg (%dus) hold %lums then AUTO MIDDLE\n",
                   QUALITY_SIDE_DEG, us, (unsigned long)QUALITY_SIDE_MS);
   } else {
     qualityReturnAt = 0;
     qualityPwmUntil = millis() + 2000UL;
-    Serial.println("QUALITY P27 ? MIDDLE [9g]");
+    Serial.println("QUALITY P27 -> MIDDLE [MG996R]");
   }
-  // PUSH-style burst ï¿½ 48 frames was still weak when interleaved with GATE.
-  qualityPulsePos(us, 50);
-  if (toSide) qualityPulsePos(us, 15);
 }
 
-// Arm GATE (MG995/MG996) + QUALITY (9g): GATE via LEDC; QUALITY dedicated 9g burst.
+// Single QUALITY P27 bench test: 0° MIDDLE -> RIGHT Crack (+15°) -> MIDDLE -> LEFT Dirty (-15°) -> MIDDLE.
+static void qualityTestSwing() {
+  if (!servoDriverOk) servoDriverInit();
+  Serial.printf("TEST QUALITY P27: 0deg MID(%d) -> RIGHT CRACK +%ddeg(%d) -> MID -> LEFT DIRTY -%ddeg(%d) -> MID\n",
+                QUALITY_CENTER_US, QUALITY_SIDE_DEG, QUALITY_CRACK_US,
+                QUALITY_SIDE_DEG, QUALITY_DIRTY_US);
+  // 1) Start centered at 0°
+  qualityPwmUs = QUALITY_CENTER_US;
+  qualityPwmActive = true;
+  qualityReturnAt = 0;
+  qualityPulsePos(QUALITY_CENTER_US, 35);
+  delay(250);
+
+  // 2) Swing RIGHT = CRACK (+15°)
+  Serial.printf("  QUALITY P27 -> RIGHT CRACK (+%ddeg, %dus)\n", QUALITY_SIDE_DEG, QUALITY_CRACK_US);
+  qualityPwmUs = QUALITY_CRACK_US;
+  qualityPulsePos(QUALITY_CRACK_US, 45);
+  delay(700);
+
+  // 3) Return to MIDDLE (0°)
+  Serial.println("  QUALITY P27 -> MIDDLE (0deg)");
+  qualityPwmUs = QUALITY_CENTER_US;
+  qualityPulsePos(QUALITY_CENTER_US, 40);
+  delay(400);
+
+  // 4) Swing LEFT = DIRTY (-15°)
+  Serial.printf("  QUALITY P27 -> LEFT DIRTY (-%ddeg, %dus)\n", QUALITY_SIDE_DEG, QUALITY_DIRTY_US);
+  qualityPwmUs = QUALITY_DIRTY_US;
+  qualityPulsePos(QUALITY_DIRTY_US, 45);
+  delay(700);
+
+  // 5) Always finish firmly back at MIDDLE (0°)
+  qualityPwmUs = QUALITY_CENTER_US;
+  qualityReturnAt = 0;
+  qualityPwmUntil = millis() + 2000UL;
+  qualityPulsePos(QUALITY_CENTER_US, 50);
+  qualityPulsePos(QUALITY_CENTER_US, 15);
+  Serial.println("  QUALITY P27 -> MIDDLE (0deg) DONE");
+}
+
+// Arm GATE (MG995/MG996) + QUALITY (MG996R): GATE via LEDC; QUALITY dedicated MG996R burst.
 static void gateAndQualityTogether(int gateUs, int qualityUs) {
   if (gateUs < MG995_MIN_US) gateUs = MG995_MIN_US;
   if (gateUs > MG995_MAX_US) gateUs = MG995_MAX_US;
-  if (qualityUs < MICRO_MIN_US) qualityUs = MICRO_MIN_US;
-  if (qualityUs > MICRO_MAX_US) qualityUs = MICRO_MAX_US;
+  if (qualityUs < MG995_MIN_US) qualityUs = MG995_MIN_US;
+  if (qualityUs > MG995_MAX_US) qualityUs = MG995_MAX_US;
   if (!servoDriverOk) servoDriverInit();
   int gslot = servoSlot(SERVO_CAM_PIN);
   if (gslot >= 0) servoTargetUs[gslot] = gateUs;
@@ -5053,16 +5130,15 @@ static void gateAndQualityTogether(int gateUs, int qualityUs) {
   microLedcWrite(SERVO_CAM_PIN, gateUs);
   qualityPwmUs = qualityUs;
   qualityPwmActive = true;
+  qualityPulsePos(qualityUs, 50);
   if (qualityUs != QUALITY_CENTER_US) {
+    qualityPulsePos(qualityUs, 20);
+    // Start full 5s hold timer AFTER reaching Crack/Dirty angle.
     qualityPwmUntil = millis() + QUALITY_SIDE_MS + 2000UL;
     qualityReturnAt = millis() + QUALITY_SIDE_MS;
   } else {
     qualityReturnAt = 0;
     qualityPwmUntil = millis() + 1500UL;
-  }
-  qualityPulsePos(qualityUs, 50);
-  if (qualityUs != QUALITY_CENTER_US) {
-    qualityPulsePos(qualityUs, 20);
   }
   Serial.printf("GATE+QUALITY  G?%d @%d%%  Q=%d [9g]\n",
                 gateUs, GATE_SPEED_PCT, qualityUs);
@@ -5429,7 +5505,7 @@ int sizeUsOf(const String& cls) {
   String c = cls;
   c.toLowerCase();
   c.replace(" ", "");
-  if (c == "small") return SORT_SMALL_US;
+  if (c == "pewee" || c == "peewee" || c == "small") return SORT_SMALL_US;
   if (c == "medium") return SORT_MEDIUM_US;
   if (c == "large" || c == "extralarge" || c == "xl") return SORT_LARGE_US;
   return SORT_JUMBO_US;
@@ -5448,15 +5524,15 @@ void sizeSweep(const String& cls, bool force) {
   // Output lanes after weigh: 1 SMALL | 2 MEDIUM | 3 LARGE | 4 JUMBO
   int lane = 4;
   const char* name = "JUMBO";
-  if (use.equalsIgnoreCase("small")) {
+  if (use.equalsIgnoreCase("pewee") || use.equalsIgnoreCase("peewee") || use.equalsIgnoreCase("small")) {
     lane = 1;
-    name = "SMALL";
+    name = use.equalsIgnoreCase("small") ? "SMALL" : "PEWEE";
   } else if (use.equalsIgnoreCase("medium")) {
     lane = 2;
     name = "MEDIUM";
   } else if (use.equalsIgnoreCase("large") || use.equalsIgnoreCase("extralarge") || use.equalsIgnoreCase("xl")) {
     lane = 3;
-    name = "LARGE";
+    name = use.equalsIgnoreCase("large") ? "LARGE" : "EXTRA LARGE";
   }
   pendingSize = use;
   // 1) Aim SORT diverter at the matching TOP bin (L?R: S M L J), then hold once.
@@ -6594,17 +6670,34 @@ void runSerialLine(String line) {
     Serial.println("Arduino-only station â€” WiFi/Firebase disabled");
     return;
 #else
-    // Single Wi-Fi only: SSID is locked to secrets.h (FTTx_1FC5-2.4G-ext).
-    // Clear any old saved network so the board never joins another Wi-Fi.
+    // Save ANY new Wi-Fi at runtime via Serial: "wifi <ssid> <password>" (or "wifi <ssid>" for open AP).
+    String rest = line.substring(5);
+    rest.trim();
+    if (!rest.length()) {
+      Serial.println("Usage: wifi <ssid> <password>");
+      return;
+    }
+    int sp = rest.indexOf(' ');
+    String newSsid = (sp > 0) ? rest.substring(0, sp) : rest;
+    String newPass = (sp > 0) ? rest.substring(sp + 1) : String("");
+    newSsid.trim();
+    newPass.trim();
+    if (!newSsid.length() || newSsid.length() > 32 || newPass.length() > 64) {
+      Serial.println("WiFi error: invalid SSID/password length");
+      return;
+    }
     if (prefs.begin("eggwifi", false)) {
-      prefs.clear();
+      prefs.putString("ssid", newSsid);
+      prefs.putString("pass", newPass);
       prefs.end();
     }
-    havePrefWifi = false;
-    prefSsid[0] = 0;
-    prefPass[0] = 0;
+    newSsid.toCharArray(prefSsid, sizeof(prefSsid));
+    newPass.toCharArray(prefPass, sizeof(prefPass));
+    havePrefWifi = true;
     wifiTry = 0;
-    Serial.printf("WiFi locked to %s (edit secrets.h + reflash to change)\n", WIFI_SSID);
+    Serial.printf("WiFi saved -> %s (connecting now, persists across reboot)\n", prefSsid);
+    WiFi.disconnect(false, false);
+    delay(80);
     connectSavedWifi();
     wifiSwitching = stationOn;
     hbFails = 0;
@@ -6669,9 +6762,15 @@ void runSerialLine(String line) {
     sizeSweep("large", true);
     return;
   }
+  if (line == "qtest" || line == "qswing" || line == "qualitytest" || line == "quality") {
+#if EGG_DEVKIT
+    qualityTestSwing();
+#endif
+    return;
+  }
   if (line == "qcrack" || line == "crackbin") {
 #if EGG_DEVKIT
-    Serial.printf("TEST QUALITY P27 CRACK %dus (~%dï¿½) LEDC 3s?mid\n",
+    Serial.printf("TEST QUALITY P27 RIGHT CRACK %dus (+%ddeg) -> AUTO MIDDLE\n",
                   QUALITY_CRACK_US, QUALITY_SIDE_DEG);
     if (!servoDriverOk) servoDriverInit();
     qualityServoWrite(QUALITY_CRACK_US);
@@ -6680,16 +6779,16 @@ void runSerialLine(String line) {
   }
   if (line == "qdirty" || line == "dirtybin") {
 #if EGG_DEVKIT
-    Serial.printf("TEST QUALITY P27 DIRTY %dus (~%dï¿½) LEDC 3s?mid\n",
+    Serial.printf("TEST QUALITY P27 LEFT DIRTY %dus (-%ddeg) -> AUTO MIDDLE\n",
                   QUALITY_DIRTY_US, QUALITY_SIDE_DEG);
     if (!servoDriverOk) servoDriverInit();
     qualityServoWrite(QUALITY_DIRTY_US);
 #endif
     return;
   }
-  if (line == "qmid" || line == "quality") {
+  if (line == "qmid") {
 #if EGG_DEVKIT
-    Serial.println("TEST QUALITY P27 MIDDLE LEDC");
+    Serial.println("TEST QUALITY P27 MIDDLE (0deg)");
     if (!servoDriverOk) servoDriverInit();
     qualityServoWrite(QUALITY_CENTER_US);
 #endif
@@ -7747,7 +7846,8 @@ static size_t camSoftJpgCb(void* /*arg*/, size_t index, const void* data, size_t
 static uint16_t* camSoftHalfBuf = nullptr;
 static size_t camSoftHalfCap = 0;
 
-static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
+static bool camSoftJpegRgb(camera_fb_t** fbPtr, uint8_t** outJpg, size_t* outLen) {
+  camera_fb_t* fb = fbPtr ? *fbPtr : NULL;
   if (!fb || !fb->buf || fb->width < 16 || fb->height < 16 || !outJpg || !outLen) {
     return false;
   }
@@ -7764,9 +7864,10 @@ static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
     size_t encLen = fb->len;
     int encW = fb->width;
     int encH = fb->height;
+    bool fbReturnedEarly = false;
     if (fb->width >= 640 && fb->height >= 480) {
-      // Fast division-free 2x downsample 640x480 -> 320x240 (keeps full unzoomed VGA wide FOV
-      // while boosting M21-45 soft-JPEG from 2.4 FPS -> ~7-9 FPS so moving eggs stay fluid).
+      // Fast 32-bit 2x downsample 640x480 -> 320x240, then immediately return the DMA
+      // framebuffer so the sensor captures the next frame in parallel while CPU encodes JPEG.
       const int ow = fb->width >> 1;
       const int oh = fb->height >> 1;
       size_t needBytes = (size_t)ow * (size_t)oh * 2u;
@@ -7777,21 +7878,27 @@ static bool camSoftJpegRgb(camera_fb_t* fb, uint8_t** outJpg, size_t* outLen) {
         camSoftHalfCap = camSoftHalfBuf ? needBytes : 0;
       }
       if (camSoftHalfBuf) {
-        const uint16_t* src = (const uint16_t*)fb->buf;
-        const int srcW = fb->width;
+        const uint32_t* src32 = (const uint32_t*)fb->buf;
+        const int srcW32 = fb->width >> 1;  // 2 pixels per uint32_t
         for (int y = 0; y < oh; y++) {
-          const uint16_t* row = src + (size_t)(y << 1) * (size_t)srcW;
+          const uint32_t* row32 = src32 + (size_t)(y << 1) * (size_t)srcW32;
           uint16_t* dst = camSoftHalfBuf + (size_t)y * (size_t)ow;
           for (int x = 0; x < ow; x++) {
-            dst[x] = row[x << 1];
+            dst[x] = (uint16_t)(row32[x] & 0xFFFFu);
           }
         }
         encSrc = (const uint8_t*)camSoftHalfBuf;
         encLen = needBytes;
         encW = ow;
         encH = oh;
+        // Release DMA buffer BEFORE slow software JPEG encode to pipeline capture + encode.
+        esp_camera_fb_return(fb);
+        *fbPtr = NULL;
+        fb = NULL;
+        fbReturnedEarly = true;
       }
     }
+    (void)fbReturnedEarly;
     ok = fmt2jpg_cb((uint8_t*)encSrc, encLen, encW, encH, PIXFORMAT_RGB565,
                     softQ, camSoftJpgCb, nullptr);
   } else {
@@ -7913,7 +8020,7 @@ static void camPublishTask(void*) {
       }
     } else {
       // Soft JPEG fallback (legacy GC2145 only).
-      ok = camSoftJpegRgb(fb, &outJpg, &outLen);
+      ok = camSoftJpegRgb(&fb, &outJpg, &outLen);
       if (!ok) {
         if (outJpg) {
           free(outJpg);
@@ -7931,8 +8038,11 @@ static void camPublishTask(void*) {
         camCaptureOk++;
       }
     }
-    // Always return the DMA buffer before SCCB / Wiâ€‘Fi / ring swap.
-    esp_camera_fb_return(fb);
+    // Always return the DMA buffer before SCCB / Wi‑Fi / ring swap (if not already returned early).
+    if (fb) {
+      esp_camera_fb_return(fb);
+      fb = NULL;
+    }
     camAdaptEggExposureFromBright(adaptBright);
 
     if (ok && outJpg && camJpgLock && xSemaphoreTake(camJpgLock, pdMS_TO_TICKS(30)) == pdTRUE) {
@@ -8885,8 +8995,9 @@ static auto camImageProfile = []() -> CamImageProfile {
         0
       };
     case CAM_SENSOR_GC2145:
-      // M21-45 (GC2145) verified profile: brightness 0, contrast +1, saturation 0,
-      // sharpness +1 (null-checked if unsupported by gc2145.c), gainCeiling 4X, manualAgcGain 2.
+      // M21-45 (GC2145) balanced anti-glare profile: brightness 0, contrast +1,
+      // saturation 0, sharpness +1 (avoids white-shell highlight clipping under
+      // diffused LEDs while keeping cracks crisp), gainCeiling 4X, manualAgcGain 2.
       return CamImageProfile{ 0, 1, 0, 1, 0, 0, GAINCEILING_4X, 2 };
     default:
       // Unknown silicon: follow the active pixel path, stay conservative.
@@ -9808,8 +9919,10 @@ void serviceCamKeepAlive() {
   // Soft-reboot recovers without a USB cable (was wedged ~18min until DTR reset).
   static uint32_t lastPushedSeen = 0;
   static unsigned long pushStallSince = 0;
+  const bool lanStreamActive =
+    (camLastLanServeAt != 0 && (uint32_t)(millis() - camLastLanServeAt) < 6000UL);
   if (cameraOn && camJpgSeq > 0 && WiFi.status() == WL_CONNECTED) {
-    if (camJpgPushed != lastPushedSeen) {
+    if (camJpgPushed != lastPushedSeen || lanStreamActive) {
       lastPushedSeen = camJpgPushed;
       pushStallSince = 0;
     } else if (camJpgSeq > camJpgPushed + 2) {
@@ -10355,20 +10468,38 @@ void loadPrefWifi() {
   String pass = prefs.getString("pass", "");
   prefs.end();
   if (!ssid.length() || ssid.length() > 32 || pass.length() > 64) return;
-  // Ignore stale NVS names that are not in secrets.h ï¿½ always prefer extender.
-  // Single Wi-Fi only: ignore any stale NVS name that is not WIFI_SSID.
-  bool known = (WIFI_SSID && ssid == WIFI_SSID);
-  if (!known) return;
   ssid.toCharArray(prefSsid, sizeof(prefSsid));
   pass.toCharArray(prefPass, sizeof(prefPass));
   havePrefWifi = true;
 }
 
-// Single Wi-Fi only: always join FTTx_1FC5-2.4G-ext from secrets.h.
-// (DITO / direct-router fallbacks removed - no SSID rotation.)
+// Multi-WiFi auto-failover: tries saved NVS Wi-Fi first, then WIFI_SSID, then WIFI_SSID_2.
+// Works on any configured Wi-Fi automatically without reflashing.
 bool pickWifi(const char** ssid, const char** pass) {
-  *ssid = WIFI_SSID;
-  *pass = WIFI_PASSWORD;
+  const char* candSsid[4];
+  const char* candPass[4];
+  int n = 0;
+  auto addCand = [&](const char* s, const char* p) {
+    if (!s || !s[0] || n >= 4) return;
+    for (int i = 0; i < n; i++) {
+      if (strcmp(candSsid[i], s) == 0) return;
+    }
+    candSsid[n] = s;
+    candPass[n] = p ? p : "";
+    n++;
+  };
+  if (havePrefWifi && prefSsid[0]) addCand(prefSsid, prefPass);
+  addCand(WIFI_SSID, WIFI_PASSWORD);
+  addCand(WIFI_SSID_2, WIFI_PASSWORD_2);
+  if (n <= 0) {
+    *ssid = WIFI_SSID;
+    *pass = WIFI_PASSWORD;
+    return true;
+  }
+  int idx = (int)(wifiTry % (unsigned int)n);
+  wifiTry++;
+  *ssid = candSsid[idx];
+  *pass = candPass[idx];
   return true;
 }
 
@@ -10384,7 +10515,9 @@ void connectSavedWifi() {
     String curSsid = WiFi.SSID();
     if (curSsid.length()) {
       const char* curPass = NULL;
-      if (WIFI_SSID && curSsid == WIFI_SSID) curPass = WIFI_PASSWORD;
+      if (havePrefWifi && curSsid == prefSsid) curPass = prefPass;
+      else if (WIFI_SSID && curSsid == WIFI_SSID) curPass = WIFI_PASSWORD;
+      else if (WIFI_SSID_2 && curSsid == WIFI_SSID_2) curPass = WIFI_PASSWORD_2;
       if (curPass && (!havePrefWifi || strcmp(prefSsid, curSsid.c_str()) != 0)) {
         if (prefs.begin("eggwifi", false)) {
           prefs.putString("ssid", curSsid);
@@ -10392,6 +10525,7 @@ void connectSavedWifi() {
           prefs.end();
           curSsid.toCharArray(prefSsid, sizeof(prefSsid));
           strncpy(prefPass, curPass, sizeof(prefPass) - 1);
+          prefPass[sizeof(prefPass) - 1] = 0;
           havePrefWifi = true;
         }
       }
@@ -10494,8 +10628,9 @@ void setup() {
     nvs_flash_init();
   }
 #if EGG_DEVKIT && !SCALE_ONLY
-  // Park servos quiet ï¿½ no dance.
+  // Park servos quiet — actively seat PUSH P25 at 45° rest on boot.
   if (servoDriverInit()) {
+    pushPulsePos(PUSH_HOME_US, 20);
     servoWriteUs(SERVO_SIZE_PIN, PUSH_HOME_US);
     servoWriteUs(SERVO_REJECT_PIN, SORT_MID_US);
     gatePwmUs = GATE_CENTER_US;
@@ -11664,13 +11799,15 @@ static void scaleAccuracyTest() {
     return;
   }
 
-  // Class directly from grams (bench UI) ï¿½ same bands as sizeClassOf.
+  // Class directly from grams (bench UI) — same 6 bands as sizeClassOf.
   const char* label = nullptr;
   if (g >= JUMBO_MAX_G) label = "not weight";
   else if (g >= JUMBO_MIN_G) label = "JUMBO";
-  else if (g >= LARGE_MIN_G) label = "LARGE";  // 60.0ï¿½69.9
+  else if (g >= XL_MIN_G) label = "EXTRA LARGE";
+  else if (g >= LARGE_MIN_G) label = "LARGE";
   else if (g >= MEDIUM_MIN_G) label = "MEDIUM";
   else if (g >= SMALL_MIN_G) label = "SMALL";
+  else if (g >= PEWEE_MIN_G) label = "PEWEE";
 
   if (g < EMPTY_THRESHOLD_G) {
     Serial.printf("current weight: %.2f g\n", g);

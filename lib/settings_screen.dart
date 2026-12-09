@@ -8,7 +8,7 @@ import 'app_theme.dart';
 import 'auth_api.dart';
 import 'backup_codec.dart';
 import 'backup_io.dart';
-import 'offline_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Admin Settings body — wrapped by EggScaffold in the router.
 class SettingsBody extends StatefulWidget {
@@ -86,8 +86,11 @@ class _SettingsBodyState extends State<SettingsBody> {
     }
   }
 
+  static const String _lastBackupAtKey = 'egg_system.last_backup_at';
+
   Future<void> _loadLastBackup() async {
-    final String? iso = await OfflineStore.loadLastBackupAt();
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    final String? iso = prefs.getString(_lastBackupAtKey);
     if (!mounted) {
       return;
     }
@@ -110,7 +113,8 @@ class _SettingsBodyState extends State<SettingsBody> {
         bytes: zip.bytes,
       );
       final String now = DateTime.now().toUtc().toIso8601String();
-      await OfflineStore.saveLastBackupAt(now);
+      final SharedPreferences prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_lastBackupAtKey, now);
       if (!mounted) {
         return;
       }

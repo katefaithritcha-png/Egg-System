@@ -9,8 +9,6 @@ import 'app_theme.dart';
 import 'app_update.dart';
 import 'firebase_options.dart';
 import 'flutter_conversion.dart';
-import 'egg_sqlite_stub.dart'
-    if (dart.library.io) 'egg_sqlite_io.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -32,9 +30,6 @@ Future<void> main() async {
   // Show AuthScreen ASAP — do not block first paint on Firebase / SQLite.
   final AppState appState = AppState();
   unawaited(() async {
-    try {
-      await initEggDatabase();
-    } catch (_) {}
     try {
       await Firebase.initializeApp(
         options: DefaultFirebaseOptions.currentPlatform,

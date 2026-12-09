@@ -169,7 +169,7 @@ INSPECT_WINDOW_SEC = 2.5
 # Full camera watch before Clean / Crack / Dirty is locked.
 SCAN_SEC = max(3.0, float(os.environ.get('SCAN_SEC', '5.0')))
 # Early declare when votes are already clear (GATE/QUALITY sooner).
-SCAN_EARLY_SEC = float(os.environ.get('SCAN_EARLY_SEC', '2.0'))
+SCAN_EARLY_SEC = float(os.environ.get('SCAN_EARLY_SEC', '5.0'))
 SCAN_EARLY_SEC = max(1.0, min(SCAN_EARLY_SEC, SCAN_SEC))
 INSPECT_GIVE_UP_SEC = 6.0
 ROBOFLOW_TIMEOUT_SEC = 1.0
@@ -190,7 +190,7 @@ AWAIT_WEIGHT_TIMEOUT_SEC = float(os.environ.get('AWAIT_WEIGHT_TIMEOUT_SEC', '20'
 FOV_CLEAR_SEC = float(os.environ.get('FOV_CLEAR_SEC', '0.45'))
 # After a grade, empty pad this long → unlock so the NEXT egg can SCAN.
 FOV_CLEAR_AFTER_RESULT_SEC = float(
-    os.environ.get('FOV_CLEAR_AFTER_RESULT_SEC', '0.40')
+    os.environ.get('FOV_CLEAR_AFTER_RESULT_SEC', '0.25')
 )
 # Anti double-count on the SAME egg flicker only — not a gap between eggs.
 COUNT_COOLDOWN_SEC = float(os.environ.get('COUNT_COOLDOWN_SEC', '1.2'))
@@ -199,7 +199,7 @@ COUNT_COOLDOWN_SEC = float(os.environ.get('COUNT_COOLDOWN_SEC', '1.2'))
 # (Old default 1.0 was treated as a 0–1 fraction and painted as fake "100%".)
 SCAN_RESULT_CONF = float(os.environ.get('SCAN_RESULT_CONF', '0'))
 # Extra YOLO wait after SCAN_SEC when all peaks are still empty.
-SCAN_YOLO_WAIT_SEC = float(os.environ.get('SCAN_YOLO_WAIT_SEC', '3.0'))
+SCAN_YOLO_WAIT_SEC = float(os.environ.get('SCAN_YOLO_WAIT_SEC', '0.5'))
 # After Clean/Crack/Dirty, keep eggSeen+cleanEgg/rejectEgg for DevKit GATE swing
 # through belt travel (camera → gate). Must outlast one flaky HB gap.
 # DevKit HB over tunnel can lag — keep Clean/Crack/Dirty GATE cues long enough
@@ -323,7 +323,7 @@ SNAPSHOT_LIVE_SEC = float(os.environ.get('SNAPSHOT_LIVE_SEC', '0.50'))
 STREAM_SNAP_DIR = Path(
     os.environ.get('STREAM_SNAP_DIR', str(_BACKEND_DIR / 'data' / 'stream_snaps'))
 )
-STREAM_SNAP_LABELS = ('crack', 'clean', 'dirty', 'unlabeled')
+STREAM_SNAP_LABELS = ('crack', 'clean', 'dirty', 'dirty_crack', 'unlabeled')
 for _snap_lbl in STREAM_SNAP_LABELS:
     (STREAM_SNAP_DIR / _snap_lbl).mkdir(parents=True, exist_ok=True)
 _stream_snap_lock = threading.Lock()
@@ -838,21 +838,6 @@ def _detection_grams(rec: dict | None) -> float:
         return 0.0
 
 
-def _detection_is_reject(rec: dict | None) -> bool:
-    """Crack/Dirty rows finish at camera — never wait for the scale."""
-    if not isinstance(rec, dict):
-        return False
-    cat = str(rec.get('category') or '')
-    lab = str(rec.get('label') or '').lower()
-    return (
-        cat in ('crackedEggs', 'dirtyEggs')
-        or ('crack' in lab and 'no crack' not in lab)
-        or 'dirty' in lab
-        or 'soil' in lab
-        or 'stain' in lab
-    )
-
-
 def _detection_needs_weight(rec: dict | None) -> bool:
     """True when this Clean board row still needs a real scale attach (≥5 g)."""
     if not isinstance(rec, dict):
@@ -1001,6 +986,8 @@ def _upgrade_board_to_reject(rid: str, *, cat: str, cam: str, confidence: float)
 
 def _label_from_camera(cam: str) -> str:
     low = (cam or '').lower()
+    if ('dirty' in low and 'crack' in low) or 'dirty-crack' in low or 'dirty_crack' in low:
+        return 'Dirty-Crack Egg'
     if 'crack' in low and 'no crack' not in low:
         return 'Crack Egg'
     if 'dirty' in low or 'soil' in low or 'stain' in low:
@@ -1159,7 +1146,7 @@ def _public_metrics() -> dict:
         payload['lastLabel'] = 'Scanning'
         payload['status'] = (
             f'Scanning quality {done:.1f}/{SCAN_SEC:.0f}s '
-            f'(Clean / Crack / Dirty)'
+            f'(Clean / Crack / Dirty / Dirty-Crack)'
         )
         # Camera SCAN = quality only — no size class until the scale.
         payload['awaitingWeight'] = False
@@ -1345,38 +1332,45 @@ def correct_scale_grams(grams: float) -> float:
 
 
 def classify_size(grams: float) -> str:
-    """Same lanes as the DevKit sorter (firmware sizeClassOf).
+    """Standard 6-class egg weight bands (same as firmware sizeClassOf & Flutter):
 
-    small [47, 53) | medium [53, 60) | large [60, 70) | jumbo [70, 90)
-    Below 47 g still maps to small for UI; DevKit will not SORT that egg.
+    pewee < 50 | small [50, 55) | medium [55, 60) |
+    large [60, 65) | extraLarge [65, 70) | jumbo >= 70
     """
-    if grams < 53.0:
+    if grams < 50.0:
+        return 'pewee'
+    if grams < 55.0:
         return 'small'
     if grams < 60.0:
         return 'medium'
-    if grams < 70.0:
+    if grams < 65.0:
         return 'large'
+    if grams < 70.0:
+        return 'extraLarge'
     return 'jumbo'
 
 
-_SELLABLE_SIZES = ('Small', 'Medium', 'Large', 'Jumbo')
+_SELLABLE_SIZES = ('Pewee', 'Small', 'Medium', 'Large', 'Extra Large', 'Jumbo')
 _EGGS_PER_TRAY = 30
 
 
 def _canonical_size_label(raw: str) -> str | None:
-    """Map sizeClass strings to the four system sizes only.
+    """Map sizeClass strings to the six system sizes.
 
-    System sizes: Small | Medium | Large | Jumbo.
-    Legacy peewee → Small, extralarge/xl → Jumbo (aliases, not classes).
+    System sizes: Pewee | Small | Medium | Large | Extra Large | Jumbo.
     """
-    s = (raw or '').strip().lower().replace(' ', '').replace('_', '')
-    if s in ('small', 's', 'peewee', 'pw'):
+    s = (raw or '').strip().lower().replace(' ', '').replace('_', '').replace('-', '')
+    if s in ('pewee', 'peewee', 'pw'):
+        return 'Pewee'
+    if s in ('small', 's', 'sm'):
         return 'Small'
-    if s in ('medium', 'med', 'm'):
+    if s in ('medium', 'med', 'm', 'md'):
         return 'Medium'
-    if s in ('large', 'l'):
+    if s in ('large', 'l', 'lg'):
         return 'Large'
-    if s in ('jumbo', 'j', 'extralarge', 'xl', 'xlarge'):
+    if s in ('extralarge', 'xl', 'xlarge'):
+        return 'Extra Large'
+    if s in ('jumbo', 'j', 'jmb'):
         return 'Jumbo'
     return None
 
@@ -1971,7 +1965,7 @@ def _relay_quality_infer(frame_bgr) -> dict:
     preds = list(data.get('predictions') or [])
     label = str(data.get('label') or '').strip().lower()
     verdict = {
-        'label': label if label in ('clean', 'crack', 'dirty') else '',
+        'label': label if label in ('clean', 'crack', 'dirty', 'dirty-crack') else '',
         'surface': str(data.get('surface') or '').strip().lower(),
         'hasCrack': bool(data.get('hasCrack')),
         'confidence': float(data.get('confidence') or 0.0),
@@ -1985,8 +1979,8 @@ def _relay_quality_infer(frame_bgr) -> dict:
     return data
 
 
-def _relay_quality_scores(frame_bgr, focus=None) -> tuple[float, float, float]:
-    """TFLite relay → (clean, crack, dirty) 0..100.
+def _relay_quality_scores(frame_bgr, focus=None) -> tuple[float, float, float, float]:
+    """TFLite relay → (clean, crack, dirty, dirty_crack) 0..100.
 
     Always classify the full frame so detection boxes/polygons match Live
     Camera coordinates (crop-space polys caused the oversized circle).
@@ -1995,11 +1989,12 @@ def _relay_quality_scores(frame_bgr, focus=None) -> tuple[float, float, float]:
     data = _relay_quality_infer(frame_bgr)
     scores = data.get('scores') if isinstance(data, dict) else None
     if not isinstance(scores, dict):
-        return 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0
     return (
         float(scores.get('clean') or 0.0),
         float(scores.get('crack') or 0.0),
         float(scores.get('dirty') or 0.0),
+        float(scores.get('dirty-crack') or 0.0),
     )
 
 
@@ -2352,15 +2347,19 @@ def _local_classify(frame, focus=None):
 
     egg_locked = focus is not None
     shell_cv = ''
+    dirty_crack = 0.0
     if egg_locked:
         if use_relay:
-            # Trained egg_quality_detection.tflite ONLY — no hardcoded Clean/Crack/Dirty
-            # shell-CV rewrites. Dirt speckles were being forced to Crack 100%.
-            clean_yolo, crack, dirty = _relay_quality_scores(model_frame, focus)
+            # Trained egg_quality_detection.tflite ONLY — 4 classes:
+            # Clean | Crack | Dirty | Dirty-Crack.
+            clean_yolo, crack, dirty, dirty_crack = _relay_quality_scores(model_frame, focus)
             clean_yolo = float(clean_yolo or 0.0)
             crack = float(crack or 0.0)
             dirty = float(dirty or 0.0)
-            if (
+            dirty_crack = float(dirty_crack or 0.0)
+            if dirty_crack >= _relay_crack_floor and dirty_crack >= max(crack, dirty, clean_yolo):
+                shell_cv = 'dirty-crack'
+            elif (
                 crack >= _relay_crack_floor
                 and not (dirty >= crack + 20.0)
                 and not (clean_yolo >= 75.0 and crack < 40.0)
@@ -2482,11 +2481,14 @@ def _local_classify(frame, focus=None):
     scores['_dbg_dirty_raw'] = dirty
     scores['_dbg_dirty_grade'] = dirty_eff
     scores['_dbg_crack_raw'] = crack
+    scores['_dbg_dirty_crack_raw'] = dirty_crack
     scores['_dbg_clean_raw'] = clean
     scores['_dbg_against'] = 1.0 if against_light else 0.0
     scores['_dbg_shell_cv'] = (
-        1.0 if shell_cv == 'crack' else 2.0 if shell_cv == 'dirty' else (
-            3.0 if shell_cv == 'clean' else 0.0
+        4.0 if shell_cv == 'dirty-crack' else (
+            1.0 if shell_cv == 'crack' else 2.0 if shell_cv == 'dirty' else (
+                3.0 if shell_cv == 'clean' else 0.0
+            )
         )
     )
 
@@ -2494,11 +2496,16 @@ def _local_classify(frame, focus=None):
         if use_relay:
             verdict = _relay_verdict()
             verdict_label = str((verdict or {}).get('label') or '').lower()
-            if verdict_label in ('clean', 'crack', 'dirty'):
+            if verdict_label in ('clean', 'crack', 'dirty', 'dirty-crack'):
                 # Single source of truth: the relay already applied its crack
                 # confidence floor + surface margin. Re-argmaxing here used to
                 # resurrect a Crack the relay had explicitly rejected.
-                grade = {'clean': 'Clean', 'crack': 'Crack', 'dirty': 'Dirty'}[verdict_label]
+                grade = {
+                    'clean': 'Clean',
+                    'crack': 'Crack',
+                    'dirty': 'Dirty',
+                    'dirty-crack': 'Dirty-Crack',
+                }[verdict_label]
                 conf = min(100.0, float((verdict or {}).get('confidence') or 0.0))
                 relay_surface = str((verdict or {}).get('surface') or '').lower()
                 scores['_dbg_surface'] = 2.0 if relay_surface == 'dirty' else (
@@ -2509,6 +2516,7 @@ def _local_classify(frame, focus=None):
                 # Compatibility fallback for an older relay with no verdict.
                 floor = _relay_conf_floor  # published by relay (EGG_QUALITY_CONF_MIN)
                 ranked = [
+                    ('Dirty-Crack', float(dirty_crack)),
                     ('Dirty', float(dirty_eff)),
                     ('Crack', float(crack_eff)),
                     ('Clean', float(clean_eff)),
@@ -2520,10 +2528,13 @@ def _local_classify(frame, focus=None):
                 scores['_dbg_surface'] = 2.0 if grade == 'Dirty' else (
                     1.0 if grade == 'Clean' else 0.0
                 )
-                scores['_dbg_has_crack'] = 1.0 if grade == 'Crack' else 0.0
+                scores['_dbg_has_crack'] = 1.0 if grade in ('Crack', 'Dirty-Crack') else 0.0
             if not grade:
                 _log_hybrid('Hold', crack_eff, dirty_eff, empty, clean_eff, t0)
                 return 'Empty Model', max(empty, 1.0), scores
+            if grade == 'Dirty-Crack':
+                _log_hybrid('Dirty-Crack', dirty_crack, dirty_eff, empty, clean_eff, t0)
+                return 'Dirty-Crack Egg', min(100.0, float(conf)), scores
             if grade == 'Crack':
                 _log_hybrid('Crack', crack_eff, dirty_eff, empty, clean_eff, t0)
                 return 'Crack Egg', min(100.0, float(conf)), scores
@@ -2892,6 +2903,8 @@ def counting_category(label: str):
     # Must check "no crack" BEFORE "crack" so we don't misclassify good eggs.
     if 'no crack' in s or 'uncrack' in s:
         return 'goodEggs'
+    if 'dirty-crack' in s or 'dirty_crack' in s or ('dirty' in s and 'crack' in s):
+        return 'crackedEggs'
     if s in ('crack egg', 'crack') or s.startswith('crack '):
         return 'crackedEggs'
     if 'broken' in s:
@@ -3211,36 +3224,18 @@ def _whole_egg_box_from_contour(
     frame_w: int,
     frame_h: int,
 ) -> tuple[int, int, int, int] | None:
-    """Axis-aligned box covering the whole egg oval (hull/ellipse), not a partial blob."""
+    """Tight axis-aligned box fitted closely to the egg shell hull."""
     if contour is None or len(contour) < 5:
         return None
     hull = cv2.convexHull(contour)
-    try:
-        (_cx, _cy), (ew, eh), angle = cv2.fitEllipse(hull)
-        # Pad so the full shell rim stays inside the tracker (was clipping).
-        pad = 0.20
-        ew = float(ew) * (1.0 + pad)
-        eh = float(eh) * (1.0 + pad)
-        # Oriented ellipse AABB.
-        ang = np.deg2rad(float(angle))
-        cos_a, sin_a = abs(np.cos(ang)), abs(np.sin(ang))
-        half_w = 0.5 * (ew * cos_a + eh * sin_a)
-        half_h = 0.5 * (ew * sin_a + eh * cos_a)
-        cx = float(_cx) + ox
-        cy = float(_cy) + oy
-        x1 = int(round(cx - half_w))
-        y1 = int(round(cy - half_h))
-        x2 = int(round(cx + half_w))
-        y2 = int(round(cy + half_h))
-    except cv2.error:
-        x, y, bw, bh = cv2.boundingRect(hull)
-        # Expand tight rect so the full oval is covered.
-        pad_x = max(3, int(round(bw * 0.14)))
-        pad_y = max(3, int(round(bh * 0.14)))
-        x1 = ox + x - pad_x
-        y1 = oy + y - pad_y
-        x2 = ox + x + bw + pad_x
-        y2 = oy + y + bh + pad_y
+    x, y, bw, bh = cv2.boundingRect(hull)
+    # Minimal rim pad (~3%) so the tracker box hugs the egg cleanly without bloating.
+    pad_x = max(2, int(round(bw * 0.03)))
+    pad_y = max(2, int(round(bh * 0.03)))
+    x1 = ox + x - pad_x
+    y1 = oy + y - pad_y
+    x2 = ox + x + bw + pad_x
+    y2 = oy + y + bh + pad_y
     x1 = max(0, min(frame_w - 2, x1))
     y1 = max(0, min(frame_h - 2, y1))
     x2 = max(x1 + 2, min(frame_w, x2))
@@ -3365,15 +3360,15 @@ def _contour_is_egg(contour, crop_w: int, crop_h: int) -> bool:
     harea = cv2.contourArea(hull)
     hcirc = (4.0 * np.pi * harea) / (hperi * hperi) if hperi > 0 else 0.0
     # Eggs are smooth ovals; metal highlights, hands, and tools have low circularity.
-    if max(circ, hcirc) < 0.38 or circ > 0.995:
+    if max(circ, hcirc) < 0.32 or circ > 0.995:
         return False
     # Whole-egg solidity: convex egg shell fills most of its hull (rejects hands/fingers).
     solidity = area / float(max(harea, 1.0))
-    if solidity < 0.78:
+    if solidity < 0.70:
         return False
     # Oval extent (~pi/4 = 0.785): rejects sharp rectangular boxes/cards/phones (>0.91).
     extent = area / float(max(bw * bh, 1))
-    if extent < 0.45 or extent > 0.91:
+    if extent < 0.38 or extent > 0.91:
         return False
     if len(contour) >= 5:
         try:
@@ -3385,11 +3380,11 @@ def _contour_is_egg(contour, crop_w: int, crop_h: int) -> bool:
         if e_short < 1:
             return False
         e_asp = e_long / e_short
-        if e_asp < 1.0 or e_asp > 2.05:
+        if e_asp < 1.0 or e_asp > 2.25:
             return False
-        # Ellipse area must closely match the blob — non-oval objects/hands fail here.
+        # Ellipse area must match the blob — non-oval objects/hands fail here.
         e_area = np.pi * (e_short * 0.5) * (e_long * 0.5)
-        if e_area > 1 and (area / e_area) < 0.58:
+        if e_area > 1 and (area / e_area) < 0.42:
             return False
     return True
 
@@ -3790,9 +3785,11 @@ def _box_is_real_egg(frame, box) -> bool:
     frame_med = float(np.median(full_gray))
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     mean_v = float(np.mean(gray))
-    # Empty dark pad (mean~25–45) must NEVER lock — shell is brighter than pad.
-    floor = 72.0 if frame_med < 60.0 else 78.0
-    if mean_v < max(floor, frame_med + 12.0):
+    # Empty dark pad (mean~2–25) must NEVER lock — shell is clearly brighter than belt.
+    # Remember: an oval egg's rectangular bbox includes 4 dark belt corners (~22% area),
+    # pulling mean_v down to ~62–88 on a pitch-black belt (frame_med ~5).
+    floor = 56.0 if frame_med < 35.0 else (68.0 if frame_med < 60.0 else 78.0)
+    if mean_v < max(floor, frame_med + 18.0):
         return False
     # Flat mottled texture (no shell highlight) → empty pad / wall, not egg.
     p90 = float(np.percentile(gray, 90))
@@ -3809,13 +3806,14 @@ def _box_is_real_egg(frame, box) -> bool:
     if pale + brown < 0.35:
         return False
     # Reject vividly colored non-egg objects (blue/green/red/purple plastic, tools, markers).
+    # Require V > 65 so pitch-black conveyor belt corners (noisy high-S at V~5) never false-trigger!
     vivid_non_egg = float(
-        ((hsv[:, :, 1] > 115) & ((hsv[:, :, 0] > 38) | (hsv[:, :, 0] < 4))).mean()
+        ((hsv[:, :, 2] > 65) & (hsv[:, :, 1] > 130) & ((hsv[:, :, 0] > 38) | (hsv[:, :, 0] < 4))).mean()
     )
-    if vivid_non_egg > 0.15:
+    if vivid_non_egg > 0.28:
         return False
-    white_shell = pale >= 0.35 and mean_v >= 95.0
-    if not _box_is_egg_shell(frame, box, min_shell=0.28 if white_shell else 0.32):
+    white_shell = pale >= 0.38 and mean_v >= 72.0
+    if not _box_is_egg_shell(frame, box, min_shell=0.26 if white_shell else 0.30):
         return False
     # Egg-vs-background contrast: center of a real egg must be brighter than surrounding dark belt.
     pad_b = max(6, int(0.18 * min(bw, bh)))
@@ -3829,7 +3827,11 @@ def _box_is_real_egg(frame, box) -> bool:
         if (mean_v - border_mean) < 16.0:
             return False
     blur_gray = cv2.GaussianBlur(gray, (5, 5), 0)
-    thr = int(max(45.0, min(175.0, float(np.median(blur_gray)) + (4.0 if white_shell else 10.0))))
+    # Segment the WHOLE egg shell against the dark belt (not median(crop)+10, which
+    # slices shaded half-eggs in two and collapses circularity/fill on LED-lit eggs).
+    belt_thr = max(32.0, frame_med + 22.0)
+    crop_thr = max(38.0, min(145.0, float(np.percentile(blur_gray, 25)) + (4.0 if white_shell else 8.0)))
+    thr = int(min(belt_thr + 22.0, crop_thr) if frame_med < 35.0 else crop_thr)
     mask = ((blur_gray >= thr) & (hsv[:, :, 1] < 165)).astype(np.uint8) * 255
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k, iterations=1)
@@ -3844,8 +3846,8 @@ def _box_is_real_egg(frame, box) -> bool:
     peri = float(cv2.arcLength(contour, True))
     circ = 0.0 if peri <= 1.0 else (4.0 * 3.14159265 * area) / (peri * peri)
     # Require a genuine smooth oval egg shape (reject hands, boxy objects, jagged belt noise).
-    min_circ = 0.48 if white_shell else 0.52
-    min_fill = 0.42 if white_shell else 0.46
+    min_circ = 0.38 if white_shell else 0.44
+    min_fill = 0.36 if white_shell else 0.40
     if circ < min_circ or fill < min_fill:
         return False
     # Reject hands / fingers reaching in from the frame border (YCrCb skin chrominance).
@@ -3858,7 +3860,9 @@ def _box_is_real_egg(frame, box) -> bool:
     )
     if (touches_edge and skin_frac > 0.42) or (skin_frac > 0.58 and circ < 0.66):
         return False
-    if not _contour_is_egg(contour, bw, bh):
+    # Pass full frame (w, h), NOT bbox (bw, bh) — an oval fills ~78% of its own bbox,
+    # which always tripped _contour_is_egg's `area > 0.55 * crop_area` frame-fill guard!
+    if not _contour_is_egg(contour, w, h):
         return False
     lap = float(cv2.Laplacian(cv2.GaussianBlur(gray, (3, 3), 0), cv2.CV_64F).var())
     if lap > 420.0 and circ < 0.52 and not white_shell:
@@ -3889,23 +3893,24 @@ def _detect_bright_oval_eggs(frame) -> list[tuple[int, int, int, int]]:
     if frame is None or getattr(frame, 'size', 0) == 0:
         return []
     h, w = frame.shape[:2]
-    # Denoise camera sensor grain before oval thresholding so empty-belt noise never forms blobs.
-    gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    # Strip salt-and-pepper sensor grain before gray/HSV thresholding so empty-belt noise never forms blobs.
+    clean_frame = cv2.medianBlur(frame, 3)
+    gray = cv2.GaussianBlur(cv2.cvtColor(clean_frame, cv2.COLOR_BGR2GRAY), (5, 5), 0)
     med = float(np.median(gray))
     frame_area = float(max(w * h, 1))
     scored: list[tuple[float, tuple[int, int, int, int]]] = []
     if med < 80.0:
         # Dark empty pad must not invent ovals — require a clearly brighter oval shell blob.
         thresholds = sorted({
-            int(max(78, med + 32)),
-            int(max(92, med + 44)),
-            int(max(108, med + 56)),
-            int(min(180, max(125, med + 72))),
+            int(max(52, med + 32)),
+            int(max(72, med + 44)),
+            int(max(92, med + 56)),
+            int(min(175, max(118, med + 72))),
         })
-        min_glow = 92.0
+        min_glow = 58.0 if med < 35.0 else 78.0
         min_pale = 0.25
-        min_circ = 0.38
-        min_extent = 0.40
+        min_circ = 0.36
+        min_extent = 0.38
     else:
         thresholds = sorted({
             int(max(75, med + 12)),
@@ -3919,8 +3924,8 @@ def _detect_bright_oval_eggs(frame) -> list[tuple[int, int, int, int]]:
         min_circ = 0.36
         min_extent = 0.38
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    # Gray thresholds + pale HSV (CLAHE often wrecks gray-only circularity).
-    hsv_full = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    # Gray thresholds + pale HSV on grain-filtered frame (CLAHE often wrecks gray-only circularity).
+    hsv_full = cv2.cvtColor(clean_frame, cv2.COLOR_BGR2HSV)
     # White shell: low sat; V floor relative so washed eggs still mask.
     pale_v_floor = int(max(40, min(120, med - 5 if med >= 90 else med + 12)))
     pale_mask = (
@@ -4272,25 +4277,27 @@ def _box_looks_like_egg(frame, box) -> bool:
     bw = x2 - x1
     bh = y2 - y1
     frac = (bw * bh) / float(max(w * h, 1))
-    # Reject tiny noise specks (<2.5%) and oversized non-egg objects (>68%).
-    if frac < 0.025 or frac > 0.68:
+    # Support any-size egg (Small ~1.2% up to close-up Jumbo ~62%); reject specks & giant objects.
+    if frac < 0.012 or frac > 0.62:
         return False
     aspect = max(bw, bh) / float(max(min(bw, bh), 1))
     # Genuine egg oval aspect ratio only (reject hands, sticks, bars).
-    if aspect < 1.0 or aspect > 1.80:
+    if aspect < 1.0 or aspect > 1.95:
         return False
     roi = frame[y1:y2, x1:x2]
     if roi.size == 0:
         return False
     gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     mean_v = float(np.mean(gray_roi))
-    if mean_v < 90.0:
+    frame_med = float(np.median(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)))
+    min_mean = 56.0 if frame_med < 35.0 else 76.0
+    if mean_v < max(min_mean, frame_med + 18.0):
         return False  # egg shell is bright vs dark empty pad
     hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     pale_frac = float(
-        ((hsv_roi[:, :, 1] < 115) & (hsv_roi[:, :, 2] > 80)).mean()
+        ((hsv_roi[:, :, 1] < 135) & (hsv_roi[:, :, 2] > 65)).mean()
     )
-    white_shell = pale_frac >= 0.35 and mean_v >= 98.0
+    white_shell = pale_frac >= 0.35 and mean_v >= 66.0
     mask = _egg_color_mask(roi)
     egg_px = cv2.countNonZero(mask)
     min_fill = 0.25 if white_shell else 0.32
@@ -4300,7 +4307,8 @@ def _box_looks_like_egg(frame, box) -> bool:
     if not contours:
         return False
     best = max(contours, key=cv2.contourArea)
-    if not _contour_is_egg(best, roi.shape[1], roi.shape[0]):
+    # Pass full frame (w, h), NOT bbox (roi.shape[1], roi.shape[0]).
+    if not _contour_is_egg(best, w, h):
         return False
     best_area = float(cv2.contourArea(best))
     min_blob = 0.30 if white_shell else 0.38
@@ -4484,14 +4492,23 @@ def _clear_tracker() -> None:
 
 
 def _draw_tracker(vis, box, color) -> None:
-    """Legacy loose oval+box — only used for SCAN before a grade is ready."""
-    x1, y1, x2, y2 = [int(round(v)) for v in box]
-    cx = (x1 + x2) // 2
-    cy = (y1 + y2) // 2
-    rx = max(8, int(round((x2 - x1) * 0.46)))
-    ry = max(8, int(round((y2 - y1) * 0.46)))
-    line_w = 2
-    cv2.ellipse(vis, (cx, cy), (rx, ry), 0, 0, 360, color, line_w, cv2.LINE_AA)
+    """Tight fitted tracker rectangle matching the egg bounding box."""
+    h, w = vis.shape[:2]
+    x1 = max(0, min(w - 2, int(round(float(box[0])))))
+    y1 = max(0, min(h - 2, int(round(float(box[1])))))
+    x2 = max(x1 + 2, min(w - 1, int(round(float(box[2])))))
+    y2 = max(y1 + 2, min(h - 1, int(round(float(box[3])))))
+    cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
+    # Crisp corner ticks so the fitted box stands out clearly while scanning.
+    clen = max(6, min(16, min(x2 - x1, y2 - y1) // 4))
+    cv2.line(vis, (x1, y1), (x1 + clen, y1), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x1, y1), (x1, y1 + clen), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x2, y1), (x2 - clen, y1), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x2, y1), (x2, y1 + clen), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x1, y2), (x1 + clen, y2), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x1, y2), (x1, y2 - clen), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x2, y2), (x2 - clen, y2), color, 3, cv2.LINE_AA)
+    cv2.line(vis, (x2, y2), (x2, y2 - clen), color, 3, cv2.LINE_AA)
 
 
 def _tight_egg_poly_bgr(frame, box) -> list | None:
@@ -4710,9 +4727,11 @@ _scan = {
     'start': 0.0,
     'crack': 0.0,
     'dirty': 0.0,
+    'dirty_crack': 0.0,
     'good': 0.0,
     'crack_sum': 0.0,
     'dirty_sum': 0.0,
+    'dirty_crack_sum': 0.0,
     'good_sum': 0.0,
     'crack_hit': False,
     'dirty_hit': False,
@@ -4725,9 +4744,11 @@ _scan = {
     'misses': 0,
     'crack_n': 0,
     'dirty_n': 0,
+    'dirty_crack_n': 0,
     'good_n': 0,
     'shell_crack_n': 0,
     'shell_dirty_n': 0,
+    'shell_dirty_crack_n': 0,
     'shell_clean_n': 0,
     'glare_n': 0,
     'glare_sum': 0.0,
@@ -4866,9 +4887,11 @@ def _reset_scan() -> None:
     _scan['start'] = 0.0
     _scan['crack'] = 0.0
     _scan['dirty'] = 0.0
+    _scan['dirty_crack'] = 0.0
     _scan['good'] = 0.0
     _scan['crack_sum'] = 0.0
     _scan['dirty_sum'] = 0.0
+    _scan['dirty_crack_sum'] = 0.0
     _scan['good_sum'] = 0.0
     _scan['crack_hit'] = False
     _scan['dirty_hit'] = False
@@ -4881,15 +4904,18 @@ def _reset_scan() -> None:
     _scan['misses'] = 0
     _scan['crack_n'] = 0
     _scan['dirty_n'] = 0
+    _scan['dirty_crack_n'] = 0
     _scan['good_n'] = 0
     _scan['shell_crack_n'] = 0
     _scan['shell_dirty_n'] = 0
+    _scan['shell_dirty_crack_n'] = 0
     _scan['shell_clean_n'] = 0
     _scan['glare_n'] = 0
     _scan['glare_sum'] = 0.0
     _scan['uncertain_retries'] = 0
     _scan['yolo_waited'] = False
     _scan['scores_ready'] = False
+    _scan['vote_frames'] = 0
 
 
 def _finish_scan_ballot(*, why: str = 'result') -> None:
@@ -4907,8 +4933,14 @@ def _unlock_egg_cycle(*, why: str = 'fov-clear') -> None:
     global _fov_egg_committed, _one_detection_lock, _fov_visit_active
     global _scan_track_id, _scan_anchor_box, _last_result_box, _last_result_at
     global _fov_empty_since, _ready_for_next_egg
+    global _relay_last_dets, _relay_last_predictions, _relay_last_at, _relay_last_verdict
     with _scan_lock:
         _reset_scan()
+    with _relay_det_lock:
+        _relay_last_dets = []
+        _relay_last_predictions = []
+        _relay_last_verdict = None
+        _relay_last_at = 0.0
     _fov_egg_committed = False
     _one_detection_lock = False
     _fov_visit_active = False
@@ -5455,6 +5487,8 @@ def _apply_shell(scores: dict, shell: str) -> dict:
 
 def _camera_quality_name(label: str) -> str:
     low = (label or '').lower()
+    if ('dirty' in low and 'crack' in low) or 'dirty-crack' in low or 'dirty_crack' in low:
+        return 'Dirty-Crack'
     if 'crack' in low and 'no crack' not in low:
         return 'Crack'
     if 'dirty' in low or 'soil' in low or 'stain' in low:
@@ -5643,6 +5677,8 @@ def _commit_camera_detection(
     })
     if cat == 'goodEggs':
         metrics['lastLabel'] = 'Clean Egg'
+    elif cam == 'Dirty-Crack':
+        metrics['lastLabel'] = 'Dirty-Crack Egg'
     elif cat == 'dirtyEggs':
         metrics['lastLabel'] = 'Dirty Egg'
     else:
@@ -5774,22 +5810,29 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
     """
     crack_n = int(_scan['crack_n'])
     dirty_n = int(_scan['dirty_n'])
+    dc_n = int(_scan.get('dirty_crack_n') or 0)
     good_n = int(_scan['good_n'])
     hits = max(1, int(_scan['hits']))
+    vote_frames = max(1, int(_scan.get('vote_frames') or 0))
     crack_sc = float(_scan['crack'])
     dirty_sc = float(_scan['dirty'])
+    dc_sc = float(_scan.get('dirty_crack') or 0.0)
     good_sc = float(_scan['good'])
-    crack_avg = float(_scan['crack_sum']) / hits
-    dirty_avg = float(_scan['dirty_sum']) / hits
-    good_avg = float(_scan['good_sum']) / hits
+    crack_avg = float(_scan['crack_sum']) / vote_frames
+    dirty_avg = float(_scan['dirty_sum']) / vote_frames
+    dc_avg = float(_scan.get('dirty_crack_sum') or 0.0) / vote_frames
+    good_avg = float(_scan['good_sum']) / vote_frames
     shell_c = int(_scan.get('shell_crack_n') or 0)
     shell_d = int(_scan.get('shell_dirty_n') or 0)
+    shell_dc = int(_scan.get('shell_dirty_crack_n') or 0)
     shell_g = int(_scan.get('shell_clean_n') or 0)
 
     def _lock(label: str, conf: float, *, committed: bool = False) -> tuple[str, float]:
         _scan['decided'] = label
         _scan['hold_until'] = now + float(SCAN_RESULT_HOLD_SEC)
         _scan['committed'] = committed
+        if label == 'Empty Model':
+            return label, 0.0
         # Never publish >100% on the overlay (blended peaks used to hit 102%).
         capped = min(100.0, max(float(conf or 0.0), float(SCAN_RESULT_CONF)))
         return label, capped
@@ -5811,24 +5854,35 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
         )
         return _lock(label, conf)
 
-    # Trained-model ballot only: blend peak + average.
+    # Trained-model ballot only: blend peak + average across all 4 classes.
     c_score = 0.45 * crack_sc + 0.55 * crack_avg
     d_score = 0.45 * dirty_sc + 0.55 * dirty_avg
+    dc_score = 0.45 * dc_sc + 0.55 * dc_avg
     g_score = 0.45 * good_sc + 0.55 * good_avg
 
-    # If the TFLite relay consistently confirmed a localized Crack or Dirty egg
-    # across multiple frames, do not let whole-egg Clean score drown out the defect.
     use_relay_ballot = QUALITY_RELAY and QUALITY_ENGINE in (
         'tflite_relay', 'relay', 'tflite',
     )
     if use_relay_ballot:
-        if shell_c >= 2 and crack_sc >= _relay_crack_floor and not (dirty_sc >= crack_sc + 20.0):
+        if shell_dc >= 2 and dc_sc >= _relay_crack_floor and dc_score >= max(c_score, d_score, g_score):
+            return _done(
+                'Dirty-Crack Egg',
+                min(100.0, max(dc_sc, dc_score)),
+                f'RELAY Dirty-Crack confirmed ({shell_dc} frames, peak={dc_sc:.0f}%)',
+            )
+        if (
+            shell_c >= 2
+            and crack_sc >= _relay_crack_floor
+            and crack_sc >= dc_sc
+            and not (dirty_sc >= crack_sc + 20.0)
+            and not (good_sc >= 70.0 and crack_sc < 50.0 and good_n > crack_n)
+        ):
             return _done(
                 'Crack Egg',
                 min(100.0, max(crack_sc, c_score)),
                 f'RELAY Crack confirmed ({shell_c} frames, peak={crack_sc:.0f}%)',
             )
-        if shell_d >= 2 and dirty_sc >= 28.0 and dirty_sc >= crack_sc:
+        if shell_d >= 2 and dirty_sc >= 28.0 and dirty_sc >= max(crack_sc, dc_sc):
             return _done(
                 'Dirty Egg',
                 min(100.0, max(dirty_sc, d_score)),
@@ -5836,6 +5890,7 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
             )
 
     ranked = [
+        ('Dirty-Crack Egg', dc_score, dc_sc, dc_n),
         ('Crack Egg', c_score, crack_sc, crack_n),
         ('Dirty Egg', d_score, dirty_sc, dirty_n),
         ('Clean Egg', g_score, good_sc, good_n),
@@ -5844,12 +5899,17 @@ def _scan_decision(now: float, elapsed: float) -> tuple[str, float]:
     label, score, peak, votes = ranked[0]
     second = ranked[1][1]
 
-    peak_max = max(crack_sc, dirty_sc, good_sc)
-    # Prefer any real winner over Empty Model — Empty used to unlock+re-SCAN forever.
+    peak_max = max(dc_sc, crack_sc, dirty_sc, good_sc)
+    # If the egg tracker held a verified real egg for >=4 frames with zero defect
+    # hits from the relay, grade it Clean instead of stalling with Empty Model.
     if peak_max < 12.0:
+        if hits >= 4 and shell_c == 0 and shell_d == 0 and shell_dc == 0:
+            return _done('Clean Egg', 55.0, f'CLEAN fallback (verified egg, hits={hits}, no defect)')
         return _done('Empty Model', 0.0, 'SIMPLE → Empty (no model proof)')
 
     if score < 16.0 and (score - second) < 1.5 and peak_max < 22.0:
+        if hits >= 4 and shell_c == 0 and shell_d == 0 and shell_dc == 0:
+            return _done('Clean Egg', max(55.0, good_sc), f'CLEAN fallback (weak ties, hits={hits})')
         return _done('Empty Model', 0.0, 'SIMPLE → Empty (too close / weak)')
 
     why = (
@@ -5928,6 +5988,7 @@ def _scan_egg(
                              (scores or {}).get('No Crack Egg', good)) or good)
             dirty_raw = float((scores or {}).get('_dbg_dirty_raw', dirty) or dirty)
             crack_raw = float((scores or {}).get('_dbg_crack_raw', crack) or crack)
+            dc_raw = float((scores or {}).get('_dbg_dirty_crack_raw', 0.0) or 0.0)
             if crack_raw <= 1.0:
                 crack_raw = float(crack)
             if dirty_raw <= 1.0:
@@ -5936,19 +5997,24 @@ def _scan_egg(
                 clean_sc = float(good)
             # Ignore prior-egg sidecar leftovers until a score lands AFTER scan start.
             scores_fresh = bool(_tf_last_at >= float(_scan.get('start') or 0.0) - 0.05)
-            has_model = max(clean_sc, dirty_raw, crack_raw) >= 8.0
+            has_model = max(clean_sc, dirty_raw, crack_raw, dc_raw) >= 8.0
             if scores_fresh and has_model:
                 _scan['scores_ready'] = True
             allow_vote = bool(_scan.get('scores_ready')) and scores_fresh
             if allow_vote:
+                _scan['vote_frames'] = int(_scan.get('vote_frames') or 0) + 1
                 _scan['crack'] = max(_scan['crack'], crack_raw)
                 _scan['dirty'] = max(_scan['dirty'], dirty_raw)
+                _scan['dirty_crack'] = max(float(_scan.get('dirty_crack') or 0.0), dc_raw)
                 _scan['good'] = max(_scan['good'], clean_sc)
                 _scan['crack_sum'] = float(_scan['crack_sum']) + crack_raw
                 _scan['dirty_sum'] = float(_scan['dirty_sum']) + dirty_raw
+                _scan['dirty_crack_sum'] = float(_scan.get('dirty_crack_sum') or 0.0) + dc_raw
                 _scan['good_sum'] = float(_scan['good_sum']) + clean_sc
             _scan['glare_sum'] = float(_scan.get('glare_sum') or 0.0) + gf
-            if shell == 'crack':
+            if shell == 'dirty-crack':
+                _scan['shell_dirty_crack_n'] = int(_scan.get('shell_dirty_crack_n') or 0) + 1
+            elif shell == 'crack':
                 _scan['shell_crack_n'] = int(_scan['shell_crack_n']) + 1
             elif shell == 'dirty':
                 _scan['shell_dirty_n'] = int(_scan['shell_dirty_n']) + 1
@@ -5961,33 +6027,38 @@ def _scan_egg(
                 _scan['glare_n'] = int(_scan.get('glare_n') or 0) + 1
             if (
                 not allow_vote
-                or (crack <= 1.0 and dirty <= 1.0 and clean_sc <= 1.0)
+                or (crack_raw <= 1.0 and dirty_raw <= 1.0 and clean_sc <= 1.0 and dc_raw <= 1.0)
             ):
                 pass  # model pending / stale prior egg — no vote
             else:
-                # Vote from trained model scores only.
-                # In TFLite relay mode, trust the relay's synced floor/verdict so
-                # localized cracks (32%..67%) are NOT zeroed out by legacy 68% .pt bars.
+                # Vote from trained model scores only (all 4 classes).
                 use_relay_vote = QUALITY_RELAY and QUALITY_ENGINE in (
                     'tflite_relay', 'relay', 'tflite',
                 )
+                dc_vote = float(dc_raw)
                 crack_vote = float(crack_raw)
                 dirty_vote = float(dirty_raw)
                 clean_vote = float(clean_sc)
                 if use_relay_vote:
-                    if shell == 'crack' and crack_vote >= _relay_crack_floor:
+                    if shell == 'dirty-crack' and dc_vote >= _relay_crack_floor:
+                        vote, vsc = 'Dirty-Crack', dc_vote
+                        runner_up = max(crack_vote, dirty_vote, clean_vote)
+                    elif shell == 'crack' and crack_vote >= _relay_crack_floor:
                         vote, vsc = 'Crack', crack_vote
-                        runner_up = dirty_vote
+                        runner_up = max(dc_vote, dirty_vote, clean_vote)
                     elif shell == 'dirty' and dirty_vote >= 28.0:
                         vote, vsc = 'Dirty', dirty_vote
-                        runner_up = crack_vote
+                        runner_up = max(dc_vote, crack_vote, clean_vote)
                     elif shell == 'clean' and clean_vote >= _relay_conf_floor:
                         vote, vsc = 'Clean', clean_vote
-                        runner_up = max(dirty_vote, crack_vote)
+                        runner_up = max(dc_vote, dirty_vote, crack_vote)
                     else:
+                        if dc_vote < _relay_crack_floor:
+                            dc_vote = 0.0
                         if crack_vote < _relay_crack_floor:
                             crack_vote = 0.0
                         picks = [
+                            ('Dirty-Crack', dc_vote),
                             ('Dirty', dirty_vote),
                             ('Clean', clean_vote),
                             ('Crack', crack_vote),
@@ -5997,8 +6068,8 @@ def _scan_egg(
                         runner_up = picks[1][1]
                         if vsc < _relay_conf_floor or (vsc - runner_up) < 2.0:
                             vote = ''
-                    fast_floor = max(38.0, _relay_crack_floor) if vote == 'Crack' else 38.0
-                    min_gap = 6.0
+                    fast_floor = max(55.0, _relay_crack_floor) if vote in ('Crack', 'Dirty-Crack') else 55.0
+                    min_gap = 8.0
                 else:
                     if crack_vote < max(float(CRACK_SCORE_MIN), 55.0) or (
                         crack_vote < clean_vote + float(DEFECT_MARGIN)
@@ -6017,28 +6088,42 @@ def _scan_egg(
                     if vsc < 22.0 or (vsc - runner_up) < (2.0 if vote != 'Crack' else min_gap):
                         vote = ''  # unclear frame — abstain
                     fast_floor = 40.0 if vote != 'Crack' else max(55.0, float(CRACK_SCORE_MIN))
-                if vote == 'Dirty':
+                if vote == 'Dirty-Crack':
+                    _scan['dirty_crack_n'] = int(_scan.get('dirty_crack_n') or 0) + 1
+                elif vote == 'Dirty':
                     _scan['dirty_n'] = int(_scan['dirty_n']) + 1
                 elif vote == 'Crack':
                     _scan['crack_n'] = int(_scan['crack_n']) + 1
                 elif vote == 'Clean':
                     _scan['good_n'] = int(_scan['good_n']) + 1
                     _scan['good'] = max(float(_scan['good']), clean_sc)
-                # Fast lock: clear TFLite winner — don't wait full 5s then Empty.
+                # Respect SCAN_EARLY_SEC (5.0s) so every egg completes the full
+                # 5-second scan before locking and displaying the result.
+                vote_hits = (
+                    int(_scan.get('dirty_crack_n') or 0) if vote == 'Dirty-Crack'
+                    else int(_scan.get('crack_n') or 0) if vote == 'Crack'
+                    else int(_scan.get('dirty_n') or 0) if vote == 'Dirty'
+                    else int(_scan.get('good_n') or 0) if vote == 'Clean'
+                    else 0
+                )
+                fast_confirmed = vote_hits >= 2 or vsc >= 78.0
                 if (
                     vote
+                    and (now - _scan['start']) >= float(SCAN_EARLY_SEC)
+                    and fast_confirmed
                     and vsc >= fast_floor
                     and (vsc - runner_up) >= min_gap
                     and not _scan.get('decided')
                 ):
                     label_map = {
+                        'Dirty-Crack': 'Dirty-Crack Egg',
                         'Crack': 'Crack Egg',
                         'Dirty': 'Dirty Egg',
                         'Clean': 'Clean Egg',
                     }
                     lock_lab = label_map[vote]
                     print(
-                        f'[scan] FAST {vote} {vsc:.0f}% (relay verdict)',
+                        f'[scan] FAST {vote} {vsc:.0f}% after {now - _scan["start"]:.1f}s (relay verdict)',
                         flush=True,
                     )
                     _scan['decided'] = lock_lab
@@ -6498,10 +6583,11 @@ def _discover_cam_async() -> None:
         try:
             import socket
             me = ''
-            # Prefer FTTx extender LAN (192.168.11.x), then other routes.
+            # Prefer active Wi-Fi hotspot LAN (192.168.43.x) / default route, then extender.
             for dest in (
-                ('192.168.11.1', 80),
+                ('192.168.43.1', 80),
                 ('8.8.8.8', 80),
+                ('192.168.11.1', 80),
                 ('192.168.8.1', 80),
             ):
                 probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -6515,7 +6601,7 @@ def _discover_cam_async() -> None:
                 finally:
                     probe.close()
             if not me or me.startswith('127.'):
-                me = '192.168.11.212'
+                me = '192.168.43.179'
             parts = me.split('.')
             if len(parts) != 4:
                 return
@@ -6584,6 +6670,8 @@ def _camera_label(label: str) -> str:
         return ''
     if 'scan' in s or 'glare' in s:
         return 'SCAN'
+    if ('dirty' in s and 'crack' in s) or 'dirty-crack' in s or 'dirty_crack' in s:
+        return 'Dirty-Crack'
     if 'dirty' in s or 'soil' in s or 'stain' in s:
         return 'Dirty'
     # Must check "no crack" BEFORE "crack" — "No Crack Egg" contains the word crack.
@@ -6637,13 +6725,14 @@ def _overlay_live(
     COLOR_CLEAN = (139, 14, 139)
     COLOR_DIRTY = (65, 104, 136)
     COLOR_CRACK = (223, 225, 0)
+    COLOR_DIRTY_CRACK = (176, 206, 232)
     COLOR_SCAN = (80, 220, 255)
 
     title = _camera_label(label)
     low_label = (label or '').strip().lower()
     if 'no result' in low_label or low_label in ('empty model', 'empty'):
         title = 'NO_RESULT'
-    elif title not in ('Clean', 'Crack', 'Dirty', 'SCAN'):
+    elif title not in ('Clean', 'Crack', 'Dirty', 'Dirty-Crack', 'SCAN'):
         title = 'SCAN' if track_id > 0 else (title or 'SCAN')
     if 'scan' in low_label and title != 'NO_RESULT':
         title = 'SCAN'
@@ -6663,6 +6752,7 @@ def _overlay_live(
             'Clean': ('No Crack Egg', 'clean', 'good'),
             'Dirty': ('Dirty Egg', 'dirty'),
             'Crack': ('Crack Egg', 'crack'),
+            'Dirty-Crack': ('_dbg_dirty_crack_raw', 'dirty-crack'),
         }
         for k in key_map.get(title, ()):
             v = float(scores.get(k) or 0.0)
@@ -6672,44 +6762,63 @@ def _overlay_live(
     if 0 < pct <= 1.0:
         pct *= 100.0
 
-    def _tag_at(tag: str, color, text_bgr=(20, 20, 20)) -> None:
+    def _tag_at(tx1: int, ty_top: int, tag: str, color, text_bgr=(255, 255, 255)) -> None:
         tw = max(72, len(tag) * 10)
         th = 22
         # Prefer above the box; if clipped, draw just inside the top edge.
-        ty1 = y1 - th - 2
+        ty1 = ty_top - th - 2
         if ty1 < 0:
-            ty1 = min(h - th - 1, y1 + 4)
+            ty1 = min(h - th - 1, ty_top + 4)
         ty1 = max(0, ty1)
-        cv2.rectangle(vis, (x1, ty1), (min(w - 1, x1 + tw), ty1 + th), color, -1)
+        cv2.rectangle(vis, (tx1, ty1), (min(w - 1, tx1 + tw), ty1 + th), color, -1)
         cv2.putText(
-            vis, tag, (x1 + 4, ty1 + 16),
+            vis, tag, (tx1 + 4, ty1 + 16),
             cv2.FONT_HERSHEY_SIMPLEX, 0.55, text_bgr, 1, cv2.LINE_AA,
         )
 
-    if title == 'SCAN':
-        # Mid-scan: yellow tracker + visible "Scanning" tag (never a blank oval).
-        _draw_tracker(vis, (x1, y1, x2, y2), COLOR_SCAN)
-        _tag_at('Scanning', COLOR_SCAN, (20, 20, 20))
-        ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-        return buf.tobytes() if ok else b''
+    # Model-only box overlay synced to exact scan state:
+    # - During 5s SCAN (title == 'SCAN'): show "Scanning" on the model's detected egg box
+    #   so the user sees instant lock without flashing premature/conflicting class labels.
+    # - The exact moment the 5s scan finishes (title in Clean/Dirty/Crack/Dirty-Crack):
+    #   show the exact committed result + confidence on the model's full egg box.
+    class_colors = {
+        'clean': COLOR_CLEAN,
+        'dirty': COLOR_DIRTY,
+        'crack': COLOR_CRACK,
+        'dirty-crack': COLOR_DIRTY_CRACK,
+    }
+    with _relay_det_lock:
+        relay_dets = list(_relay_last_dets or [])
+        relay_age = time.monotonic() - float(_relay_last_at or 0.0)
 
-    if title == 'NO_RESULT':
-        COLOR_MISS = (60, 60, 220)  # red-ish BGR
-        _draw_tracker(vis, (x1, y1, x2, y2), COLOR_MISS)
-        _tag_at('No Result', COLOR_MISS, (255, 255, 255))
-        ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-        return buf.tobytes() if ok else b''
+    model_box = None
+    if relay_age <= 2.5 and relay_dets:
+        top_det = max(relay_dets, key=lambda d: float(d.get('confidence') or 0.0))
+        dbox = top_det.get('box')
+        if dbox and len(dbox) >= 4:
+            dx1 = int(max(0, min(w - 2, round(float(dbox[0]) * scale))))
+            dy1 = int(max(0, min(h - 2, round(float(dbox[1]) * scale))))
+            dx2 = int(max(dx1 + 2, min(w - 1, round(float(dbox[2]) * scale))))
+            dy2 = int(max(dy1 + 2, min(h - 1, round(float(dbox[3]) * scale))))
+            model_box = (dx1, dy1, dx2, dy2)
 
-    color = {
-        'Clean': COLOR_CLEAN,
-        'Dirty': COLOR_DIRTY,
-        'Crack': COLOR_CRACK,
-    }.get(title, COLOR_SCAN)
+    bx1, by1, bx2, by2 = model_box if model_box is not None else (x1, y1, x2, y2)
 
-    # Roboflow rectangle + class tag.
-    cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
-    tag = f'{title} {pct:.0f}%' if pct > 0.5 else title
-    _tag_at(tag, color, (255, 255, 255))
+    if title == 'SCAN' and model_box is not None:
+        cv2.rectangle(vis, (bx1, by1), (bx2, by2), COLOR_SCAN, 2, cv2.LINE_AA)
+        _tag_at(bx1, by1, 'Scanning...', COLOR_SCAN, (20, 20, 20))
+    elif title in ('Clean', 'Dirty', 'Crack', 'Dirty-Crack'):
+        color = {
+            'Clean': COLOR_CLEAN,
+            'Dirty': COLOR_DIRTY,
+            'Crack': COLOR_CRACK,
+            'Dirty-Crack': COLOR_DIRTY_CRACK,
+        }[title]
+        txt_col = (20, 20, 20) if title == 'Dirty-Crack' else (255, 255, 255)
+        cv2.rectangle(vis, (bx1, by1), (bx2, by2), color, 2, cv2.LINE_AA)
+        tag = f'{title} {pct:.0f}%' if pct > 0.5 else title
+        _tag_at(bx1, by1, tag, color, txt_col)
+
     ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
     return buf.tobytes() if ok else b''
 
@@ -6867,10 +6976,10 @@ def _save_detection_snapshot(
         SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime('%Y%m%d-%H%M%S')
         rid_short = (record_id or '')[:8] or 'norid'
-        safe_cls = ''.join(ch for ch in cls if ch.isalnum()) or 'SCAN'
-        # Evidence = graded egg only (Clean/Crack/Dirty + real record id).
+        safe_cls = ''.join(ch for ch in cls if (ch.isalnum() or ch == '-')) or 'SCAN'
+        # Evidence = graded egg only (Clean/Crack/Dirty/Dirty-Crack + real record id).
         # SCAN / norid stills are preview-only — not proof records.
-        is_grade = cls in ('Clean', 'Crack', 'Dirty')
+        is_grade = cls in ('Clean', 'Crack', 'Dirty', 'Dirty-Crack')
         has_record = bool(record_id) and rid_short != 'norid'
         keep_evidence = bool(persist and reason == 'evidence' and is_grade and has_record)
         if keep_evidence:
@@ -6978,6 +7087,15 @@ def _capture_egg_evidence(
         _snapshot_evidence_tid = tid
     frame = None
     use_box = box
+    # Prefer the trained model's full whole-egg box so evidence never clips the egg edge.
+    with _relay_det_lock:
+        if _relay_last_dets:
+            top_det = max(
+                _relay_last_dets,
+                key=lambda d: float(d.get('confidence') or 0.0),
+            )
+            if top_det.get('box') and len(top_det['box']) >= 4:
+                use_box = tuple(float(v) for v in top_det['box'][:4])
     use_label = label
     use_conf = float(confidence or 0.0)
     use_tid = tid
@@ -7543,6 +7661,8 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
                     low = 'crack'
             if 'no result' in low:
                 picked, shown = 'No Result', 'No Result'
+            elif ('dirty' in low and 'crack' in low) or 'dirty-crack' in low or 'dirty_crack' in low:
+                picked, shown = 'Dirty-Crack Egg', 'Dirty-Crack Egg'
             elif 'dirty' in low:
                 picked, shown = 'Dirty Egg', 'Dirty Egg'
             elif 'crack' in low and 'no crack' not in low:
@@ -7579,7 +7699,7 @@ def _ingest_jpeg(data: bytes) -> tuple[str, float, bool, bool, str, float]:
             if use_relay_live:
                 verdict = _relay_verdict()
                 relay_label = str((verdict or {}).get('label') or '').lower()
-                if relay_label in ('clean', 'crack', 'dirty'):
+                if relay_label in ('clean', 'crack', 'dirty', 'dirty-crack'):
                     # Same verdict the relay sent for this frame — HUD, SCAN and
                     # grade can no longer disagree about the same egg.
                     shell = relay_label
@@ -7998,12 +8118,13 @@ def _consume_cam_mjpeg_once(jpg_url: str) -> int:
                 return 0
             buf = bytearray()
             last_frame_at = time.monotonic()
-            for chunk in resp.iter_content(chunk_size=16384):
+            for chunk in resp.iter_content(chunk_size=65536):
                 if not chunk:
                     if time.monotonic() - last_frame_at > 4.0:
                         break
                     continue
                 buf.extend(chunk)
+                latest_jpg = None
                 while True:
                     # Prefer Content-Length from ESP32 STREAM_P header when present:
                     cl_idx = buf.find(b'Content-Length:')
@@ -8030,16 +8151,7 @@ def _consume_cam_mjpeg_once(jpg_url: str) -> int:
                             if soi >= 0:
                                 jpg = jpg[soi:]
                         if len(jpg) >= 200 and jpg[:2] == b'\xff\xd8':
-                            _store_live_jpeg(jpg)
-                            now = time.monotonic()
-                            _cam_lan_ok_at = now
-                            last_frame_at = now
-                            frames += 1
-                            if frames == 1 or frames % 100 == 0:
-                                print(
-                                    f'[mjpeg-lan] streaming {mjpeg_url} frame={frames} bytes={len(jpg)}',
-                                    flush=True,
-                                )
+                            latest_jpg = jpg
                         continue
                     # Fallback SOI..EOI framing if boundary lacks Content-Length:
                     soi = buf.find(b'\xff\xd8')
@@ -8057,11 +8169,20 @@ def _consume_cam_mjpeg_once(jpg_url: str) -> int:
                     jpg = bytes(buf[: eoi + 2])
                     del buf[: eoi + 2]
                     if len(jpg) >= 200:
-                        _store_live_jpeg(jpg)
-                        now = time.monotonic()
-                        _cam_lan_ok_at = now
-                        last_frame_at = now
-                        frames += 1
+                        latest_jpg = jpg
+                # Drop any stale intermediate frames that arrived in the same burst;
+                # only process and publish the newest frame so latency stays near zero.
+                if latest_jpg is not None:
+                    _store_live_jpeg(latest_jpg)
+                    now = time.monotonic()
+                    _cam_lan_ok_at = now
+                    last_frame_at = now
+                    frames += 1
+                    if frames == 1 or frames % 100 == 0:
+                        print(
+                            f'[mjpeg-lan] streaming {mjpeg_url} frame={frames} bytes={len(latest_jpg)}',
+                            flush=True,
+                        )
     except Exception:
         pass
     finally:
@@ -8514,32 +8635,34 @@ def _apply_live_zoom_bgr(frame):
     h, w = frame.shape[:2]
     if h < 40 or w < 40:
         return frame
+    # Light edge-preserving unsharp mask to counter soft-JPEG / close-range lens blur.
+    def _sharpen(img):
+        blur = cv2.GaussianBlur(img, (0, 0), 1.0)
+        return cv2.addWeighted(img, 1.35, blur, -0.35, 0)
+
     if pct > 100.0:
-        # Zoom in: keep center (100/pct) of the frame, scale back to full size.
+        # Zoom in: keep center (100/pct) of the frame, scale back cleanly.
         keep = 100.0 / pct
         cw = max(16, int(round(w * keep)))
         ch = max(16, int(round(h * keep)))
         x1 = max(0, (w - cw) // 2)
         y1 = max(0, (h - ch) // 2)
         crop = frame[y1:y1 + ch, x1:x1 + cw]
-        return cv2.resize(crop, (w, h), interpolation=cv2.INTER_LINEAR)
-    # Zoom out: draw full frame at pct% size, pad edges.
+        return _sharpen(cv2.resize(crop, (w, h), interpolation=cv2.INTER_CUBIC))
+    # Zoom out: render onto at least a 640px-wide canvas so 70% never downscales
+    # a 320x240 GC2145 frame down to blurry 224x168.
     scale = pct / 100.0
-    nw = max(16, int(round(w * scale)))
-    nh = max(16, int(round(h * scale)))
-    small = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
-    try:
-        pad_color = (
-            int(np.median(frame[:, 0, 0])),
-            int(np.median(frame[:, 0, 1])),
-            int(np.median(frame[:, 0, 2])),
-        )
-    except Exception:
-        pad_color = (24, 20, 18)
-    out = np.full_like(frame, pad_color)
-    x0 = (w - nw) // 2
-    y0 = (h - nh) // 2
-    out[y0:y0 + nh, x0:x0 + nw] = small
+    out_w = max(w, 640)
+    out_h = max(h, int(round(h * (out_w / float(w)))))
+    nw = max(16, int(round(out_w * scale)))
+    nh = max(16, int(round(out_h * scale)))
+    interp = cv2.INTER_LINEAR if nw >= w else cv2.INTER_AREA
+    placed = _sharpen(cv2.resize(frame, (nw, nh), interpolation=interp))
+    # Constant dark border color so the 70% padded frame edges never blink/flash.
+    out = np.full((out_h, out_w, 3), (18, 15, 13), dtype=np.uint8)
+    x0 = (out_w - nw) // 2
+    y0 = (out_h - nh) // 2
+    out[y0:y0 + nh, x0:x0 + nw] = placed
     return out
 
 
@@ -8559,60 +8682,15 @@ def _maybe_zoom_jpeg(jpg: bytes) -> bytes:
         zoomed = _apply_live_zoom_bgr(fr)
         if zoomed is None or zoomed is fr:
             return jpg
-        ok, buf = cv2.imencode('.jpg', zoomed, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        ok, buf = cv2.imencode('.jpg', zoomed, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
         return buf.tobytes() if ok else jpg
     except Exception:
         return jpg
 
 
 def _follow_egg_view_bgr(frame, box):
-    """Digital pan/zoom so the moving egg stays near the center of Live view.
-
-    Returns (view_bgr, box_in_view). Detect still uses the uncropped frame.
-    """
-    if frame is None or getattr(frame, 'size', 0) == 0 or box is None:
-        return frame, box
-    try:
-        h, w = frame.shape[:2]
-        if h < 40 or w < 40:
-            return frame, box
-        cx, cy = _box_center(box)
-        with _track_lock:
-            vx = float(_track.get('vx') or 0.0)
-            vy = float(_track.get('vy') or 0.0)
-        speed = (vx * vx + vy * vy) ** 0.5
-        lead = float(LIVE_FOLLOW_LEAD)
-        if speed >= 5.0:
-            lead += 0.75
-        cx += vx * lead
-        cy += vy * lead
-        keep = float(LIVE_FOLLOW_KEEP)
-        # Never dig into a heavy crop — that upscales mush and feels laggy.
-        if keep >= 0.98:
-            return frame, box
-        cw = max(64, int(round(w * keep)))
-        ch = max(64, int(round(h * keep)))
-        cw = min(cw, w)
-        ch = min(ch, h)
-        x1 = int(round(cx - cw / 2.0))
-        y1 = int(round(cy - ch / 2.0))
-        x1 = max(0, min(w - cw, x1))
-        y1 = max(0, min(h - ch, y1))
-        crop = frame[y1:y1 + ch, x1:x1 + cw]
-        if crop is None or getattr(crop, 'size', 0) == 0:
-            return frame, box
-        view = cv2.resize(crop, (w, h), interpolation=cv2.INTER_LINEAR)
-        sx = w / float(cw)
-        sy = h / float(ch)
-        mapped = (
-            (float(box[0]) - x1) * sx,
-            (float(box[1]) - y1) * sy,
-            (float(box[2]) - x1) * sx,
-            (float(box[3]) - y1) * sy,
-        )
-        return view, mapped
-    except Exception:
-        return frame, box
+    """Disabled digital pan/zoom so the camera stays 100% steady during detection."""
+    return frame, box
 
 
 def _live_follow_box():
@@ -8646,28 +8724,75 @@ def _motion_follow_jpeg(jpg: bytes) -> bytes:
             label = str(_hud_label or '') or 'Scanning'
             conf = float(_hud_conf or 0.0)
             tid = int(_hud_id or 0)
-        # Light oval only — full overlay decode path was a major Live lag source.
+        # Model-only box overlay: never draw circle/oval or non-model SCAN/NO_RESULT trackers.
         try:
-            x1, y1, x2, y2 = [int(round(v)) for v in mapped]
-            cx = (x1 + x2) // 2
-            cy = (y1 + y2) // 2
-            rx = max(8, int(round((x2 - x1) * 0.46)))
-            ry = max(8, int(round((y2 - y1) * 0.46)))
+            vh, vw = view.shape[:2]
+            x1 = max(0, min(vw - 2, int(round(float(mapped[0])))))
+            y1 = max(0, min(vh - 2, int(round(float(mapped[1])))))
+            x2 = max(x1 + 2, min(vw - 1, int(round(float(mapped[2])))))
+            y2 = max(y1 + 2, min(vh - 1, int(round(float(mapped[3])))))
+            title = _camera_label(label) or ''
             low_lab = label.lower()
-            if 'crack' in low_lab:
-                oval_col = (0, 80, 255)
-            elif 'dirty' in low_lab:
-                oval_col = (0, 175, 255)
-            elif 'scan' in low_lab:
-                oval_col = (40, 220, 255)
-            else:
-                oval_col = (0, 220, 80)
-            cv2.ellipse(view, (cx, cy), (rx, ry), 0, 0, 360, oval_col, 2, cv2.LINE_AA)
-            if label:
-                tag = f'{label[:18]} {conf:.0f}%' if conf >= 1.0 else label[:18]
+            if 'no result' in low_lab or low_lab in ('empty model', 'empty') or 'scan' in low_lab:
+                title = ''
+            class_colors = {
+                'clean': (139, 14, 139),
+                'dirty': (65, 104, 136),
+                'crack': (223, 225, 0),
+            }
+            class_titles = {'clean': 'Clean', 'dirty': 'Dirty', 'crack': 'Crack'}
+            with _relay_det_lock:
+                relay_dets = list(_relay_last_dets or [])
+                relay_age = time.monotonic() - float(_relay_last_at or 0.0)
+            drawn_model = False
+            if relay_age <= 2.5 and relay_dets:
+                best_by_cls: dict[str, dict] = {}
+                for d in relay_dets:
+                    lab = str(d.get('label') or '').lower()
+                    if lab not in class_colors:
+                        continue
+                    dbox = d.get('box')
+                    if not dbox or len(dbox) < 4:
+                        continue
+                    prev = best_by_cls.get(lab)
+                    if prev is None or float(d.get('confidence') or 0.0) >= float(prev.get('confidence') or 0.0):
+                        best_by_cls[lab] = d
+                for lab, d in best_by_cls.items():
+                    dbox = d['box']
+                    dx1 = max(0, min(vw - 2, int(round(float(dbox[0])))))
+                    dy1 = max(0, min(vh - 2, int(round(float(dbox[1])))))
+                    dx2 = max(dx1 + 2, min(vw - 1, int(round(float(dbox[2])))))
+                    dy2 = max(dy1 + 2, min(vh - 1, int(round(float(dbox[3])))))
+                    dconf = float(d.get('confidence') or 0.0)
+                    if 0 < dconf <= 1.0:
+                        dconf *= 100.0
+                    col = class_colors[lab]
+                    cv2.rectangle(view, (dx1, dy1), (dx2, dy2), col, 2, cv2.LINE_AA)
+                    tag = f'{class_titles[lab]} {dconf:.0f}%' if dconf > 0.5 else class_titles[lab]
+                    tw = max(72, len(tag) * 10)
+                    th = 22
+                    ty1 = max(0, (dy1 - th - 2) if (dy1 - th - 2) >= 0 else min(vh - th - 1, dy1 + 4))
+                    cv2.rectangle(view, (dx1, ty1), (min(vw - 1, dx1 + tw), ty1 + th), col, -1)
+                    cv2.putText(
+                        view, tag, (dx1 + 4, ty1 + 16),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA,
+                    )
+                    drawn_model = True
+            if not drawn_model and title in ('Clean', 'Dirty', 'Crack'):
+                col = {
+                    'Clean': (139, 14, 139),
+                    'Dirty': (65, 104, 136),
+                    'Crack': (223, 225, 0),
+                }[title]
+                cv2.rectangle(view, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
+                tag = f'{title} {conf:.0f}%' if conf >= 1.0 else title
+                tw = max(72, len(tag) * 10)
+                th = 22
+                ty1 = max(0, (y1 - th - 2) if (y1 - th - 2) >= 0 else min(vh - th - 1, y1 + 4))
+                cv2.rectangle(view, (x1, ty1), (min(vw - 1, x1 + tw), ty1 + th), col, -1)
                 cv2.putText(
-                    view, tag, (max(8, cx - 44), max(24, cy - ry - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, oval_col, 2, cv2.LINE_AA,
+                    view, tag, (x1 + 4, ty1 + 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA,
                 )
         except Exception:
             pass
@@ -9072,19 +9197,18 @@ def _set_live_hud(box, label: str, conf: float, track_id: int = 0) -> None:
 
 
 def _hud_coast_box(box):
-    """Advance last track box by velocity so conveyor motion stays locked."""
+    """Advance last track box gently by velocity without overshooting the egg."""
     if box is None:
         return None
     with _track_lock:
         vx = float(_track.get('vx') or 0.0)
         vy = float(_track.get('vy') or 0.0)
     speed = (vx * vx + vy * vy) ** 0.5
-    # Rolling eggs need more lead or the oval trails behind.
-    lead = float(LIVE_FOLLOW_LEAD)
-    if speed >= 5.0:
-        lead += 1.5
-    elif speed >= 2.5:
-        lead += 0.75
+    if speed < 1.5:
+        return tuple(float(v) for v in box)
+    lead = min(1.2, max(0.0, float(LIVE_FOLLOW_LEAD)))
+    if speed >= 6.0:
+        lead = min(1.8, lead + 0.5)
     return (
         float(box[0]) + vx * lead,
         float(box[1]) + vy * lead,
@@ -9295,20 +9419,11 @@ LIVE_PURPLE_SUPPRESS = os.environ.get('LIVE_PURPLE_SUPPRESS', '1').strip().lower
 )
 
 
-def _clean_shadow_purple_jpeg(jpg: bytes) -> bytes:
-    """Suppress OV5640 dark-shadow magenta noise & left-edge purple lens flare.
-
-    Surgical: only neutralizes dark shadow pixels (<130) where BOTH R > G and B > G
-    (purple/magenta). White eggshells and brown/yellow dirt (B < G) are untouched.
-    Runs once synchronously in _store_live_jpeg so Live and AI stay 100% in sync (no blink).
-    """
-    if not LIVE_PURPLE_SUPPRESS or not jpg:
-        return jpg
+def _clean_shadow_purple_bgr(bgr):
+    """Neutralize dark shadow purple/magenta pixels in-place on a BGR array."""
+    if not LIVE_PURPLE_SUPPRESS or bgr is None or getattr(bgr, 'size', 0) == 0:
+        return bgr
     try:
-        arr = np.frombuffer(jpg, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None or getattr(bgr, 'size', 0) == 0:
-            return jpg
         b = bgr[:, :, 0].astype(np.int16)
         g = bgr[:, :, 1].astype(np.int16)
         r = bgr[:, :, 2].astype(np.int16)
@@ -9316,71 +9431,72 @@ def _clean_shadow_purple_jpeg(jpg: bytes) -> bytes:
         r_ex = np.maximum(0, r - g)
         b_ex = np.maximum(0, b - g)
         purple_ex = np.minimum(r_ex, b_ex)
-        # Fast exit if no dark purple pixels exist.
-        mask = (max_c < 130) & (purple_ex > 2)
-        if not np.any(mask):
-            return jpg
-        # Integer-scaled weight [0..256]: full below 85, ramps smoothly to 0 at 130.
+        if not np.any((max_c < 130) & (purple_ex > 2)):
+            return bgr
         w_dark = np.clip((130 - max_c) * 256 // 45, 0, 256)
         m_str = np.clip((purple_ex - 2) * 256 // 10, 0, 256)
         w = (w_dark * m_str) >> 8
         r_new = r - ((r_ex * w) >> 8)
         b_new = b - ((b_ex * w) >> 8)
-        # Also pull down strong optical left-edge purple flare lift (>6) back to black.
         flare = (np.clip((purple_ex - 6) * 7 // 5, 0, 48) * w_dark) >> 8
-        g_new = np.maximum(0, g - flare)
-        r_new = np.maximum(0, r_new - flare)
-        b_new = np.maximum(0, b_new - flare)
         out = np.empty_like(bgr)
-        out[:, :, 0] = b_new.astype(np.uint8)
-        out[:, :, 1] = g_new.astype(np.uint8)
-        out[:, :, 2] = r_new.astype(np.uint8)
-        ok, buf = cv2.imencode('.jpg', out, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        return buf.tobytes() if ok else jpg
+        out[:, :, 0] = np.maximum(0, b_new - flare).astype(np.uint8)
+        out[:, :, 1] = np.maximum(0, g - flare).astype(np.uint8)
+        out[:, :, 2] = np.maximum(0, r_new - flare).astype(np.uint8)
+        return out
     except Exception:
-        return jpg
+        return bgr
 
 
-def _enhance_gc2145_real_shell(jpg: bytes) -> bytes:
-    """Fast (<1ms) laptop-side clarity + cyan-tint fix for M21-45 (GC2145) only.
+def _process_live_jpeg(jpg: bytes) -> bytes:
+    """Single-pass decode -> purple/cyan fix -> zoom/sharpen -> fast encode.
 
-    OV5640 / OV2640 bypass this completely. Keeps real shell color natural while
-    making cracks, dents, and dirt spots crisper with zero ESP32 lag.
+    Replaces 3 separate JPEG decode+re-encode passes (and slow IMWRITE_JPEG_OPTIMIZE)
+    to eliminate per-frame backend lag while keeping Live + AI 100% identical.
     """
+    if not jpg or len(jpg) < 200 or jpg[:2] != b'\xff\xd8':
+        return jpg
     try:
-        sname = str(_cam_sensor_info.get('name') or '').upper()
-        spid = str(_cam_sensor_info.get('pid') or '').lower().replace('0x', '')
-        if ('GC2145' not in sname) and (spid != '2145'):
+        zoom_pct = float(LIVE_ZOOM_PCT)
+    except (TypeError, ValueError):
+        zoom_pct = 100.0
+    need_zoom = abs(zoom_pct - 100.0) >= 0.5
+    sname = str(_cam_sensor_info.get('name') or '').upper()
+    spid = str(_cam_sensor_info.get('pid') or '').lower().replace('0x', '')
+    is_gc2145 = ('GC2145' in sname) or (spid == '2145')
+    if not need_zoom and not LIVE_PURPLE_SUPPRESS and not is_gc2145:
+        return jpg
+    try:
+        img = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None or getattr(img, 'size', 0) == 0:
             return jpg
-        arr = np.frombuffer(jpg, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None or img.size == 0:
-            return jpg
-        # 1) Very gentle cyan-cast attenuation only (tightly clamped so brown/dirty shells keep true color).
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        bright_mask = gray >= max(90, int(np.percentile(gray, 84)))
-        if int(np.count_nonzero(bright_mask)) >= 80:
-            f = img.astype(np.float32)
-            b_m = float(np.mean(f[:, :, 0][bright_mask]))
-            g_m = float(np.mean(f[:, :, 1][bright_mask]))
-            r_m = float(np.mean(f[:, :, 2][bright_mask]))
-            tgt = (b_m + g_m + r_m) / 3.0
-            if tgt > 35.0 and (b_m > r_m * 1.06 or g_m > r_m * 1.06):
-                gb = max(0.90, min(1.06, tgt / max(b_m, 1.0)))
-                gg = max(0.92, min(1.05, tgt / max(g_m, 1.0)))
-                gr = max(0.96, min(1.12, tgt / max(r_m, 1.0)))
-                f[:, :, 0] *= gb
-                f[:, :, 1] *= gg
-                f[:, :, 2] *= gr
-                img = np.clip(f, 0, 255).astype(np.uint8)
-        # 2) Subtle unsharp pass (1.18x) — clarifies real cracks without creating false-crack ringing.
-        blur = cv2.GaussianBlur(img, (0, 0), 1.0)
-        sharp = cv2.addWeighted(img, 1.18, blur, -0.18, 0)
-        ok, out = cv2.imencode(
-            '.jpg',
-            sharp,
-            [int(cv2.IMWRITE_JPEG_QUALITY), 85, int(cv2.IMWRITE_JPEG_OPTIMIZE), 1],
-        )
+        # Run color fixes on the smaller raw frame BEFORE 640x480 padding (up to 4x faster).
+        if LIVE_PURPLE_SUPPRESS:
+            img = _clean_shadow_purple_bgr(img)
+        if is_gc2145:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            bright_mask = gray >= max(90, int(np.percentile(gray, 84)))
+            if int(np.count_nonzero(bright_mask)) >= 80:
+                b_m = float(np.mean(img[:, :, 0][bright_mask]))
+                g_m = float(np.mean(img[:, :, 1][bright_mask]))
+                r_m = float(np.mean(img[:, :, 2][bright_mask]))
+                tgt = (b_m + g_m + r_m) / 3.0
+                if tgt > 35.0 and (b_m > r_m * 1.06 or g_m > r_m * 1.06):
+                    gb = max(0.90, min(1.06, tgt / max(b_m, 1.0)))
+                    gg = max(0.92, min(1.05, tgt / max(g_m, 1.0)))
+                    gr = max(0.96, min(1.12, tgt / max(r_m, 1.0)))
+                    f = img.astype(np.float32)
+                    f[:, :, 0] *= gb
+                    f[:, :, 1] *= gg
+                    f[:, :, 2] *= gr
+                    img = np.clip(f, 0, 255).astype(np.uint8)
+        if need_zoom:
+            # _apply_live_zoom_bgr already applies a single light unsharp pass.
+            img = _apply_live_zoom_bgr(img)
+        elif is_gc2145:
+            blur = cv2.GaussianBlur(img, (0, 0), 1.0)
+            img = cv2.addWeighted(img, 1.18, blur, -0.18, 0)
+        ok, out = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if ok:
             return out.tobytes()
     except Exception:
@@ -9398,10 +9514,8 @@ def _store_live_jpeg(jpg: bytes) -> None:
     _sane_tick += 1
     if not _jpeg_frame_sane(jpg, deep=False):
         return
-    # Mild digital zoom-out/in so Live + detect share the same FOV.
-    jpg = _maybe_zoom_jpeg(jpg)
-    jpg = _clean_shadow_purple_jpeg(jpg)
-    jpg = _enhance_gc2145_real_shell(jpg)
+    # Single-pass zoom + color fix so Live and AI stay in sync with minimal latency.
+    jpg = _process_live_jpeg(jpg)
     _last_raw_glare = 0.0
     now = time.monotonic()
     with _frame_cond:
@@ -10562,20 +10676,22 @@ def _paint_track(preview: bytes, box, src_wh, title: str, track_id: int) -> byte
         float(box[2]) * sx, float(box[3]) * sy,
     )
     low = (title or '').lower().strip()
-    color = (80, 220, 255)
-    name = 'EGG'
     if 'dirty' in low:
         name, color = 'DIRTY', (40, 180, 255)
     elif 'clean' in low or 'no crack' in low:
         name, color = 'CLEAN', (70, 220, 90)
     elif 'crack' in low:
         name, color = 'CRACK', (40, 40, 245)
-    elif low in ('scanning', 'egg', 'empty model', 'empty'):
-        name = 'DETECT'
-    _draw_tracker(vis, scaled, color)
-    x1, y1 = int(scaled[0]), int(scaled[1])
+    else:
+        # No non-model tracker circle/box on preview.
+        return preview
+    rx1 = max(0, min(pw - 2, int(round(scaled[0]))))
+    ry1 = max(0, min(ph - 2, int(round(scaled[1]))))
+    rx2 = max(rx1 + 2, min(pw - 1, int(round(scaled[2]))))
+    ry2 = max(ry1 + 2, min(ph - 1, int(round(scaled[3]))))
+    cv2.rectangle(vis, (rx1, ry1), (rx2, ry2), color, 2, cv2.LINE_AA)
     cv2.putText(
-        vis, name, (max(4, x1), max(18, y1 - 6)),
+        vis, name, (max(4, rx1), max(18, ry1 - 6)),
         cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA,
     )
     ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
@@ -11074,6 +11190,8 @@ def _normalize_stream_snap_label(raw: str | None) -> str:
     label = str(raw or 'unlabeled').strip().lower()
     if label in ('cracked', 'crack_egg', 'reject'):
         label = 'crack'
+    elif label in ('dirty/crack', 'dirty-crack', 'dirtycrack', 'crack/dirty', 'crack_dirty', 'crack-dirty'):
+        label = 'dirty_crack'
     if label not in STREAM_SNAP_LABELS:
         label = 'unlabeled'
     return label
@@ -11115,15 +11233,31 @@ def _stream_snap_content_id(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _stream_snap_thumb(data: bytes):
+    """Tiny 32x24 grayscale thumbnail to block near-identical burst snaps."""
+    try:
+        arr = np.frombuffer(data, dtype=np.uint8)
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.size == 0:
+            return None
+        return cv2.resize(gray, (32, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
+    except Exception:
+        return None
+
+
+_stream_snap_last_thumb = None
+
+
 def _save_stream_snap(label: str = 'unlabeled', *, force: bool = False) -> dict:
     """Persist a uniquely-named stream JPEG for training.
 
     Roboflow marks duplicates by image *content*, not filename. Rapid snaps
     often reuse the same CAM JPEG until a new frame arrives — reject those
-    unless force=1. Every saved file gets a unique id in the name.
+    unless force=1. Also blocks near-identical burst snaps of an unmoved egg
+    to prevent dataset overfitting.
     """
     global _last_stream_snap, _stream_snap_last_hash, _stream_snap_last_seq
-    global _stream_snap_seq_counter
+    global _stream_snap_seq_counter, _stream_snap_last_thumb
     data, kind, age_ms = _train_view_jpeg()
     if not data or len(data) < 200 or data[:2] != b'\xff\xd8' or kind == 'wait':
         return {
@@ -11137,6 +11271,7 @@ def _save_stream_snap(label: str = 'unlabeled', *, force: bool = False) -> dict:
     content_sha = _stream_snap_content_id(data)
     content_short = content_sha[:12]
     safe_label = _normalize_stream_snap_label(label)
+    thumb = _stream_snap_thumb(data)
 
     with _stream_snap_lock:
         # Exact same JPEG bytes as a previous snap → Roboflow "Duplicate".
@@ -11157,6 +11292,23 @@ def _save_stream_snap(label: str = 'unlabeled', *, force: bool = False) -> dict:
                 'ageMs': int(age_ms),
                 'label': safe_label,
             }
+        # Anti-overfit burst guard: reject near-identical frames of an unmoved egg.
+        if (not force) and thumb is not None and _stream_snap_last_thumb is not None:
+            mad = float(np.mean(np.abs(thumb - _stream_snap_last_thumb)))
+            if mad < 3.5:
+                return {
+                    'ok': False,
+                    'duplicate': True,
+                    'error': (
+                        f'Egg barely moved (diff={mad:.1f}) — rotate or swap '
+                        'the egg before snapping again (prevents overfitting)'
+                    ),
+                    'contentId': content_short,
+                    'frameSeq': frame_seq,
+                    'kind': kind,
+                    'ageMs': int(age_ms),
+                    'label': safe_label,
+                }
         if (not force) and frame_seq > 0 and frame_seq == int(_stream_snap_last_seq or -1):
             return {
                 'ok': False,
@@ -11228,6 +11380,8 @@ def _save_stream_snap(label: str = 'unlabeled', *, force: bool = False) -> dict:
             _stream_snap_hashes.add(content_sha)
         _stream_snap_last_hash = content_sha
         _stream_snap_last_seq = frame_seq
+        if thumb is not None:
+            _stream_snap_last_thumb = thumb
         _last_stream_snap = dict(meta)
     print(
         f'[stream-snap] {safe_label} id={meta["uniqueId"]} '
@@ -11422,6 +11576,10 @@ _TRAIN_SNAP_PAGE_HTML = """<!DOCTYPE html>
     border-color: var(--crack);
     box-shadow: inset 0 0 0 1px var(--crack);
   }
+  .labels button[data-label="dirty_crack"].active {
+    border-color: #f59e0b;
+    box-shadow: inset 0 0 0 1px #f59e0b;
+  }
   .snap {
     width: 100%;
     border: 0;
@@ -11494,10 +11652,11 @@ _TRAIN_SNAP_PAGE_HTML = """<!DOCTYPE html>
         <button type="button" data-label="crack" class="active">Crack</button>
         <button type="button" data-label="clean">Clean</button>
         <button type="button" data-label="dirty">Dirty</button>
+        <button type="button" data-label="dirty_crack">Dirty/Crack</button>
         <button type="button" data-label="unlabeled">Unlabeled</button>
       </div>
       <button type="button" class="snap" id="snapBtn">SNAP STREAM</button>
-      <div class="hint">Hotkeys: <kbd>Space</kbd> or <kbd>S</kbd> snap · <kbd>1</kbd> Crack · <kbd>2</kbd> Clean · <kbd>3</kbd> Dirty · <kbd>0</kbd> Unlabeled</div>
+      <div class="hint">Hotkeys: <kbd>Space</kbd> or <kbd>S</kbd> snap · <kbd>1</kbd> Crack · <kbd>2</kbd> Clean · <kbd>3</kbd> Dirty · <kbd>4</kbd> Dirty/Crack · <kbd>0</kbd> Unlabeled</div>
       <div class="meta" id="status">Waiting for live frame…</div>
       <div class="counts" id="counts"></div>
       <div class="hint">Folder: <code id="dirPath">backend/data/stream_snaps/</code></div>
@@ -11549,8 +11708,9 @@ async function refreshList() {
     const j = await r.json();
     if (j.dir) dirPath.textContent = j.dir;
     const c = j.counts || {};
-    countsEl.innerHTML = ['crack','clean','dirty','unlabeled'].map((k) =>
-      '<span>' + k + ': <b style="color:#f4ece4">' + (c[k] || 0) + '</b></span>'
+    const labelNames = { crack: 'Crack', clean: 'Clean', dirty: 'Dirty', dirty_crack: 'Dirty/Crack', unlabeled: 'Unlabeled' };
+    countsEl.innerHTML = ['crack','clean','dirty','dirty_crack','unlabeled'].map((k) =>
+      '<span>' + (labelNames[k] || k) + ': <b style="color:#f4ece4">' + (c[k] || 0) + '</b></span>'
     ).join('');
     const items = j.items || [];
     if (!items.length) {
@@ -11617,6 +11777,7 @@ window.addEventListener('keydown', (ev) => {
   } else if (ev.key === '1') setLabel('crack');
   else if (ev.key === '2') setLabel('clean');
   else if (ev.key === '3') setLabel('dirty');
+  else if (ev.key === '4') setLabel('dirty_crack');
   else if (ev.key === '0') setLabel('unlabeled');
 });
 
@@ -11659,13 +11820,13 @@ def _pick_live_stream_jpeg(raw: bytes, raw_seq: int, raw_at: float):
     raw_age = (now - float(raw_at or 0.0)) if raw_at else 999.0
     motion_age = (now - motion_at) if motion_at else 999.0
     painted_age = (now - painted_at) if painted_at else 999.0
-    # Fresh painted oval = tracker locked on the egg (no digital zoom crop).
+    # When a model detection overlay is active, keep serving painted frames up to 0.6s
+    # instead of alternating back to un-boxed raw every frame (which caused blinking).
     if (
         has_hud
         and painted
         and painted[:2] == b'\xff\xd8'
-        and painted_age <= 0.14
-        and painted_age <= (raw_age + 0.05)
+        and painted_age <= 0.60
     ):
         return painted, int(painted_seq or raw_seq)
     # In raw pass-through mode, send the untouched high-quality OV5640 JPEG directly
@@ -11771,11 +11932,11 @@ def _live_status_dict() -> dict:
         and raw_ok
     )
     hb_live = _hardware_online()
-    lan_recent = bool(_cam_lan_ok_at and (now - _cam_lan_ok_at) <= 30.0)
+    # Keep banner status strictly in sync with actual live frames (never show "Camera online"
+    # when the Live Camera box is displaying "ESP32-CAM offline").
     cam_online = bool(
         frame_live
         or (has_raw and frame_age <= LIVE_VIEW_HOLD_SEC)
-        or lan_recent
     )
     metrics['connected'] = bool(cam_online)
     egg_now = bool(_egg_in_view)
@@ -11857,7 +12018,7 @@ def _live_status_dict() -> dict:
         'awaitingWeight': awaiting_weight,
         'pendingEggId': pending_id,
         'pipeCamera': pipe_cam,
-        'predictions': _copy_relay_predictions(),
+        'predictions': [] if quality == 'empty' else _copy_relay_predictions(),
         'eggSeen': bool(egg_now or tracking or scanning),
     }
 
@@ -12524,14 +12685,16 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
         def log_message(self, fmt, *args):  # noqa: N802
             return
 
-        def handle_error(self, request, client_address):  # noqa: N802
-            # ESP32 / tunnel often RST mid-read — not an origin fault.
-            err = sys.exc_info()[1]
-            if isinstance(err, (ConnectionResetError, BrokenPipeError, TimeoutError)):
+        def handle(self):
+            # ESP32 / tunnel often RST/abort mid-read — swallow cleanly without traceback spam.
+            try:
+                super().handle()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 return
-            if isinstance(err, OSError) and getattr(err, 'winerror', None) in (10054, 10053):
-                return
-            return super().handle_error(request, client_address)
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) in (10054, 10053, 10058):
+                    return
+                raise
 
         def _device_or_session(self) -> bool:
             """Station token is a fast compare. Session is only the fallback."""
@@ -12793,22 +12956,21 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                             seen_seq = seq
                             seen_tick = tick
                             continue
-                        # For remote Cloudflare tunnel viewers (4 Mbps+ smooth motion): Huffman-optimized
-                        # 480px Q70 (~10-12KB) keeps shells & cracks crisp at 12 FPS (~1.05 Mbps)
-                        # while localhost/LAN & AI detection keep 100% untouched full-resolution frames.
-                        if not is_lan and len(data) > 9500:
+                        # Compact frames for remote Cloudflare tunnel (<=18KB, max 480px Q70)
+                        # so HTTP/2 tunnel buffers never queue up multi-second delay.
+                        if not is_lan and len(data) > 18000:
                             try:
                                 fr_t = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
                                 if fr_t is not None and fr_t.size > 0:
                                     th, tw = fr_t.shape[:2]
-                                    max_w = int(os.environ.get('LIVE_TUNNEL_MAX_W', '512'))
+                                    max_w = int(os.environ.get('LIVE_TUNNEL_MAX_W', '480'))
                                     if tw > max_w:
                                         fr_t = cv2.resize(
                                             fr_t,
                                             (max_w, max(1, int(round(th * float(max_w) / tw)))),
                                             interpolation=cv2.INTER_AREA,
                                         )
-                                    tun_q = max(55, min(85, int(os.environ.get('LIVE_TUNNEL_JPEG_Q', '72'))))
+                                    tun_q = max(55, min(85, int(os.environ.get('LIVE_TUNNEL_JPEG_Q', '70'))))
                                     ok_t, buf_t = cv2.imencode(
                                         '.jpg',
                                         fr_t,
@@ -13545,6 +13707,8 @@ def _start_tunnel_front_door(public_host: str, public_port: int) -> None:
                             'rejectEgg': bool(cue.get('rejectEgg')),
                             'dirtyEgg': bool(cue.get('dirtyEgg')),
                             'weighArm': bool(cue.get('weighArm')),
+                            'awaitingWeight': bool(cue.get('awaitingWeight')),
+                            'cameraResult': str(cue.get('cameraResult') or 'Pending'),
                             'gateSeq': int(cue.get('gateSeq') or 0),
                         }
                     else:

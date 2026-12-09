@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
-
-import 'offline_store.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Brand colors that switch with Light / Dark mode (app + web).
 @immutable
@@ -165,8 +164,11 @@ class AppThemeController extends ChangeNotifier {
   ThemeMode get mode => _mode;
   bool get isDark => _mode != ThemeMode.light;
 
+  static const String _themeModeKey = 'egg_system.theme_mode';
+
   Future<void> load() async {
-    final String? raw = await OfflineStore.loadThemeMode();
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    final String? raw = prefs.getString(_themeModeKey);
     if (raw == 'light') {
       _mode = ThemeMode.light;
     } else {
@@ -178,6 +180,7 @@ class AppThemeController extends ChangeNotifier {
   Future<void> setDarkMode(bool enabled) async {
     _mode = enabled ? ThemeMode.dark : ThemeMode.light;
     notifyListeners();
-    await OfflineStore.saveThemeMode(enabled ? 'dark' : 'light');
+    final SharedPreferences prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_themeModeKey, enabled ? 'dark' : 'light');
   }
 }
