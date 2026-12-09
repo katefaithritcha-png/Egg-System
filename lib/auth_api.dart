@@ -485,22 +485,6 @@ class AuthApi {
     return _object(response);
   }
 
-  Future<Map<String, dynamic>> adminPhilsmsTest({
-    required String token,
-    String? phone,
-  }) async {
-    final http.Response response = await http
-        .post(
-          _uri('/auth/admin/philsms-test'),
-          headers: _jsonHeaders(token: token),
-          body: jsonEncode(<String, String>{
-            if ((phone ?? '').trim().isNotEmpty) 'phone': phone!.trim(),
-          }),
-        )
-        .timeout(const Duration(seconds: 20));
-    return _object(response);
-  }
-
   Future<Map<String, dynamic>> updatePhone({
     required String token,
     String? phone,

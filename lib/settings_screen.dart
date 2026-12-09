@@ -23,10 +23,8 @@ class SettingsBody extends StatefulWidget {
 class _SettingsBodyState extends State<SettingsBody> {
   bool _busyBackup = false;
   bool _busyRestore = false;
-  bool _busySms = false;
   String? _lastBackupAt;
   String? _status;
-  Map<String, dynamic>? _otpStatus;
 
   AppState get appState => widget.appState;
 
@@ -34,56 +32,6 @@ class _SettingsBodyState extends State<SettingsBody> {
   void initState() {
     super.initState();
     unawaited(_loadLastBackup());
-    unawaited(_loadOtpStatus());
-  }
-
-  Future<void> _loadOtpStatus() async {
-    final Map<String, dynamic> otp = await appState.fetchOtpSetupStatus();
-    if (!mounted) {
-      return;
-    }
-    setState(() => _otpStatus = otp);
-  }
-
-  Future<void> _sendTestSms() async {
-    if (_busySms) {
-      return;
-    }
-    setState(() {
-      _busySms = true;
-      _status = null;
-    });
-    try {
-      final String message = await appState.sendPhilsmsTestSms(
-        phone: appState.currentUser?.phone,
-      );
-      await _loadOtpStatus();
-      if (!mounted) {
-        return;
-      }
-      setState(() => _status = message);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
-    } on AuthException catch (error) {
-      await _loadOtpStatus();
-      if (!mounted) {
-        return;
-      }
-      setState(() => _status = error.message);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(error.message)));
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() => _status = 'SMS test failed: $error');
-    } finally {
-      if (mounted) {
-        setState(() => _busySms = false);
-      }
-    }
   }
 
   static const String _lastBackupAtKey = 'egg_system.last_backup_at';
@@ -314,129 +262,6 @@ class _SettingsBodyState extends State<SettingsBody> {
         '${two(parsed.hour)}:${two(parsed.minute)}';
   }
 
-  Widget _buildSmsSetupCard(EggColors colors) {
-    final Map<String, dynamic> otp = _otpStatus ?? <String, dynamic>{};
-    final bool configured = otp['philsmsConfigured'] == true;
-    final bool authenticated = otp['philsmsAuthenticated'] == true;
-    final bool ready = otp['philsmsReady'] == true;
-    final Object? authorizedRaw = otp['philsmsSenderAuthorized'];
-    final String sender =
-        '${otp['philsmsSenderId'] ?? 'SMARTSORT'}'.trim().isEmpty
-        ? 'SMARTSORT'
-        : '${otp['philsmsSenderId'] ?? 'SMARTSORT'}';
-    final String balance = '${otp['philsmsBalance'] ?? '—'}';
-    final String hint = '${otp['philsmsSetupHint'] ?? ''}'.trim();
-    final List<String> steps = (otp['philsmsSetupSteps'] is List)
-        ? (otp['philsmsSetupSteps'] as List)
-              .map((Object? e) => '$e'.trim())
-              .where((String s) => s.isNotEmpty)
-              .toList()
-        : <String>[
-            'Open https://dashboard.philsms.com and sign in',
-            'Go to Sender ID and register "$sender"',
-            'Wait until status is Approved (often 2–3 days)',
-            'Restart the farm, then tap Send test SMS',
-          ];
-    final String authLabel = !configured
-        ? 'Token missing'
-        : authenticated
-        ? 'Connected'
-        : 'Not connected';
-    final String senderLabel = ready
-        ? 'Approved & ready'
-        : authorizedRaw == false
-        ? 'Not approved yet'
-        : 'Needs a test send';
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Text(
-          ready
-              ? 'SMS sign-in codes are ready for staff accounts that use the SMS channel.'
-              : 'SMS OTP needs an approved PhilSMS Sender ID before codes can be delivered.',
-          style: TextStyle(
-            color: colors.mutedForeground,
-            height: 1.4,
-            fontSize: 13,
-          ),
-        ),
-        const SizedBox(height: 12),
-        _SmsStatusRow(label: 'API token', value: authLabel, colors: colors),
-        _SmsStatusRow(label: 'Sender ID', value: sender, colors: colors),
-        _SmsStatusRow(
-          label: 'Sender status',
-          value: senderLabel,
-          colors: colors,
-        ),
-        _SmsStatusRow(label: 'Balance', value: balance, colors: colors),
-        if (hint.isNotEmpty) ...<Widget>[
-          const SizedBox(height: 10),
-          Text(
-            hint,
-            style: TextStyle(
-              color: ready ? colors.success : colors.warning,
-              height: 1.4,
-              fontSize: 12.5,
-            ),
-          ),
-        ],
-        if (!ready) ...<Widget>[
-          const SizedBox(height: 12),
-          Text(
-            'Setup steps',
-            style: TextStyle(
-              color: colors.foreground,
-              fontWeight: FontWeight.w700,
-              fontSize: 13,
-            ),
-          ),
-          const SizedBox(height: 6),
-          ...steps.asMap().entries.map(
-            (MapEntry<int, String> e) => Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(
-                '${e.key + 1}. ${e.value}',
-                style: TextStyle(
-                  color: colors.mutedForeground,
-                  height: 1.35,
-                  fontSize: 12.5,
-                ),
-              ),
-            ),
-          ),
-        ],
-        const SizedBox(height: 14),
-        Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          children: <Widget>[
-            FilledButton.icon(
-              onPressed: _busySms ? null : _sendTestSms,
-              icon: _busySms
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.sms_outlined),
-              label: Text(_busySms ? 'Sending…' : 'Send test SMS'),
-            ),
-            OutlinedButton.icon(
-              onPressed: _busySms ? null : () => unawaited(_loadOtpStatus()),
-              icon: const Icon(Icons.refresh_rounded),
-              label: const Text('Refresh status'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: colors.primary,
-                side: BorderSide(color: colors.glassBorder),
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final EggColors colors = EggColors.of(context);
@@ -490,14 +315,6 @@ class _SettingsBodyState extends State<SettingsBody> {
               ],
             ),
             const SizedBox(height: 18),
-            if (appState.isAdmin) ...<Widget>[
-              _SettingsCard(
-                title: 'SMS OTP setup',
-                icon: Icons.sms_outlined,
-                child: _buildSmsSetupCard(colors),
-              ),
-              const SizedBox(height: 14),
-            ],
             _SettingsCard(
               title: 'Appearance',
               icon: Icons.dark_mode_outlined,
@@ -663,46 +480,6 @@ class _SettingsCard extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           child,
-        ],
-      ),
-    );
-  }
-}
-
-class _SmsStatusRow extends StatelessWidget {
-  const _SmsStatusRow({
-    required this.label,
-    required this.value,
-    required this.colors,
-  });
-
-  final String label;
-  final String value;
-  final EggColors colors;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Row(
-        children: <Widget>[
-          SizedBox(
-            width: 110,
-            child: Text(
-              label,
-              style: TextStyle(color: colors.mutedForeground, fontSize: 12.5),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              style: TextStyle(
-                color: colors.foreground,
-                fontWeight: FontWeight.w600,
-                fontSize: 13,
-              ),
-            ),
-          ),
         ],
       ),
     );

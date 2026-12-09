@@ -23,7 +23,6 @@ from pathlib import Path
 from flask import Flask, Response, jsonify, request
 
 import farm_store
-import philsms
 from firebase_store import (
     ensure_firebase_email_user,
     firebase_email_is_verified,
@@ -55,9 +54,7 @@ def _load_env_file() -> None:
         value = value.strip().strip('"').strip("'")
         if not key:
             continue
-        # Always refresh PhilSMS credentials from disk so token rotations apply
-        # on process start even if the parent shell already exported old values.
-        if key.startswith('PHILSMS_') or key not in os.environ:
+        if key not in os.environ:
             os.environ[key] = value
 
 
@@ -314,9 +311,9 @@ def _seed() -> None:
         )
     now = _iso(_utcnow())
     phone_by_role = {
-        'admin': philsms.normalize_ph_mobile(os.environ.get('AUTH_ADMIN_PHONE', '')),
-        'worker': philsms.normalize_ph_mobile(os.environ.get('AUTH_WORKER_PHONE', '')),
-        'sales': philsms.normalize_ph_mobile(os.environ.get('AUTH_SALES_PHONE', '')),
+        'admin': _normalize_ph_mobile(os.environ.get('AUTH_ADMIN_PHONE', '')),
+        'worker': _normalize_ph_mobile(os.environ.get('AUTH_WORKER_PHONE', '')),
+        'sales': _normalize_ph_mobile(os.environ.get('AUTH_SALES_PHONE', '')),
     }
     for email, password, name, role in seeds:
         normalized = (email or '').strip().lower()
@@ -397,60 +394,43 @@ def _user_by_email(email: str) -> dict | None:
     return farm_store.get_user_by_email(email)
 
 
+def _normalize_ph_mobile(raw: str | None) -> str | None:
+    """Normalize a Philippine mobile number to 639XXXXXXXXX, or None."""
+    digits = ''.join(ch for ch in str(raw or '') if ch.isdigit())
+    if len(digits) == 11 and digits.startswith('09'):
+        return '63' + digits[1:]
+    if len(digits) == 10 and digits.startswith('9'):
+        return '63' + digits
+    if len(digits) == 12 and digits.startswith('639'):
+        return digits
+    return None
+
+
+def _mask_ph_mobile(raw: str | None) -> str | None:
+    norm = _normalize_ph_mobile(raw)
+    if not norm:
+        return None
+    return f'+{norm[:4]}***{norm[-4:]}'
+
+
 def _user_phone(row: dict | None) -> str | None:
     if not row:
         return None
-    return philsms.normalize_ph_mobile(
+    return _normalize_ph_mobile(
         str(row.get('phone') or row.get('mobile') or ''),
     )
 
 
 def _sms_delivery_help(detail: str | None) -> str:
-    """Turn PhilSMS API errors into a short operator-facing hint."""
-    text = str(detail or '').strip()
-    low = text.lower()
-    if not text or text in ('send_failed', 'not_configured'):
-        return philsms.setup_hint(text)
-    if 'not authorized' in low or 'sender id' in low:
-        return philsms.setup_hint(text)
-    if 'unauthenticated' in low:
-        return 'PhilSMS API token was rejected. Update PHILSMS_API_TOKEN in backend/.env.'
-    if 'balance' in low or 'credit' in low:
-        return 'PhilSMS balance is too low. Top up at https://dashboard.philsms.com.'
-    if text == 'phone_required' or 'invalid_phone' in low:
-        return 'Add a valid Philippine mobile (09XXXXXXXXX) for this SMS account.'
-    return f'PhilSMS error: {text[:160]}'
-
-
-def _philsms_otp_payload() -> dict:
-    snap = philsms.status_snapshot()
-    return {
-        'philsmsConfigured': bool(snap.get('configured')),
-        'philsmsReachable': bool(snap.get('ok')),
-        'philsmsAuthenticated': bool(snap.get('authenticated')),
-        'philsmsSenderId': snap.get('senderId') or philsms._sender_id(),
-        'philsmsSenderAuthorized': snap.get('senderAuthorized'),
-        'philsmsReady': bool(snap.get('ready')),
-        'philsmsDetail': snap.get('detail') or snap.get('lastDetail'),
-        'philsmsBase': snap.get('base') or philsms._configured_base(),
-        'philsmsBalance': snap.get('balance'),
-        'philsmsSetupHint': snap.get('setupHint'),
-        'philsmsSetupSteps': snap.get('setupSteps') or [],
-        'philsmsDashboardUrl': snap.get('dashboardUrl') or 'https://dashboard.philsms.com',
-    }
+    return 'SMS OTP is disabled. Sign-in codes are delivered via Gmail.'
 
 
 def _normalize_otp_channel(raw: object | None) -> str:
-    channel = str(raw or 'gmail').strip().lower()
-    return 'sms' if channel == 'sms' else 'gmail'
+    return 'gmail'
 
 
 def _user_otp_channel(row: dict | None) -> str:
-    if not row:
-        return 'gmail'
-    return _normalize_otp_channel(
-        row.get('otp_channel') or row.get('otpChannel'),
-    )
+    return 'gmail'
 
 
 def _public_user(row: dict) -> dict:
@@ -461,7 +441,7 @@ def _public_user(row: dict) -> dict:
         'name': row['name'],
         'email': email or row.get('email'),
         'phone': phone,
-        'phoneMasked': philsms.mask_ph_mobile(phone),
+        'phoneMasked': _mask_ph_mobile(phone),
         'otpChannel': _user_otp_channel(row),
         'role': _effective_role(email, str(row.get('role') or 'worker')),
         'assignedZone': row.get('assigned_zone') or row.get('assignedZone') or 'Farm',
@@ -784,10 +764,7 @@ def _send_otp_now(
     smtp_ok = False
     firebase_ok = False
     if otp_channel == 'sms':
-        if sms_phone:
-            sms_ok, sms_detail = philsms.send_otp(sms_phone, code, purpose=purpose)
-        else:
-            sms_detail = 'phone_required'
+        sms_detail = 'sms_disabled'
     else:
         smtp_ok = _deliver_code(email, purpose, code)
         if purpose == 'verify' and account_password:
@@ -831,7 +808,7 @@ def _issue_code(
     })
     write_verification_record(email, code_hash=hash_token(code), expires_at=expires, purpose=purpose)
 
-    sms_phone = philsms.normalize_ph_mobile(phone)
+    sms_phone = _normalize_ph_mobile(phone)
 
     if (
         defer_delivery
@@ -865,9 +842,9 @@ def _issue_code(
 
         threading.Thread(target=_bg, daemon=True, name=f'otp-{purpose}').start()
         return code, True, {
-            'emailSent': otp_channel != 'sms',
-            'smsSent': otp_channel == 'sms',
-            'phoneMasked': philsms.mask_ph_mobile(sms_phone),
+            'emailSent': True,
+            'smsSent': False,
+            'phoneMasked': _mask_ph_mobile(sms_phone),
             'otpChannel': otp_channel,
             'smsDetail': None,
             'otpDeliveryPending': True,
@@ -885,7 +862,7 @@ def _issue_code(
     meta = {
         'emailSent': emailed,
         'smsSent': sms_ok,
-        'phoneMasked': philsms.mask_ph_mobile(sms_phone),
+        'phoneMasked': _mask_ph_mobile(sms_phone),
         'otpChannel': otp_channel,
         'smsDetail': sms_detail or None,
         'otpDeliveryPending': False,
@@ -1209,8 +1186,7 @@ def init_auth(app: Flask) -> None:
             'otp': {
                 'gmailSmtpConfigured': smtp_ready,
                 'primaryChannel': 'gmail',
-                **_philsms_otp_payload(),
-                'channels': ['gmail', 'sms'],
+                'channels': ['gmail'],
                 'dualChannel': False,
             },
         })
@@ -1719,7 +1695,7 @@ def init_auth(app: Flask) -> None:
                 updated['phone'] = ''
                 changed = True
             else:
-                phone = philsms.normalize_ph_mobile(raw_phone)
+                phone = _normalize_ph_mobile(raw_phone)
                 if phone is None:
                     return _json_error(
                         'Enter a valid Philippine mobile (09XXXXXXXXX).',
@@ -1733,19 +1709,6 @@ def init_auth(app: Flask) -> None:
             channel = _normalize_otp_channel(
                 body.get('otpChannel') or body.get('channel'),
             )
-            if channel == 'sms' and _user_phone(updated) is None:
-                return _json_error(
-                    'Add a Philippine mobile (09XXXXXXXXX) before choosing SMS codes.',
-                    400,
-                    'phone_required',
-                )
-            if channel == 'sms' and not philsms.is_configured():
-                return _json_error(
-                    philsms.setup_hint('not_configured'),
-                    503,
-                    'otp_delivery_failed',
-                    **_philsms_otp_payload(),
-                )
             if _user_otp_channel(updated) != channel:
                 updated['otp_channel'] = channel
                 changed = True
@@ -1757,64 +1720,10 @@ def init_auth(app: Flask) -> None:
         farm_store.save_user(updated)
         fresh = _user_by_email(str(row.get('email') or '')) or updated
         _sync_profile(fresh)
-        channel = _user_otp_channel(fresh)
-        phone_masked = philsms.mask_ph_mobile(_user_phone(fresh))
-        if channel == 'sms':
-            msg = (
-                f'Sign-in codes will be sent by SMS'
-                f'{f" to {phone_masked}" if phone_masked else ""}.'
-            )
-        else:
-            msg = 'Sign-in codes will be sent to your Gmail.'
+        msg = 'Sign-in codes will be sent to your Gmail.'
         return jsonify({
             'message': msg,
             'user': _public_user(fresh),
-        })
-
-    @app.post('/auth/admin/philsms-test')
-    def admin_philsms_test():
-        """Sole admin: send a one-shot test OTP SMS to confirm Sender ID setup."""
-        admin, err = _require_admin_session()
-        if err is not None:
-            return err
-        body = request.get_json(silent=True) or {}
-        phone = philsms.normalize_ph_mobile(
-            str(body.get('phone') or body.get('mobile') or '')
-            or _user_phone(admin)
-            or os.environ.get('AUTH_ADMIN_PHONE', ''),
-        )
-        if phone is None:
-            return _json_error(
-                'Add a Philippine mobile (09XXXXXXXXX) on your profile, '
-                'or set AUTH_ADMIN_PHONE in backend/.env.',
-                400,
-                'phone_required',
-                **_philsms_otp_payload(),
-            )
-        if not philsms.is_configured():
-            return _json_error(
-                philsms.setup_hint('not_configured'),
-                503,
-                'otp_delivery_failed',
-                **_philsms_otp_payload(),
-            )
-        code = f'{secrets.randbelow(1_000_000):06d}'
-        ok, detail = philsms.send_otp(phone, code, purpose='login')
-        payload = _philsms_otp_payload()
-        if not ok:
-            return _json_error(
-                'Test SMS failed. ' + _sms_delivery_help(detail),
-                503,
-                'otp_delivery_failed',
-                **payload,
-            )
-        return jsonify({
-            'message': (
-                f'Test SMS sent to {philsms.mask_ph_mobile(phone)}. '
-                f'If it arrives, Sender ID "{philsms._sender_id()}" is ready.'
-            ),
-            'phoneMasked': philsms.mask_ph_mobile(phone),
-            **payload,
         })
 
     @app.get('/auth/users')
@@ -1849,7 +1758,7 @@ def init_auth(app: Flask) -> None:
         name = str(body.get('name') or '').strip()
         email = str(body.get('email') or '').strip().lower()
         password = str(body.get('password') or '')
-        phone = philsms.normalize_ph_mobile(
+        phone = _normalize_ph_mobile(
             str(body.get('phone') or body.get('mobile') or ''),
         )
         otp_channel = _normalize_otp_channel(
@@ -1866,28 +1775,6 @@ def init_auth(app: Flask) -> None:
             )
         if not name or '@' not in email:
             return _json_error('Enter a name and Gmail.', 400, 'invalid_request')
-        if otp_channel == 'sms' and phone is None:
-            return _json_error(
-                'SMS registration requires a Philippine mobile (09XXXXXXXXX).',
-                400,
-                'phone_required',
-            )
-        if otp_channel == 'sms':
-            snap = philsms.status_snapshot()
-            if not philsms.is_configured():
-                return _json_error(
-                    philsms.setup_hint('not_configured'),
-                    503,
-                    'otp_delivery_failed',
-                    **_philsms_otp_payload(),
-                )
-            if snap.get('senderAuthorized') is False:
-                return _json_error(
-                    philsms.setup_hint(str(snap.get('lastDetail') or '')),
-                    503,
-                    'otp_delivery_failed',
-                    **_philsms_otp_payload(),
-                )
         blocked = _require_gmail(email)
         if blocked is not None:
             return blocked
@@ -2045,7 +1932,7 @@ def init_auth(app: Flask) -> None:
                 if disabled:
                     farm_store.delete_sessions_for_user(int(updated['id']))
         if 'phone' in body or 'mobile' in body:
-            phone = philsms.normalize_ph_mobile(
+            phone = _normalize_ph_mobile(
                 str(body.get('phone') or body.get('mobile') or ''),
             )
             if phone is None and str(body.get('phone') or body.get('mobile') or '').strip():
@@ -2232,7 +2119,7 @@ def init_auth(app: Flask) -> None:
                 'email': email,
                 'name': str(raw.get('name') or existing.get('name') or email.split('@')[0]),
                 'role': role,
-                'phone': philsms.normalize_ph_mobile(raw.get('phone')) or existing.get('phone') or '',
+                'phone': _normalize_ph_mobile(raw.get('phone')) or existing.get('phone') or '',
                 'otp_channel': _normalize_otp_channel(
                     raw.get('otp_channel') or raw.get('otpChannel') or existing.get('otp_channel'),
                 ),

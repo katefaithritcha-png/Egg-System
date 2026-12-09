@@ -4305,39 +4305,6 @@ class AppState extends ChangeNotifier {
     return DemoUser.fromJson(Map<String, dynamic>.from(user));
   }
 
-  Future<Map<String, dynamic>> fetchOtpSetupStatus() async {
-    try {
-      final Map<String, dynamic> health = await _authApi.fetchAuthHealth();
-      final Object? otp = health['otp'];
-      if (otp is Map) {
-        return Map<String, dynamic>.from(otp);
-      }
-      return health;
-    } catch (_) {
-      return <String, dynamic>{
-        'philsmsConfigured': false,
-        'philsmsReady': false,
-        'philsmsSetupHint':
-            'Can’t reach the farm to check SMS setup. Start the backend and try again.',
-      };
-    }
-  }
-
-  Future<String> sendPhilsmsTestSms({String? phone}) async {
-    final String? token = _sessionToken;
-    if (token == null || token.isEmpty || _isLocalSessionToken(token)) {
-      throw AuthException(
-        'Sign in online as admin to test SMS.',
-        code: 'backend_unreachable',
-      );
-    }
-    final Map<String, dynamic> body = await _authApi.adminPhilsmsTest(
-      token: token,
-      phone: phone,
-    );
-    return body['message'] as String? ?? 'Test SMS sent.';
-  }
-
   Future<DemoUser> updateMyPhoneAndOtp({
     String? phone,
     String? otpChannel,

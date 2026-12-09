@@ -6754,9 +6754,7 @@ class _AccountScreenState extends State<AccountScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
         Text(
-          _smsRegistration
-              ? 'Creates a Gmail login with SMS verification. Codes are sent to the mobile number. Workers use production; sellers use sales only. SMS only works after PhilSMS Sender ID is Approved (Settings → SMS OTP setup).'
-              : 'Creates a Gmail login with Gmail verification. Codes are emailed to that Gmail. Workers use production; sellers use sales only.',
+          'Creates a Gmail login with Gmail verification. Codes are emailed to that Gmail. Workers use production; sellers use sales only.',
           style: const TextStyle(
             color: _DashboardPalette.mutedForeground,
             height: 1.45,
@@ -7724,9 +7722,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            _preferSmsOtp
-                ? 'Sign-in codes will use SMS when PhilSMS is ready.'
-                : 'Sign-in codes will use Gmail.',
+            'Sign-in codes will use Gmail.',
           ),
         ),
       );
@@ -7976,7 +7972,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 const Text(
-                  'Choose where your 6-digit sign-in codes go. SMS needs a Philippine mobile and an approved PhilSMS Sender ID.',
+                  'Your 6-digit sign-in codes are sent to your Gmail. You can still store a mobile number on your profile.',
                   style: TextStyle(
                     color: _DashboardPalette.mutedForeground,
                     height: 1.45,
@@ -8002,11 +7998,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       fontWeight: FontWeight.w700,
                     ),
                   ),
-                  subtitle: Text(
-                    _preferSmsOtp
-                        ? 'Codes go to your mobile when PhilSMS is ready'
-                        : 'Codes go to your Gmail (recommended until SMS is approved)',
-                    style: const TextStyle(
+                  subtitle: const Text(
+                    'Codes go to your Gmail',
+                    style: TextStyle(
                       color: _DashboardPalette.mutedForeground,
                     ),
                   ),
