@@ -43,7 +43,7 @@
 // NEVER flash EGG_DEVKIT=1 onto the CAM.
 // Workflow: set 1 ? Upload COM5 ? set 0 ? Upload CAM.
 // WEIGH FIRST: leave 1 while tuning HX711 / SORT / PUSH (CAM later).
-#define EGG_DEVKIT 0
+#define EGG_DEVKIT 1
 // 1 = 1 kg load cell (egg station). 20 = old 20 kg cell (not used).
 #define LOAD_CELL_KG 1
 // 1 = HX711 bench only (WiFi OFF). 0 = full online station (WiFi + servos).
@@ -442,32 +442,28 @@ const int HX711_SCK = 33;
 
 // SmartSort HX711 (Bogde): grams = (raw - tare) / calibrationFactor.
 // 1 kg cell: boot auto-tare + first egg auto-cal (no typing). Optional: t / c50.
-// Size bands (grams):
-//   PEWEE 40.0-49.9 | SMALL 50.0-54.9 | MEDIUM 55.0-59.9 |
-//   LARGE 60.0-64.9 | EXTRA LARGE 65.0-69.9 | JUMBO 70.0-90.0 | >90 not weight
+// Size bands (grams) — 4 classes, 7g gap, Jumbo = else (up to 130g):
+//   SMALL 47.0-53.9 | MEDIUM 54.0-60.9 | LARGE 61.0-67.9 | JUMBO 68.0-130.0 | >130 not weight
 const float DISPLAY_SCALE = 1.0f;  // lockG is already grams
 const float EMPTY_THRESHOLD_G = 5.0f;
-const float PEWEE_MIN_G = 40.0f;   // PEWEE [40.0, 50.0)
-const float SMALL_MIN_G = 50.0f;   // SMALL [50.0, 55.0)
-const float MEDIUM_MIN_G = 55.0f;  // MEDIUM [55.0, 60.0)
-const float LARGE_MIN_G = 60.0f;   // LARGE [60.0, 65.0)
-const float XL_MIN_G = 65.0f;      // EXTRA LARGE [65.0, 70.0)
-const float LARGE_END_G = 70.0f;   // end of XL (= JUMBO start)
-const float JUMBO_MIN_G = 70.0f;   // JUMBO [70.0, 90.0]
-const float JUMBO_MAX_G = 90.0f;   // >90 = not weight
+const float SMALL_MIN_G = 47.0f;   // SMALL [47.0, 54.0)
+const float MEDIUM_MIN_G = 54.0f;  // MEDIUM [54.0, 61.0)
+const float LARGE_MIN_G = 61.0f;   // LARGE [61.0, 68.0)
+const float LARGE_END_G = 68.0f;   // end of LARGE (= JUMBO start)
+const float JUMBO_MIN_G = 68.0f;   // JUMBO [68.0, 130.0] (else)
+const float JUMBO_MAX_G = 130.0f;  // >130 = not weight
 const float SMALL_MAX_G = MEDIUM_MIN_G;
 const float MEDIUM_MAX_G = LARGE_MIN_G;
-const float LARGE_MAX_G = XL_MIN_G;
-const float XL_MAX_G = JUMBO_MIN_G;
-// Accept weigh window (measure real pad grams; class uses 6-band scale).
-const float WEIGH_ACCEPT_MIN_G = 30.0f;
+const float LARGE_MAX_G = JUMBO_MIN_G;
+// Accept weigh window (measure real pad grams; class uses 4-band scale).
+const float WEIGH_ACCEPT_MIN_G = SMALL_MIN_G;
 const float WEIGH_ACCEPT_MAX_G = JUMBO_MAX_G;
 const float DETECT_START_MIN_G = 30.0f;
-const float MIN_EGG_G = PEWEE_MIN_G;
+const float MIN_EGG_G = SMALL_MIN_G;
 const float MAX_EGG_G = WEIGH_ACCEPT_MAX_G;
 const float EGG_G = 2.0f;
 const float TRIGGER_RISE_G = 1.0f;
-const float LIVE_MAX_G = 90.0f;
+const float LIVE_MAX_G = JUMBO_MAX_G;
 const float DETECT_EGG_G = 12.0f;  // filtered grams ? egg present (after cal)
 const float STABLE_SPAN_G = 1.5f;  // peak-peak window to lock STABLE
 // scale_factor = raw_delta / grams. 1 kg: first egg auto-learns (no typing).
@@ -1080,36 +1076,30 @@ String sizeClassFromD(long d) {
   if (d < 0) d = -d;
   if (d < 10) return "";
   float g = softGramsFromD(d);
-  if (g < EMPTY_THRESHOLD_G) return "";
-  if (g < SMALL_MIN_G) return "pewee";
+  if (g < SMALL_MIN_G) return "";
   if (g < MEDIUM_MIN_G) return "small";
   if (g < LARGE_MIN_G) return "medium";
-  if (g < XL_MIN_G) return "large";
-  if (g < JUMBO_MIN_G) return "extraLarge";
+  if (g < JUMBO_MIN_G) return "large";
   return "jumbo";
 }
 #endif
 
-// Bands (g): PW 40-49.9 | S 50-54.9 | M 55-59.9 | L 60-64.9 | XL 65-69.9 | J 70-90.0
+// Bands (g): S 47.0-53.9 | M 54.0-60.9 | L 61.0-67.9 | J 68.0-130.0 (7g gap, Jumbo = else)
 String sizeClassOf(float g) {
   float w = g;
   if (w < 0) w = 0;
-  if (w < PEWEE_MIN_G) return "";             // < 40.0 — no class
-  if (w < SMALL_MIN_G) return "pewee";        // [40.0, 50.0)
-  if (w < MEDIUM_MIN_G) return "small";       // [50.0, 55.0)
-  if (w < LARGE_MIN_G) return "medium";       // [55.0, 60.0)
-  if (w < XL_MIN_G) return "large";           // [60.0, 65.0)
-  if (w < JUMBO_MIN_G) return "extraLarge";   // [65.0, 70.0)
-  if (w <= JUMBO_MAX_G) return "jumbo";       // [70.0, 90.0]
-  return "";                                  // > 90.0 — overload / not weight
+  if (w < SMALL_MIN_G) return "";             // < 47.0 — no class
+  if (w < MEDIUM_MIN_G) return "small";       // [47.0, 54.0)
+  if (w < LARGE_MIN_G) return "medium";       // [54.0, 61.0)
+  if (w < JUMBO_MIN_G) return "large";        // [61.0, 68.0)
+  if (w <= JUMBO_MAX_G) return "jumbo";       // [68.0, 130.0] (else)
+  return "";                                  // > 130.0 — overload / not weight
 }
 
 String gradeOf(const String& s) {
-  if (s == "pewee" || s == "peewee") return "PEWEE";
   if (s == "small") return "SMALL";
   if (s == "medium") return "MEDIUM";
   if (s == "large") return "LARGE";
-  if (s == "extraLarge" || s == "extralarge" || s == "xl") return "EXTRA LARGE";
   if (s == "jumbo") return "JUMBO";
   return "JUMBO";
 }
@@ -1654,9 +1644,9 @@ void printEggResult(float g) {
     Serial.println("Egg Detected: YES");
     Serial.printf("Weight: %.2f g\n", w);
     if (w < SMALL_MIN_G)
-      Serial.println("Egg Size: OUTSIDE (<50 g)");
+      Serial.println("Egg Size: OUTSIDE (<47 g)");
     else
-      Serial.println("Egg Size: OUTSIDE (>85 g)");
+      Serial.println("Egg Size: OUTSIDE (>130 g)");
     Serial.println("Status: STABLE");
     Serial.println("================================");
 #endif
@@ -5505,9 +5495,9 @@ int sizeUsOf(const String& cls) {
   String c = cls;
   c.toLowerCase();
   c.replace(" ", "");
-  if (c == "pewee" || c == "peewee" || c == "small") return SORT_SMALL_US;
+  if (c == "small") return SORT_SMALL_US;
   if (c == "medium") return SORT_MEDIUM_US;
-  if (c == "large" || c == "extralarge" || c == "xl") return SORT_LARGE_US;
+  if (c == "large") return SORT_LARGE_US;
   return SORT_JUMBO_US;
 }
 
@@ -5524,15 +5514,15 @@ void sizeSweep(const String& cls, bool force) {
   // Output lanes after weigh: 1 SMALL | 2 MEDIUM | 3 LARGE | 4 JUMBO
   int lane = 4;
   const char* name = "JUMBO";
-  if (use.equalsIgnoreCase("pewee") || use.equalsIgnoreCase("peewee") || use.equalsIgnoreCase("small")) {
+  if (use.equalsIgnoreCase("small")) {
     lane = 1;
-    name = use.equalsIgnoreCase("small") ? "SMALL" : "PEWEE";
+    name = "SMALL";
   } else if (use.equalsIgnoreCase("medium")) {
     lane = 2;
     name = "MEDIUM";
-  } else if (use.equalsIgnoreCase("large") || use.equalsIgnoreCase("extralarge") || use.equalsIgnoreCase("xl")) {
+  } else if (use.equalsIgnoreCase("large")) {
     lane = 3;
-    name = use.equalsIgnoreCase("large") ? "LARGE" : "EXTRA LARGE";
+    name = "LARGE";
   }
   pendingSize = use;
   // 1) Aim SORT diverter at the matching TOP bin (L?R: S M L J), then hold once.
@@ -11799,15 +11789,13 @@ static void scaleAccuracyTest() {
     return;
   }
 
-  // Class directly from grams (bench UI) — same 6 bands as sizeClassOf.
+  // Class directly from grams (bench UI) — same 4 bands as sizeClassOf.
   const char* label = nullptr;
-  if (g >= JUMBO_MAX_G) label = "not weight";
+  if (g > JUMBO_MAX_G) label = "not weight";
   else if (g >= JUMBO_MIN_G) label = "JUMBO";
-  else if (g >= XL_MIN_G) label = "EXTRA LARGE";
   else if (g >= LARGE_MIN_G) label = "LARGE";
   else if (g >= MEDIUM_MIN_G) label = "MEDIUM";
   else if (g >= SMALL_MIN_G) label = "SMALL";
-  else if (g >= PEWEE_MIN_G) label = "PEWEE";
 
   if (g < EMPTY_THRESHOLD_G) {
     Serial.printf("current weight: %.2f g\n", g);
