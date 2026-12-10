@@ -1332,45 +1332,39 @@ def correct_scale_grams(grams: float) -> float:
 
 
 def classify_size(grams: float) -> str:
-    """Standard 6-class egg weight bands (same as firmware sizeClassOf & Flutter):
+    """4-class egg weight bands (7 g interval, Jumbo = else up to 130 g;
+    same as firmware sizeClassOf & Flutter):
 
-    pewee < 50 | small [50, 55) | medium [55, 60) |
-    large [60, 65) | extraLarge [65, 70) | jumbo >= 70
+    small [47.0, 54.0) | medium [54.0, 61.0) |
+    large [61.0, 68.0) | jumbo [68.0, 130.0] (else)
     """
-    if grams < 50.0:
-        return 'pewee'
-    if grams < 55.0:
+    if grams < 54.0:
         return 'small'
-    if grams < 60.0:
+    if grams < 61.0:
         return 'medium'
-    if grams < 65.0:
+    if grams < 68.0:
         return 'large'
-    if grams < 70.0:
-        return 'extraLarge'
     return 'jumbo'
 
 
-_SELLABLE_SIZES = ('Pewee', 'Small', 'Medium', 'Large', 'Extra Large', 'Jumbo')
+_SELLABLE_SIZES = ('Small', 'Medium', 'Large', 'Jumbo')
 _EGGS_PER_TRAY = 30
 
 
 def _canonical_size_label(raw: str) -> str | None:
-    """Map sizeClass strings to the six system sizes.
+    """Map sizeClass strings to the four system sizes.
 
-    System sizes: Pewee | Small | Medium | Large | Extra Large | Jumbo.
+    System sizes: Small | Medium | Large | Jumbo.
+    Legacy aliases (pewee -> Small, extraLarge -> Jumbo) are folded cleanly.
     """
     s = (raw or '').strip().lower().replace(' ', '').replace('_', '').replace('-', '')
-    if s in ('pewee', 'peewee', 'pw'):
-        return 'Pewee'
-    if s in ('small', 's', 'sm'):
+    if s in ('small', 's', 'sm', 'pewee', 'peewee', 'pw'):
         return 'Small'
     if s in ('medium', 'med', 'm', 'md'):
         return 'Medium'
     if s in ('large', 'l', 'lg'):
         return 'Large'
-    if s in ('extralarge', 'xl', 'xlarge'):
-        return 'Extra Large'
-    if s in ('jumbo', 'j', 'jmb'):
+    if s in ('jumbo', 'j', 'jmb', 'extralarge', 'xl', 'xlarge'):
         return 'Jumbo'
     return None
 

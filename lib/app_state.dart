@@ -689,44 +689,36 @@ class DetectionRecord {
       };
 }
 
-// ── Egg size classification (6 standard Philippine PNS/BAFS weight sizes) ──
+// ── Egg size classification (4 weight sizes, 7 g gap, 47.0–130.0 g) ──
 
 enum EggSizeClass {
-  pewee,
   small,
   medium,
   large,
-  extraLarge,
   jumbo;
 
-  /// Standard 6-class egg weight bands (g):
-  ///   Pewee < 50 | Small [50, 55) | Medium [55, 60) |
-  ///   Large [60, 65) | Extra Large [65, 70) | Jumbo ≥ 70
+  /// 4-class egg weight bands (7 g interval, Jumbo = else up to 130 g):
+  ///   Small [47.0, 54.0) | Medium [54.0, 61.0) |
+  ///   Large [61.0, 68.0) | Jumbo [68.0, 130.0] (else)
   static EggSizeClass fromGrams(double g) {
-    if (g < 50.0) return EggSizeClass.pewee;
-    if (g < 55.0) return EggSizeClass.small;
-    if (g < 60.0) return EggSizeClass.medium;
-    if (g < 65.0) return EggSizeClass.large;
-    if (g < 70.0) return EggSizeClass.extraLarge;
+    if (g < 54.0) return EggSizeClass.small;
+    if (g < 61.0) return EggSizeClass.medium;
+    if (g < 68.0) return EggSizeClass.large;
     return EggSizeClass.jumbo;
   }
 
-  /// Identity — system supports Pewee / Small / Medium / Large / Extra Large / Jumbo.
+  /// Identity — system supports Small / Medium / Large / Jumbo.
   EggSizeClass get canonical => this;
 
   /// Short display label shown in badges and chips.
   String get label {
     switch (this) {
-      case EggSizeClass.pewee:
-        return 'Pewee';
       case EggSizeClass.small:
         return 'Small';
       case EggSizeClass.medium:
         return 'Medium';
       case EggSizeClass.large:
         return 'Large';
-      case EggSizeClass.extraLarge:
-        return 'Extra Large';
       case EggSizeClass.jumbo:
         return 'Jumbo';
     }
@@ -735,16 +727,12 @@ enum EggSizeClass {
   /// Abbreviated code used in compact display (e.g. badge inside a card).
   String get code {
     switch (this) {
-      case EggSizeClass.pewee:
-        return 'PW';
       case EggSizeClass.small:
         return 'SM';
       case EggSizeClass.medium:
         return 'MD';
       case EggSizeClass.large:
         return 'LG';
-      case EggSizeClass.extraLarge:
-        return 'XL';
       case EggSizeClass.jumbo:
         return 'JMB';
     }
@@ -753,18 +741,14 @@ enum EggSizeClass {
   /// Gram range description for tooltips/detail views.
   String get rangeLabel {
     switch (this) {
-      case EggSizeClass.pewee:
-        return '40–49.9 g';
       case EggSizeClass.small:
-        return '50–54.9 g';
+        return '47.0–53.9 g';
       case EggSizeClass.medium:
-        return '55–59.9 g';
+        return '54.0–60.9 g';
       case EggSizeClass.large:
-        return '60–64.9 g';
-      case EggSizeClass.extraLarge:
-        return '65–69.9 g';
+        return '61.0–67.9 g';
       case EggSizeClass.jumbo:
-        return '70–90.0 g';
+        return '68.0–130.0 g';
     }
   }
 }
@@ -1664,19 +1648,19 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Map farm/size strings → Pewee | Small | Medium | Large | Extra Large | Jumbo.
+  /// Map farm/size strings → Small | Medium | Large | Jumbo.
+  /// Legacy aliases (pewee -> small, extraLarge -> jumbo) are folded cleanly.
   static EggSizeClass _sizeClassFromString(
     String raw, {
     required EggSizeClass fallback,
   }) {
     switch (raw.trim().toLowerCase()) {
-      case 'pewee':
-      case 'peewee':
-      case 'pw':
-        return EggSizeClass.pewee;
       case 'small':
       case 's':
       case 'sm':
+      case 'pewee':
+      case 'peewee':
+      case 'pw':
         return EggSizeClass.small;
       case 'medium':
       case 'med':
@@ -1687,16 +1671,15 @@ class AppState extends ChangeNotifier {
       case 'l':
       case 'lg':
         return EggSizeClass.large;
+      case 'jumbo':
+      case 'j':
+      case 'jmb':
       case 'extralarge':
       case 'extra large':
       case 'extra-large':
       case 'extra_large':
       case 'xl':
       case 'x-large':
-        return EggSizeClass.extraLarge;
-      case 'jumbo':
-      case 'j':
-      case 'jmb':
         return EggSizeClass.jumbo;
       default:
         return fallback;
